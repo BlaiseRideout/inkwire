@@ -219,6 +219,8 @@ pub struct HelloDevice {
     pub refresh_mhz: Vec<u32>,
     pub name: String,
     pub app_version: String,
+    /// "ip:port" addresses the device accepts Wi-Fi connections on (may be empty).
+    pub wifi_addrs: Vec<String>,
 }
 
 impl HelloDevice {
@@ -241,7 +243,7 @@ impl HelloDevice {
         for r in &self.refresh_mhz {
             b.u32(*r);
         }
-        b.string(&self.name).string(&self.app_version);
+        b.string(&self.name).string(&self.app_version).string(&self.wifi_addrs.join(","));
         b.0
     }
 
@@ -269,13 +271,35 @@ impl HelloDevice {
         }
         h.name = c.string()?;
         h.app_version = c.string()?;
+        let a = c.string()?;
+        h.wifi_addrs = a.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
         Ok(h)
     }
 }
 
-pub fn encode_hello_host(name: &str, version: &str) -> Vec<u8> {
+pub fn encode_hello_host(name: &str, version: &str, session_id: &[u8; 16]) -> Vec<u8> {
     let mut b = Buf::default();
-    b.bytes(MAGIC).u16(PROTO_MAJOR).u16(PROTO_MINOR).string(name).string(version);
+    b.bytes(MAGIC).u16(PROTO_MAJOR).u16(PROTO_MINOR).string(name).string(version).bytes(session_id);
+    b.0
+}
+
+pub mod bye {
+    pub const NORMAL: u32 = 0;
+    pub const USER: u32 = 1;
+    pub const VERSION: u32 = 2;
+    pub const ERROR: u32 = 3;
+    pub const HOST_SUSPEND: u32 = 4;
+    pub const REPLACED: u32 = 5;
+}
+
+pub const PING_INTERVAL_MS: u64 = 1000;
+pub const LINK_TIMEOUT_MS: u64 = 3000;
+pub const RECONNECT_GRACE_MS: u64 = 30_000;
+pub const SLEEP_GRACE_MS: u64 = 600_000;
+
+pub fn encode_bye(reason: u32, text: &str) -> Vec<u8> {
+    let mut b = Buf::default();
+    b.u32(reason).string(text);
     b.0
 }
 
@@ -508,8 +532,8 @@ mod tests {
             ..Default::default()
         };
         let e = h.encode();
-        // 44-byte fixed part + 2 refresh rates + 2 strings
-        assert_eq!(e.len(), 44 + 8 + 2 + 4 + 2 + 1);
+        // 44-byte fixed part + 2 refresh rates + 3 strings
+        assert_eq!(e.len(), 44 + 8 + 2 + 4 + 2 + 1 + 2);
         let d = HelloDevice::decode(&e).unwrap();
         assert_eq!(d.panel_width, 2200);
         assert_eq!(d.refresh_mhz, vec![60000, 90000]);

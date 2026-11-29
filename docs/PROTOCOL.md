@@ -32,6 +32,56 @@ this is a new session (full handshake, `FULL` frame).
 Exactly one session per stream. Either side closing the stream ends the
 session; the device returns to its "waiting for host" screen.
 
+### 1.1 Liveness, link loss and ending a session
+
+- **Heartbeat.** The host sends `PING` every 1 s on the primary stream, even
+  when no frames are flowing; the device answers each with `PONG`. If the
+  host sees no message at all from the device for **3 s**, or the device sees
+  no message at all from the host for **3 s**, that side treats the link as
+  lost and closes the stream. (USB unplug usually shows up sooner as a read
+  error or AOA detach; Wi-Fi loss usually only shows up as silence.)
+- **Link lost (not ended).** A stream that closes without a `BYE` is a lost
+  link, not the end of the session. The host keeps its virtual monitor and
+  input devices for a **grace period (30 s)** and reconnects over any
+  available link (USB first, then Wi-Fi); the device keeps showing its last
+  frame dimmed with a "reconnecting" overlay and accepts a new connection.
+  A reconnect is a new handshake followed by a `FULL` frame. After the grace
+  period the host removes the monitor and devices and the device goes back
+  to "waiting for host".
+- **Link switching (degrade and upgrade).** When the host reconnects within
+  the grace period, `HELLO_HOST.session_id` equals the previous one. The
+  device then keeps its framebuffer on screen (no "waiting" screen) until the
+  new stream's `FULL` frame arrives. This is how the host moves a live
+  session to another link:
+  - *Degrade:* USB unplugged → host reconnects over Wi-Fi using the
+    addresses from `HELLO_DEVICE.wifi_addrs`.
+  - *Upgrade:* while the primary is Wi-Fi, the host checks for the tablet on
+    USB every 2 s. When it appears, the host opens a new primary over USB
+    (the device must accept a second connection while one is active), and
+    once the USB handshake completes, sends `BYE` reason 5 on the old Wi-Fi
+    stream and closes it, or keeps it as the aux link via `AUX_OFFER`.
+    A device that receives a `HELLO_HOST` with the current `session_id` on a
+    new stream switches to that stream and drops the old one when it
+    receives `BYE` 5 (or after 3 s).
+  The new link's throughput is measured at its handshake, so quality ramps
+  up (or down) to match it.
+- **Aux link lost.** If only the Wi-Fi aux stream drops, nothing else
+  changes; refinement continues over the primary.
+- **Ending a session on purpose** is always a `BYE` with reason 1, after
+  which both sides tear down immediately (no grace period, no reconnect until
+  the user starts a new session). Both UIs must make this hard to trigger by
+  accident (confirmation step or press-and-hold), since it removes the
+  monitor and moves its windows.
+- **Sleep.** The device sends `DEVICE_EVENT` 1 when its screen turns off or
+  the app leaves the foreground, and 2 when it is back; in between the host
+  sends no frames (pings continue while the device is awake enough to answer;
+  if it stops answering, the link-lost rules apply, with a **10 min** grace
+  period instead of 30 s because the device said it was going to sleep).
+  Sleep is **not** a `BYE`: a `BYE` removes the monitor and moves the
+  user's windows, which must not happen every time the tablet dozes. When the desktop is
+  about to suspend, the host sends `BYE` reason 4 and closes; when it resumes
+  it reconnects as after a lost link if the device is still waiting.
+
 On TCP bindings both sides set `TCP_NODELAY`.
 
 ## 2. Encoding rules
@@ -120,6 +170,7 @@ side that notices sends `BYE` (reason 2) and closes.
 | 44 | u32[N] | refresh rates supported by the panel, **millihertz** (e.g. 90000) |
 | 44+4N | string | device name, e.g. `"Wacom MovinkPad 11"` |
 | … | string | app version |
+| … | string | `wifi_addrs` — comma-separated `ip:port` the device listens on over Wi-Fi, empty if Wi-Fi connections are off (lets the host fall back to Wi-Fi after USB is unplugged) |
 
 ### 4.2 `HELLO_HOST` (H→D)
 
@@ -130,6 +181,7 @@ side that notices sends `BYE` (reason 2) and closes.
 | 6 | u16 | `proto_minor` |
 | 8 | string | host name |
 | … | string | host version |
+| … | u8[16] | `session_id` — random per desktop session; the same value on every reconnect or link switch of that session |
 
 ### 4.3 `CONFIGURE` (H→D)
 
@@ -314,7 +366,10 @@ Device timestamps in input events and acks are converted with it.
 | 8 | u32 | max decode time, µs |
 | 12 | u32 | display refresh actually in use, millihertz |
 
-`BYE` (both): `u32 reason` (0 normal, 1 user quit, 2 version mismatch, 3 error), then a string message.
+`BYE` (both): `u32 reason`, then a string message. Reasons: 0 normal,
+1 user ended the session, 2 version mismatch, 3 error, 4 host suspending
+(device should keep waiting and accept a reconnect), 5 replaced by a newer
+session.
 
 ## 7. Input (D→H)
 

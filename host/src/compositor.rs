@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -48,13 +49,30 @@ pub struct VirtualOutput {
 static CLEANUP: Mutex<Option<(Kind, String)>> = Mutex::new(None);
 
 /// Install a SIGINT/SIGTERM handler that removes the virtual output and exits.
-pub fn cleanup_on_signal() {
-    let _ = ctrlc::set_handler(|| {
-        if let Some((kind, name)) = CLEANUP.lock().unwrap().take() {
-            remove(kind, &name);
+/// On SIGINT/SIGTERM, first call `graceful` (which should end the session
+/// and quit, so the tablet gets a BYE and the output is removed normally).
+/// If the process is still alive 2 s later, or on a second signal, remove
+/// the virtual output directly and exit.
+pub fn cleanup_on_signal(graceful: impl Fn() + Send + 'static) {
+    let signalled = std::sync::atomic::AtomicBool::new(false);
+    let _ = ctrlc::set_handler(move || {
+        if !signalled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            graceful();
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(2));
+                force_cleanup_and_exit();
+            });
+        } else {
+            force_cleanup_and_exit();
         }
-        std::process::exit(130);
     });
+}
+
+fn force_cleanup_and_exit() -> ! {
+    if let Some((kind, name)) = CLEANUP.lock().unwrap().take() {
+        remove(kind, &name);
+    }
+    std::process::exit(130);
 }
 
 fn remove(kind: Kind, name: &str) {
@@ -217,7 +235,7 @@ mod hypr {
                         info!("virtual output {name} {}x{}@{:.2}Hz ({pos}, scale {})", spec.width, spec.height, m["refreshRate"].as_f64().unwrap_or(0.0), spec.scale);
                         return Ok(());
                     }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(50));
             }
             bail!("Hyprland did not apply monitor rule {rule}")
         });

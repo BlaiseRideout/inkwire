@@ -36,6 +36,14 @@ struct Args {
     /// Send a synthetic pen stroke after connecting.
     #[arg(long)]
     pen_test: bool,
+    /// Accept this many connections in a row (to test reconnects).
+    #[arg(long, default_value_t = 1)]
+    connections: u32,
+    /// Timed events per connection, e.g. "3:sleep,5:wake,8:mute,12:drop,15:end"
+    /// (seconds after connect). mute = stop sending anything; drop = close without BYE;
+    /// end = BYE 1 (user ended).
+    #[arg(long, default_value = "")]
+    script: String,
 }
 
 fn main() -> Result<()> {
@@ -58,17 +66,64 @@ fn main() -> Result<()> {
 
     let listener = TcpListener::bind(&a.listen)?;
     info!("waiting for host on {}", a.listen);
+    let mut fb: Vec<u8> = vec![];
+    let (mut fw, mut fh) = (0u32, 0u32);
+    let mut last_session: Option<[u8; 16]> = None;
+    for conn in 0..a.connections {
     let (sock, peer) = listener.accept()?;
     sock.set_nodelay(true)?;
-    info!("host connected from {peer}");
+    // Link timeout: the host pings every second.
+    sock.set_read_timeout(Some(Duration::from_millis(proto::LINK_TIMEOUT_MS)))?;
+    info!("host connected from {peer} (connection {})", conn + 1);
     let mut r = BufReader::with_capacity(1 << 20, sock.try_clone()?);
-    let w = Arc::new(Mutex::new(BufWriter::new(sock)));
+    let w = Arc::new(Mutex::new(BufWriter::new(sock.try_clone()?)));
+    let muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let send = |ty: u16, p: &[u8]| -> Result<()> {
+        if muted.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
         let mut w = w.lock().unwrap();
         proto::write_msg(&mut *w, ty, 0, p)?;
         w.flush()?;
         Ok(())
     };
+    {
+        let (w, sock, muted) = (w.clone(), sock.try_clone()?, muted.clone());
+        let events: Vec<(f64, String)> = a
+            .script
+            .split(',')
+            .filter_map(|e| e.split_once(':'))
+            .filter_map(|(t, what)| Some((t.trim().parse().ok()?, what.trim().to_string())))
+            .collect();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            for (t, what) in events {
+                let dt = Duration::from_secs_f64(t).saturating_sub(t0.elapsed());
+                std::thread::sleep(dt);
+                info!("script: {what}");
+                let send = |ty: u16, p: &[u8]| {
+                    let mut w = w.lock().unwrap();
+                    let _ = proto::write_msg(&mut *w, ty, 0, p);
+                    let _ = w.flush();
+                };
+                match what.as_str() {
+                    "sleep" => send(msg::DEVICE_EVENT, &1u32.to_le_bytes()),
+                    "wake" => send(msg::DEVICE_EVENT, &2u32.to_le_bytes()),
+                    "mute" => muted.store(true, std::sync::atomic::Ordering::SeqCst),
+                    "drop" => {
+                        let _ = sock.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                    "end" => {
+                        send(msg::BYE, &proto::encode_bye(proto::bye::USER, "ended on the tablet"));
+                        let _ = sock.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                    other => warn!("unknown script event {other}"),
+                }
+            }
+        });
+    }
 
     let mut codecs = codec::TILE_RAW | codec::TILE_LZ4;
     if decoder.is_some() {
@@ -89,11 +144,10 @@ fn main() -> Result<()> {
         refresh_mhz: vec![60_000, (a.refresh * 1000.0) as u32],
         name: "inkwire-sim".into(),
         app_version: env!("CARGO_PKG_VERSION").into(),
+        wifi_addrs: vec![],
     };
     send(msg::HELLO_DEVICE, &hello.encode())?;
 
-    let mut fb: Vec<u8> = vec![];
-    let (mut fw, mut fh) = (0u32, 0u32);
     let mut frames = 0u64;
     let mut bytes = 0u64;
     let mut pyro_frames = 0u64;
@@ -114,14 +168,21 @@ fn main() -> Result<()> {
             msg::HELLO_HOST => {
                 let mut c = Cur::new(&m.payload);
                 c.skip(8)?;
-                info!("host: {}", c.string()?);
+                let name = c.string()?;
+                let _ver = c.string()?;
+                let sid: Option<[u8; 16]> = c.bytes(16).ok().map(|b| b.try_into().unwrap());
+                let same = sid.is_some() && sid == last_session;
+                info!("host: {name}, session {} ({})", sid.map(|s| s.iter().take(4).map(|b| format!("{b:02x}")).collect::<String>()).unwrap_or_default(), if same { "same session: keeping framebuffer" } else { "new session" });
+                last_session = sid;
             }
             msg::CONFIGURE => {
                 let cfg = Configure::decode(&m.payload)?;
                 info!("configure: {}x{} @ {:.2} Hz codecs {:#x} budget {} kbit/s", cfg.width, cfg.height, cfg.refresh_mhz as f64 / 1000.0, cfg.codecs, cfg.link_budget_kbps);
-                fw = cfg.width;
-                fh = cfg.height;
-                fb = vec![0; (fw * fh * 3) as usize];
+                if (fw, fh) != (cfg.width, cfg.height) {
+                    fw = cfg.width;
+                    fh = cfg.height;
+                    fb = vec![0; (fw * fh * 3) as usize];
+                }
                 let mut b = Buf::default();
                 b.u32(cfg.config_id).u32(0);
                 send(msg::CONFIGURE_ACK, &b.0)?;
@@ -207,17 +268,19 @@ fn main() -> Result<()> {
                         break;
                     }
             }
-            msg::BYE => break,
+            msg::BYE => {
+                let mut c = Cur::new(&m.payload);
+                info!("host said bye: reason {} \"{}\"", c.u32().unwrap_or(0), c.string().unwrap_or_default());
+                break;
+            }
             other => warn!("unexpected message 0x{other:04x}"),
         }
+    }
     }
     if let Some(p) = &a.dump {
         dump(p, &fb, fw, fh)?;
         info!("framebuffer written to {p}");
     }
-    let mut b = Buf::default();
-    b.u32(0).string("sim exiting");
-    let _ = send(msg::BYE, &b.0);
     Ok(())
 }
 

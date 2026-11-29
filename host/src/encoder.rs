@@ -75,6 +75,10 @@ impl Encoder {
         }
     }
 
+    pub fn disable_pyro(&mut self) {
+        self.pyro = None;
+    }
+
     pub fn has_pyro(&self) -> bool {
         self.pyro.is_some()
     }

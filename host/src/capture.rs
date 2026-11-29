@@ -9,7 +9,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, info, warn};
 use memmap2::MmapMut;
 use std::fs::File;
-use std::os::fd::{AsFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::time::{Duration, Instant};
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum,
     globals::{GlobalListContents, registry_queue_init},
@@ -116,6 +117,8 @@ pub struct Capturer {
     backend: Backend,
     buffer: Option<ShmBuffer>,
     first: bool,
+    pending_ext: Option<ExtImageCopyCaptureFrameV1>,
+    pending_wlr: Option<(ZwlrScreencopyFrameV1, bool)>,
     pub paint_cursor: bool,
 }
 
@@ -191,6 +194,8 @@ impl Capturer {
             backend,
             buffer: None,
             first: true,
+            pending_ext: None,
+            pending_wlr: None,
             paint_cursor,
         };
         if matches!(c.backend, Backend::Ext { .. }) {
@@ -240,15 +245,31 @@ impl Capturer {
     /// Block until the output has new content, and return it.
     pub fn next_frame(&mut self) -> Result<Frame<'_>> {
         loop {
-            self.state.frame = FrameState::default();
-            let ok = match &self.backend {
-                Backend::Ext { .. } => self.capture_ext()?,
-                Backend::Wlr { .. } => self.capture_wlr()?,
-            };
-            if ok {
-                break;
+            if self.next_frame_timeout(Duration::from_secs(3600))? {
+                return Ok(self.take_frame());
             }
         }
+    }
+
+    /// Wait up to `timeout` for new content. Returns true when a frame is ready
+    /// (fetch it with `take_frame`); false on timeout, in which case the capture
+    /// request stays pending and the next call continues waiting for it.
+    pub fn next_frame_timeout(&mut self, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let r = match &self.backend {
+                Backend::Ext { .. } => self.capture_ext(deadline)?,
+                Backend::Wlr { .. } => self.capture_wlr(deadline)?,
+            };
+            match r {
+                Step::Ready => return Ok(true),
+                Step::Pending => return Ok(false),
+                Step::Retry => continue,
+            }
+        }
+    }
+
+    pub fn take_frame(&mut self) -> Frame<'_> {
         let time_us = crate::proto::now_us();
         let b = self.buffer.as_ref().unwrap();
         let mut damage = std::mem::take(&mut self.state.frame.damage);
@@ -260,7 +281,7 @@ impl Capturer {
             clip(d, b.width, b.height);
         }
         damage.retain(|d| d.w > 0 && d.h > 0);
-        Ok(Frame {
+        Frame {
             width: b.width,
             height: b.height,
             stride: b.stride,
@@ -272,66 +293,110 @@ impl Capturer {
             data: &b.map[..],
             damage,
             time_us,
-        })
+        }
     }
 
-    /// Returns Ok(false) if the frame should be retried (e.g. constraints changed).
-    fn capture_ext(&mut self) -> Result<bool> {
-        let Backend::Ext { session, .. } = &self.backend else { unreachable!() };
-        let b = self.buffer.as_ref().unwrap();
-        let frame = session.create_frame(&self.qh, ());
-        frame.attach_buffer(&b.buffer);
-        // We never write to the buffer, so after the first capture only what
-        // the compositor reports as changed needs to be copied into it.
-        if self.first {
-            frame.damage_buffer(0, 0, b.width as i32, b.height as i32);
+    /// Dispatch events until `done(state)` or the deadline. Returns false on timeout.
+    fn dispatch_until(&mut self, deadline: Instant, done: impl Fn(&State) -> bool) -> Result<bool> {
+        loop {
+            self.queue.dispatch_pending(&mut self.state)?;
+            if done(&self.state) {
+                return Ok(true);
+            }
+            self.queue.flush()?;
+            let Some(guard) = self.queue.prepare_read() else { continue };
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            let ms = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let n = unsafe { libc::poll(&mut pfd, 1, ms.max(1)) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e.into());
+                }
+            } else if n > 0 {
+                guard.read()?;
+            }
         }
-        frame.capture();
-        while !self.state.frame.ready && self.state.frame.failed.is_none() {
-            self.queue.blocking_dispatch(&mut self.state)?;
+    }
+
+    fn capture_ext(&mut self, deadline: Instant) -> Result<Step> {
+        if self.pending_ext.is_none() {
+            self.state.frame = FrameState::default();
+            let Backend::Ext { session, .. } = &self.backend else { unreachable!() };
+            let b = self.buffer.as_ref().unwrap();
+            let frame = session.create_frame(&self.qh, ());
+            frame.attach_buffer(&b.buffer);
+            // We never write to the buffer, so after the first capture only what
+            // the compositor reports as changed needs to be copied into it.
+            if self.first {
+                frame.damage_buffer(0, 0, b.width as i32, b.height as i32);
+            }
+            frame.capture();
+            self.pending_ext = Some(frame);
         }
-        frame.destroy();
+        if !self.dispatch_until(deadline, |s| s.frame.ready || s.frame.failed.is_some())? {
+            return Ok(Step::Pending);
+        }
+        self.pending_ext.take().unwrap().destroy();
         if let Some(reason) = self.state.frame.failed.take() {
             if self.state.frame.constraints_changed {
                 debug!("buffer constraints changed; reallocating");
                 self.state.ext_session.done = false;
                 self.queue.roundtrip(&mut self.state)?;
                 self.wait_ext_constraints()?;
-                return Ok(false);
+                return Ok(Step::Retry);
             }
             bail!("capture failed: {reason}");
         }
-        Ok(true)
+        Ok(Step::Ready)
     }
 
-    fn capture_wlr(&mut self) -> Result<bool> {
-        let Backend::Wlr { manager } = &self.backend else { unreachable!() };
-        let frame = manager.capture_output(self.paint_cursor as i32, &self.output, &self.qh, ());
-        while !self.state.frame.wlr_buffer_done && self.state.frame.failed.is_none() {
-            self.queue.blocking_dispatch(&mut self.state)?;
+    fn capture_wlr(&mut self, deadline: Instant) -> Result<Step> {
+        if self.pending_wlr.is_none() {
+            self.state.frame = FrameState::default();
+            let Backend::Wlr { manager } = &self.backend else { unreachable!() };
+            let frame = manager.capture_output(self.paint_cursor as i32, &self.output, &self.qh, ());
+            self.pending_wlr = Some((frame, false));
         }
+        if !self.pending_wlr.as_ref().unwrap().1 {
+            if !self.dispatch_until(deadline, |s| s.frame.wlr_buffer_done || s.frame.failed.is_some())? {
+                return Ok(Step::Pending);
+            }
+            if let Some(reason) = self.state.frame.failed.take() {
+                self.pending_wlr.take().unwrap().0.destroy();
+                bail!("screencopy failed: {reason}");
+            }
+            let (format, w, h, stride) = self.state.frame.wlr_buffer.ok_or_else(|| anyhow!("no shm buffer offered by screencopy"))?;
+            self.alloc_buffer(w, h, stride, format)?;
+            let b = self.buffer.as_ref().unwrap();
+            let p = self.pending_wlr.as_mut().unwrap();
+            // copy_with_damage waits until the output is damaged before copying.
+            if self.first {
+                p.0.copy(&b.buffer);
+            } else {
+                p.0.copy_with_damage(&b.buffer);
+            }
+            p.1 = true;
+        }
+        if !self.dispatch_until(deadline, |s| s.frame.ready || s.frame.failed.is_some())? {
+            return Ok(Step::Pending);
+        }
+        self.pending_wlr.take().unwrap().0.destroy();
         if let Some(reason) = self.state.frame.failed.take() {
-            frame.destroy();
             bail!("screencopy failed: {reason}");
         }
-        let (format, w, h, stride) = self.state.frame.wlr_buffer.ok_or_else(|| anyhow!("no shm buffer offered by screencopy"))?;
-        self.alloc_buffer(w, h, stride, format)?;
-        let b = self.buffer.as_ref().unwrap();
-        // copy_with_damage waits until the output is damaged before copying.
-        if self.first {
-            frame.copy(&b.buffer);
-        } else {
-            frame.copy_with_damage(&b.buffer);
-        }
-        while !self.state.frame.ready && self.state.frame.failed.is_none() {
-            self.queue.blocking_dispatch(&mut self.state)?;
-        }
-        frame.destroy();
-        if let Some(reason) = self.state.frame.failed.take() {
-            bail!("screencopy failed: {reason}");
-        }
-        Ok(true)
+        Ok(Step::Ready)
     }
+}
+
+enum Step {
+    Ready,
+    Pending,
+    Retry,
 }
 
 fn pick_format(formats: &[wl_shm::Format]) -> Option<wl_shm::Format> {

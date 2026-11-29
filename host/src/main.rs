@@ -2,8 +2,12 @@ use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use inkwire_host::gestures::parse_combo;
 use inkwire_host::input::PanMode;
+use inkwire_host::session::{Control, End};
 use inkwire_host::{session, transport};
-use log::{error, info};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+use log::{error, info, warn};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -22,7 +26,7 @@ struct Args {
     /// adb device serial (when several are connected).
     #[arg(long)]
     serial: Option<String>,
-    /// Address for --via tcp (host[:port]).
+    /// Tablet's Wi-Fi address (host[:port]); used for --via tcp, and as a fallback when USB is unplugged.
     #[arg(long)]
     addr: Option<String>,
     /// TCP port.
@@ -82,6 +86,9 @@ struct Args {
     /// Don't click on a one-finger tap.
     #[arg(long)]
     no_tap_click: bool,
+    /// Don't show a tray icon (the process then exits when the session is ended).
+    #[arg(long)]
+    no_tray: bool,
     /// Exit after the first session instead of reconnecting.
     #[arg(long)]
     once: bool,
@@ -100,7 +107,6 @@ fn parse_pos(s: &str) -> Result<(i32, i32), String> {
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let a = Args::parse();
-    inkwire_host::compositor::cleanup_on_signal();
     let opts = session::Options {
         size: a.size,
         max_refresh: a.refresh,
@@ -128,20 +134,155 @@ fn main() -> Result<()> {
             other => anyhow::bail!("--pan must be middle or space, not {other}"),
         },
     };
-    loop {
-        let link = match a.via {
-            Via::Adb => transport::connect_adb(a.serial.as_deref(), a.port),
-            Via::Tcp => transport::connect_tcp(a.addr.as_deref().unwrap_or("127.0.0.1")),
-        };
-        let r = link.and_then(|l| session::run(l, &opts));
-        match &r {
-            Ok(()) => info!("session ended"),
-            Err(e) => error!("session failed: {e:#}"),
-        }
-        if a.once {
-            return r;
-        }
-        std::thread::sleep(Duration::from_secs(2));
-        info!("reconnecting…");
+    let ctl = Arc::new(Control::default());
+    {
+        let ctl = ctl.clone();
+        inkwire_host::compositor::cleanup_on_signal(move || {
+            info!("signal received; ending the session");
+            ctl.end.store(true, Ordering::SeqCst);
+            ctl.quit.store(true, Ordering::SeqCst);
+        });
     }
+    if !a.no_tray
+        && let Err(e) = inkwire_host::tray::spawn(ctl.clone())
+    {
+        warn!("no tray icon: {e:#}");
+    }
+    if let Err(e) = inkwire_host::sleep::watch(ctl.clone()) {
+        warn!("not watching for desktop suspend: {e:#}");
+    }
+
+    let mut wifi: Vec<String> = a.addr.iter().cloned().collect();
+    let mut session_id = new_session_id();
+    let mut desk: Option<session::Desk> = None;
+    let mut grace_until: Option<Instant> = None;
+    let mut old: Option<session::OldLink> = None;
+    let mut waiting_logged = false;
+    loop {
+        if ctl.quit.load(Ordering::SeqCst) {
+            break;
+        }
+        if ctl.suspend.load(Ordering::SeqCst) {
+            ctl.suspend_handled.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        if ctl.idle.load(Ordering::SeqCst) {
+            if ctl.connect.swap(false, Ordering::SeqCst) {
+                ctl.idle.store(false, Ordering::SeqCst);
+                ctl.end.store(false, Ordering::SeqCst);
+            } else {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        }
+        if let Some(t) = grace_until {
+            if Instant::now() >= t {
+                info!("the tablet didn't come back; removing the virtual monitor");
+                desk = None;
+                grace_until = None;
+                session_id = new_session_id();
+            } else {
+                ctl.set_status(|s| s.detail = format!("Reconnecting… (monitor kept {} s more)", (t - Instant::now()).as_secs()));
+            }
+        }
+        if ctl.end.swap(false, Ordering::SeqCst) && desk.is_some() {
+            // Ended from the tray while disconnected.
+            desk = None;
+            grace_until = None;
+            ctl.idle.store(true, Ordering::SeqCst);
+            continue;
+        }
+
+        // USB first; fall back to Wi-Fi addresses the tablet told us about.
+        let link = match a.via {
+            Via::Adb => transport::connect_adb(a.serial.as_deref(), a.port).or_else(|e| {
+                if wifi.is_empty() { Err(e) } else { transport::connect_any_tcp(&wifi) }
+            }),
+            Via::Tcp => transport::connect_any_tcp(if wifi.is_empty() { &[] } else { &wifi }),
+        };
+        let link = match link {
+            Ok(l) => l,
+            Err(e) => {
+                if !waiting_logged {
+                    info!("waiting for the tablet ({e:#})");
+                    waiting_logged = true;
+                }
+                if grace_until.is_none() {
+                    ctl.set_status(|s| s.detail = String::new());
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        };
+        waiting_logged = false;
+        let args = session::SessionArgs {
+            opts: &opts,
+            ctl: &ctl,
+            session_id,
+            usb_serial: a.serial.clone(),
+            watch_usb: matches!(a.via, Via::Adb),
+        };
+        let r = session::run(link, &args, &mut desk, old.take(), &mut wifi);
+        let mut upgrading = false;
+        match r {
+            Ok((End::UserEnded, _)) => {
+                desk = None;
+                grace_until = None;
+                session_id = new_session_id();
+                info!("session ended");
+                if a.once || a.no_tray {
+                    break;
+                }
+                ctl.idle.store(true, Ordering::SeqCst);
+            }
+            Ok((End::LinkLost { device_asleep }, _)) => {
+                if desk.is_some() {
+                    let ms = if device_asleep { RECONNECT_SLEEP_MS } else { RECONNECT_MS };
+                    info!("link lost; keeping the monitor for {} s while reconnecting", ms / 1000);
+                    grace_until = Some(Instant::now() + Duration::from_millis(ms));
+                }
+            }
+            Ok((End::Suspended, _)) => {
+                ctl.suspend_handled.store(true, Ordering::SeqCst);
+                grace_until = Some(Instant::now() + Duration::from_millis(RECONNECT_SLEEP_MS));
+            }
+            Ok((End::Upgrade, o)) => {
+                old = o;
+                upgrading = true;
+            }
+            Ok((End::Rejected, _)) => {
+                desk = None;
+                grace_until = None;
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Err(e) => {
+                error!("session failed: {e:#}");
+                if desk.is_some() && grace_until.is_none() {
+                    grace_until = Some(Instant::now() + Duration::from_millis(RECONNECT_MS));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        if !upgrading && grace_until.is_some() && desk.is_none() {
+            grace_until = None;
+        }
+        if a.once && !upgrading {
+            break;
+        }
+    }
+    drop(desk);
+    Ok(())
+}
+
+const RECONNECT_MS: u64 = inkwire_host::proto::RECONNECT_GRACE_MS;
+const RECONNECT_SLEEP_MS: u64 = inkwire_host::proto::SLEEP_GRACE_MS;
+
+fn new_session_id() -> [u8; 16] {
+    use std::io::Read;
+    let mut id = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut id);
+    }
+    id
 }

@@ -79,7 +79,20 @@ enum inkw_pen_buttons {
 };
 enum inkw_touch_state { INKW_TOUCH_LIFTED = 0, INKW_TOUCH_DOWN = 1, INKW_TOUCH_CANCELLED = 2 };
 enum inkw_device_event { INKW_DEV_BACKGROUND = 1, INKW_DEV_FOREGROUND = 2, INKW_DEV_ROTATED = 3 };
-enum inkw_bye_reason { INKW_BYE_NORMAL = 0, INKW_BYE_USER = 1, INKW_BYE_VERSION = 2, INKW_BYE_ERROR = 3 };
+enum inkw_bye_reason {
+    INKW_BYE_NORMAL = 0,
+    INKW_BYE_USER = 1,
+    INKW_BYE_VERSION = 2,
+    INKW_BYE_ERROR = 3,
+    INKW_BYE_HOST_SUSPEND = 4,
+    INKW_BYE_REPLACED = 5,
+};
+
+/* Liveness (PROTOCOL.md 1.1). */
+#define INKW_PING_INTERVAL_MS 1000
+#define INKW_LINK_TIMEOUT_MS 3000
+#define INKW_RECONNECT_GRACE_MS 30000
+#define INKW_SLEEP_GRACE_MS 600000
 
 #pragma pack(push, 1)
 

@@ -6,4 +6,6 @@ pub mod input;
 pub mod proto;
 pub mod pyrowave;
 pub mod session;
+pub mod sleep;
 pub mod transport;
+pub mod tray;

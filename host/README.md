@@ -55,6 +55,24 @@ Hyprland: the monitor is `INKWIRE-1`; you can add rules for it in
 `hyprland.conf` (e.g. `workspace = 9, monitor:INKWIRE-1`). The pen, touch and
 pointer devices are mapped to it automatically (`device[inkwire-pen]:output`).
 
+## Disconnects, sleep and ending a session
+
+- **Tray icon** (StatusNotifierItem: Waybar's `tray` module, KDE, GNOME with
+  AppIndicator). It shows the link and offers *End session…* and
+  *Quit Inkwire…*, each behind a confirmation submenu. `--no-tray` disables it.
+- **Unplugging / dropping Wi-Fi.** Either side drops a link after 3 s without
+  data (pings go every second). The host keeps the virtual monitor and windows
+  for 30 s and reconnects over whatever link is left (USB first, then the
+  tablet's Wi-Fi addresses), resuming the same session.
+- **Replugging.** While on Wi-Fi the host checks `adb get-state` every 2 s and
+  moves the session back to USB as soon as the tablet is plugged in.
+- **Tablet sleep.** Frames pause; if the link drops while the tablet sleeps, the
+  monitor is kept for 10 minutes.
+- **Desktop suspend.** The host takes a logind delay inhibitor, tells the
+  tablet (BYE 4), and reconnects after resume.
+- **Ending on purpose** (tray, the tablet's end gesture, or Ctrl+C) removes the
+  monitor right away.
+
 ## Test without a tablet
 
 ```sh

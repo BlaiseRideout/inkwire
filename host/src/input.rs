@@ -290,6 +290,20 @@ impl Injector {
 }
 
 impl Injector {
+    /// Lift the pen, all touches and any held buttons (link lost mid-stroke).
+    pub fn release_all(&mut self) {
+        let _ = self.pen(&Pen::default());
+        let ids: Vec<u16> = self.slots.keys().copied().collect();
+        if !ids.is_empty() {
+            let t = Touch {
+                time_us: 0,
+                contacts: ids.into_iter().map(|id| proto::TouchContact { id, state: proto::TOUCH_LIFTED, ..Default::default() }).collect(),
+            };
+            let _ = self.touch(&t);
+        }
+        let _ = self.gesture(&crate::gestures::Action::PanEnd);
+    }
+
     fn move_to(&mut self, x: f32, y: f32) -> Result<()> {
         let (x, y) = self.xy(x, y);
         self.pointer.emit(&[ev_abs(Abs::ABS_X, x), ev_abs(Abs::ABS_Y, y)])?;

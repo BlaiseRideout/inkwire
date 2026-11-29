@@ -10,7 +10,7 @@ use crate::transport::Link;
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,13 +38,91 @@ pub struct Options {
     pub pan_mode: input::PanMode,
 }
 
-type Writer = Arc<Mutex<BufWriter<Box<dyn Write + Send>>>>;
+pub type Writer = Arc<Mutex<BufWriter<Box<dyn Write + Send>>>>;
 
 fn send(w: &Writer, ty: u16, flags: u16, payload: &[u8]) -> Result<()> {
     let mut w = w.lock().unwrap();
     proto::write_msg(&mut *w, ty, flags, payload)?;
     w.flush()?;
     Ok(())
+}
+
+/// Requests from the UI (tray, signals) to the running session.
+#[derive(Default)]
+pub struct Control {
+    /// User asked to end the session (confirmed in the tray).
+    pub end: AtomicBool,
+    /// The desktop is about to suspend.
+    pub suspend: AtomicBool,
+    /// Set once the session has told the tablet about the suspend.
+    pub suspend_handled: AtomicBool,
+    /// Process should exit.
+    pub quit: AtomicBool,
+    /// Session was ended on purpose; don't reconnect until `connect`.
+    pub idle: AtomicBool,
+    /// Start a new session (from the tray) after one was ended.
+    pub connect: AtomicBool,
+    pub status: Mutex<Status>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub connected: bool,
+    pub link: String,
+    pub device: String,
+    pub detail: String,
+}
+
+impl Control {
+    pub fn set_status(&self, f: impl FnOnce(&mut Status)) {
+        f(&mut self.status.lock().unwrap());
+    }
+}
+
+/// Why a session (one connection) ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    /// Either side ended it on purpose (BYE 1): tear everything down.
+    UserEnded,
+    /// The connection died without a BYE: keep the desk for the grace period.
+    LinkLost { device_asleep: bool },
+    /// We sent BYE 4 because the desktop is suspending.
+    Suspended,
+    /// The tablet appeared on USB while we're on Wi-Fi: reconnect over USB.
+    Upgrade,
+    /// Unrecoverable for this device (e.g. version mismatch).
+    Rejected,
+}
+
+/// The previous stream during a link switch: closed with BYE 5 once the new
+/// stream's handshake succeeds.
+pub struct OldLink {
+    writer: Writer,
+    shutdown: Box<dyn Fn() + Send + Sync>,
+}
+
+impl OldLink {
+    fn retire(self) {
+        let _ = send(&self.writer, msg::BYE, 0, &proto::encode_bye(proto::bye::REPLACED, "switched link"));
+        (self.shutdown)();
+    }
+}
+
+/// Desktop-side state that outlives a connection, so a dropped or switched
+/// link doesn't remove the monitor and shuffle the user's windows.
+pub struct Desk {
+    key: (u32, u32, u32),
+    cap: Capturer,
+    enc: Encoder,
+    inj: Arc<Mutex<Option<Injector>>>,
+    // Dropped last: removes the monitor.
+    vout: VirtualOutput,
+}
+
+impl Desk {
+    pub fn output_name(&self) -> &str {
+        &self.vout.name
+    }
 }
 
 #[derive(Default)]
@@ -55,7 +133,10 @@ struct Shared {
     closed: AtomicBool,
     paused: AtomicBool,
     want_full: AtomicBool,
-    /// (seq, rtt_us, offset_us) best recent ping.
+    /// Last time anything arrived from the device (host µs).
+    last_rx_us: AtomicU64,
+    /// BYE reason received from the device, if any.
+    peer_bye: Mutex<Option<u32>>,
     clock: Mutex<ClockSync>,
     pong_cv: Condvar,
     acks: Mutex<Vec<FrameAck>>,
@@ -64,7 +145,7 @@ struct Shared {
 #[derive(Default)]
 struct ClockSync {
     samples: Vec<(u64, i64)>, // (rtt, offset = device - host)
-    last_pong_seq: u32,
+    probe_done: bool,
 }
 
 impl ClockSync {
@@ -79,95 +160,122 @@ impl ClockSync {
     }
 }
 
-pub fn run(link: Link, opts: &Options) -> Result<()> {
-    let Link { mut reader, writer, kind } = link;
+pub struct SessionArgs<'a> {
+    pub opts: &'a Options,
+    pub ctl: &'a Control,
+    pub session_id: [u8; 16],
+    /// adb serial, and whether to check for a USB upgrade while on Wi-Fi.
+    pub usb_serial: Option<String>,
+    pub watch_usb: bool,
+}
+
+/// Run one connection. `desk` is reused if it matches the negotiated mode.
+/// `wifi_addrs` is updated from the device's HELLO.
+pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Option<OldLink>, wifi_addrs: &mut Vec<String>) -> Result<(End, Option<OldLink>)> {
+    let opts = a.opts;
+    let is_usb = link.is_usb();
+    let Link { mut reader, writer, kind, shutdown } = link;
+    let shutdown: Arc<dyn Fn() + Send + Sync> = Arc::from(shutdown);
     let writer: Writer = Arc::new(Mutex::new(BufWriter::with_capacity(1 << 20, writer)));
 
-    // ---- handshake
-    let m = proto::read_msg(&mut reader).context("waiting for HELLO_DEVICE")?;
+    // ---- handshake (bounded by the link timeout)
+    let m = with_deadline(&shutdown, Duration::from_millis(proto::LINK_TIMEOUT_MS * 2), || proto::read_msg(&mut reader)).context("waiting for HELLO_DEVICE")?;
     if m.ty != msg::HELLO_DEVICE {
         bail!("expected HELLO_DEVICE, got 0x{:04x}", m.ty);
     }
     let dev = HelloDevice::decode(&m.payload)?;
     info!(
-        "device: {} ({}) panel {}x{} refresh {:?} codecs {:#x} input {:#x}",
-        dev.name,
-        dev.app_version,
-        dev.panel_width,
-        dev.panel_height,
-        dev.refresh_mhz,
-        dev.codecs,
-        dev.input_caps
+        "device: {} ({}) panel {}x{} refresh {:?} codecs {:#x} input {:#x} wifi {:?}",
+        dev.name, dev.app_version, dev.panel_width, dev.panel_height, dev.refresh_mhz, dev.codecs, dev.input_caps, dev.wifi_addrs
     );
     if dev.major != proto::PROTO_MAJOR {
-        let mut b = Buf::default();
-        b.u32(2).string("protocol major version mismatch");
-        let _ = send(&writer, msg::BYE, 0, &b.0);
-        bail!("device speaks protocol {}.{}, we speak {}.{}", dev.major, dev.minor, proto::PROTO_MAJOR, proto::PROTO_MINOR);
+        let _ = send(&writer, msg::BYE, 0, &proto::encode_bye(proto::bye::VERSION, "protocol major version mismatch"));
+        warn!("device speaks protocol {}.{}, we speak {}.{}", dev.major, dev.minor, proto::PROTO_MAJOR, proto::PROTO_MINOR);
+        return Ok((End::Rejected, previous));
     }
-    send(&writer, msg::HELLO_HOST, 0, &proto::encode_hello_host(&hostname(), env!("CARGO_PKG_VERSION")))?;
+    if !dev.wifi_addrs.is_empty() {
+        *wifi_addrs = dev.wifi_addrs.clone();
+    }
+    send(&writer, msg::HELLO_HOST, 0, &proto::encode_hello_host(&hostname(), env!("CARGO_PKG_VERSION"), &a.session_id))?;
+    // The new stream is up: retire the one it replaces.
+    if let Some(old) = previous {
+        info!("switching link: retiring previous stream");
+        old.retire();
+    }
 
     let (width, height) = opts.size.unwrap_or((dev.panel_width, dev.panel_height));
     let max_mhz = opts.max_refresh.map(|h| (h * 1000.0) as u32).unwrap_or(u32::MAX);
     let refresh_mhz = dev.refresh_mhz.iter().copied().filter(|r| *r <= max_mhz.saturating_add(500)).max().or(dev.refresh_mhz.iter().copied().min()).unwrap_or(60_000);
 
-    // ---- PyroWave (optional)
-    let pyro_bits = codec::PYROWAVE_420 | codec::PYROWAVE_444;
-    let device_pyro = dev.codecs & pyro_bits != 0;
+    // ---- desk: reuse across reconnects if the mode is unchanged
+    let key = (width, height, refresh_mhz);
+    if desk.as_ref().is_some_and(|d| d.key != key) {
+        info!("display mode changed; recreating the virtual output");
+        *desk = None;
+    }
+    let device_pyro = dev.codecs & (codec::PYROWAVE_420 | codec::PYROWAVE_444) != 0;
     let chroma444 = if opts.chroma444 { dev.codecs & codec::PYROWAVE_444 != 0 } else { dev.codecs & codec::PYROWAVE_420 == 0 };
-    let pyro = if opts.pyrowave && device_pyro {
-        match pyrowave::Device::open(opts.pyrowave_lib.as_deref()) {
-            Ok(d) => Some(pyrowave::EncoderCache::new(d)),
-            Err(e) => {
-                warn!("PyroWave unavailable, lossless only: {e:#}");
-                None
-            }
-        }
-    } else {
-        if !device_pyro {
-            info!("device has no PyroWave decoder; lossless only");
-        }
-        None
-    };
+    if desk.is_none() {
+        *desk = Some(new_desk(opts, &dev, key, device_pyro, chroma444)?);
+    }
+    let d = desk.as_mut().unwrap();
+    d.enc.force_full = true;
+    if !device_pyro {
+        d.enc.disable_pyro();
+    }
     let mut codecs = codec::TILE_LZ4 | codec::TILE_RAW;
-    if pyro.is_some() {
+    if d.enc.has_pyro() {
         codecs |= if chroma444 { codec::PYROWAVE_444 } else { codec::PYROWAVE_420 };
     }
 
     // ---- reader thread (acks, clock, input)
     let shared = Arc::new(Shared::default());
-    let geo = Geometry {
-        width,
-        height,
-        width_mm: dev.physical_width_um as f32 / 1000.0 * (width as f32 / dev.panel_width.max(1) as f32),
-        height_mm: dev.physical_height_um as f32 / 1000.0 * (height as f32 / dev.panel_height.max(1) as f32),
-    };
-    let injector = if opts.no_input {
-        None
-    } else {
-        match Injector::new(geo) {
-            Ok(mut i) => {
-                i.pan_mode = opts.pan_mode;
-                Some(i)
-            }
-            Err(e) => {
-                warn!("input injection disabled: {e:#}");
-                None
-            }
-        }
-    };
-    let have_input = injector.is_some();
+    shared.last_rx_us.store(proto::now_us(), Ordering::SeqCst);
     let reader_shared = shared.clone();
     let recognizer = opts.gestures.then(|| crate::gestures::Recognizer::new(opts.gesture_cfg.clone()));
+    let inj = d.inj.clone();
     let reader_thread = std::thread::Builder::new().name("inkwire-rx".into()).spawn(move || {
-        let r = reader_loop(&mut reader, &reader_shared, injector, recognizer);
+        let r = reader_loop(&mut reader, &reader_shared, &inj, recognizer);
         reader_shared.closed.store(true, Ordering::SeqCst);
         reader_shared.ack_cv.notify_all();
         reader_shared.pong_cv.notify_all();
         r
     })?;
 
-    // ---- link throughput
+    // ---- heartbeat: ping every second, drop the link after 3 s of silence
+    {
+        let w = writer.clone();
+        let s = shared.clone();
+        let shut = shutdown.clone();
+        std::thread::spawn(move || {
+            let mut seq = 0u32;
+            while !s.closed.load(Ordering::SeqCst) {
+                seq += 1;
+                let mut b = Buf::default();
+                b.u32(seq).u32(0).u64(proto::now_us());
+                if send(&w, msg::PING, 0, &b.0).is_err() {
+                    break;
+                }
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(proto::PING_INTERVAL_MS / 10));
+                    let silent = proto::now_us().saturating_sub(s.last_rx_us.load(Ordering::SeqCst));
+                    if silent > proto::LINK_TIMEOUT_MS * 1000 {
+                        warn!("no data from the tablet for {} ms; dropping the link", silent / 1000);
+                        s.closed.store(true, Ordering::SeqCst);
+                        s.ack_cv.notify_all();
+                        s.pong_cv.notify_all();
+                        shut();
+                        return;
+                    }
+                    if s.closed.load(Ordering::SeqCst) {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    // ---- link throughput (re-measured on every connection, so a faster link ramps up)
     let link_bps = match opts.link_mbps {
         Some(m) => m * 1e6,
         None => probe_throughput(&writer, &shared).unwrap_or_else(|e| {
@@ -190,71 +298,76 @@ pub fn run(link: Link, opts: &Options) -> Result<()> {
         link_budget_kbps: (link_bps / 1000.0) as u32,
     };
     send(&writer, msg::CONFIGURE, 0, &cfg.encode())?;
-
-    // ---- virtual output + capture
-    let kind = compositor::detect()?;
-    let spec = OutputSpec { width, height, refresh_mhz, scale: opts.scale, position: opts.position };
-    let vout = VirtualOutput::create(kind, &spec, opts.output.as_deref())?;
-    if have_input {
-        for (p, n) in [(input::PRODUCT_PEN, input::PEN_NAME), (input::PRODUCT_TOUCH, input::TOUCH_NAME), (input::PRODUCT_POINTER, input::POINTER_NAME)] {
-            if let Err(e) = vout.map_input(&input::sway_identifier(p, n), n) {
-                warn!("could not map {n} to {}: {e:#}", vout.name);
-            }
-        }
-    }
-    let mut cap = Capturer::new(&vout.name, opts.paint_cursor, opts.force_wlr)?;
-    let mut enc = Encoder::new(width, height, 64, pyro, chroma444);
-
-    // ---- ping thread
-    {
-        let w = writer.clone();
-        let s = shared.clone();
-        std::thread::spawn(move || {
-            let mut seq = 0u32;
-            while !s.closed.load(Ordering::SeqCst) {
-                seq += 1;
-                let mut b = Buf::default();
-                b.u32(seq).u32(0).u64(proto::now_us());
-                if send(&w, msg::PING, 0, &b.0).is_err() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        });
-    }
+    a.ctl.set_status(|s| {
+        s.connected = true;
+        s.link = format!("{} ({:.0} Mbit/s)", if is_usb { "USB" } else { "Wi-Fi" }, link_bps / 1e6);
+        s.device = dev.name.clone();
+        s.detail = format!("{width}x{height} @ {:.0} Hz on {}", refresh_mhz as f64 / 1000.0, d.vout.name);
+    });
 
     // ---- video loop
     let mut frame_id: u32 = 0;
     let mut stats_t = Instant::now();
+    let mut usb_check = Instant::now();
     let mut acc = Acc::default();
-    loop {
+    let end = loop {
         if shared.closed.load(Ordering::SeqCst) {
-            break;
+            break link_end(&shared);
+        }
+        if a.ctl.end.swap(false, Ordering::SeqCst) {
+            info!("ending the session (requested on the desktop)");
+            let _ = send(&writer, msg::BYE, 0, &proto::encode_bye(proto::bye::USER, "session ended on the desktop"));
+            break End::UserEnded;
+        }
+        if a.ctl.suspend.load(Ordering::SeqCst) {
+            info!("desktop is suspending");
+            let _ = send(&writer, msg::BYE, 0, &proto::encode_bye(proto::bye::HOST_SUSPEND, "desktop is going to sleep"));
+            a.ctl.suspend_handled.store(true, Ordering::SeqCst);
+            break End::Suspended;
+        }
+        if a.watch_usb && !is_usb && usb_check.elapsed() >= Duration::from_secs(2) {
+            usb_check = Instant::now();
+            if crate::transport::usb_available(a.usb_serial.as_deref()) {
+                info!("tablet is on USB again; upgrading the link");
+                // Keep this stream open until the USB handshake succeeds.
+                let old = OldLink { writer: writer.clone(), shutdown: Box::new({ let s = shutdown.clone(); move || s() }) };
+                shared.closed.store(true, Ordering::SeqCst);
+                let _ = reader_thread.join();
+                a.ctl.set_status(|s| s.connected = false);
+                return Ok((End::Upgrade, Some(old)));
+            }
         }
         // Flow control: wait until fewer than max_in_flight frames are unacked.
         // Not capturing meanwhile lets the compositor accumulate damage.
         {
-            let mut g = shared.ack_lock.lock().unwrap();
-            while frame_id.wrapping_sub(shared.last_ack.load(Ordering::SeqCst)) >= opts.max_in_flight
-                && !shared.closed.load(Ordering::SeqCst)
-            {
-                g = shared.ack_cv.wait_timeout(g, Duration::from_millis(500)).unwrap().0;
-            }
-            while shared.paused.load(Ordering::SeqCst) && !shared.closed.load(Ordering::SeqCst) {
-                g = shared.ack_cv.wait_timeout(g, Duration::from_millis(500)).unwrap().0;
+            let g = shared.ack_lock.lock().unwrap();
+            let busy = frame_id.wrapping_sub(shared.last_ack.load(Ordering::SeqCst)) >= opts.max_in_flight || shared.paused.load(Ordering::SeqCst);
+            if busy {
+                let _ = shared.ack_cv.wait_timeout(g, Duration::from_millis(100)).unwrap();
+                continue;
             }
         }
         if shared.want_full.swap(false, Ordering::SeqCst) {
-            enc.force_full = true;
+            d.enc.force_full = true;
         }
-        let frame = cap.next_frame()?;
+        if !d.cap.next_frame_timeout(Duration::from_millis(100))? {
+            continue;
+        }
+        let frame = d.cap.take_frame();
         let capture_us = frame.time_us;
-        let (updates, full, st) = enc.encode(&frame, budget);
+        let (updates, full, st) = d.enc.encode(&frame, budget);
         if updates.is_empty() {
             continue;
         }
         frame_id = frame_id.wrapping_add(1);
-        let bytes = write_frame(&writer, frame_id, cfg.config_id, capture_us, full, &updates)?;
+        let bytes = match write_frame(&writer, frame_id, cfg.config_id, capture_us, full, &updates) {
+            Ok(b) => b,
+            Err(e) => {
+                debug!("write failed: {e:#}");
+                shared.closed.store(true, Ordering::SeqCst);
+                continue;
+            }
+        };
         acc.frames += 1;
         acc.bytes += bytes;
         acc.encode_us += st.encode_us;
@@ -263,17 +376,98 @@ pub fn run(link: Link, opts: &Options) -> Result<()> {
         debug!("frame {frame_id}: {} updates, {} B, tiles {} pyro {} refine {} enc {}us", updates.len(), bytes, st.changed_tiles, st.pyro_bytes, st.refine_bytes, st.encode_us);
 
         if stats_t.elapsed() >= Duration::from_secs(2) {
-            report(&shared, &mut acc, stats_t.elapsed(), enc.lossy_tiles());
+            report(&shared, &mut acc, stats_t.elapsed(), d.enc.lossy_tiles());
             stats_t = Instant::now();
         }
+    };
+    a.ctl.set_status(|s| s.connected = false);
+    shared.closed.store(true, Ordering::SeqCst);
+    shutdown();
+    if let Ok(Err(e)) = reader_thread.join() {
+        debug!("reader: {e:#}");
     }
-    drop(cap);
-    drop(vout);
-    match reader_thread.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(e),
-        Err(_) => bail!("reader thread panicked"),
+    // Release any held pen buttons, touches or pan drag.
+    if let Some(i) = d.inj.lock().unwrap().as_mut() {
+        i.release_all();
     }
+    Ok((end, None))
+}
+
+fn link_end(shared: &Shared) -> End {
+    match *shared.peer_bye.lock().unwrap() {
+        Some(r) if r == proto::bye::USER => {
+            info!("the tablet ended the session");
+            End::UserEnded
+        }
+        Some(r) if r == proto::bye::VERSION || r == proto::bye::ERROR => End::Rejected,
+        _ => End::LinkLost { device_asleep: shared.paused.load(Ordering::SeqCst) },
+    }
+}
+
+/// Run a blocking read with a deadline, shutting the link down if it expires.
+fn with_deadline<T>(shutdown: &Arc<dyn Fn() + Send + Sync>, d: Duration, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let done = Arc::new(AtomicBool::new(false));
+    let (dn, sh) = (done.clone(), shutdown.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(d);
+        if !dn.load(Ordering::SeqCst) {
+            sh();
+        }
+    });
+    let r = f();
+    done.store(true, Ordering::SeqCst);
+    r
+}
+
+fn new_desk(opts: &Options, dev: &HelloDevice, key: (u32, u32, u32), device_pyro: bool, chroma444: bool) -> Result<Desk> {
+    let (width, height, refresh_mhz) = key;
+    let pyro = if opts.pyrowave && device_pyro {
+        match pyrowave::Device::open(opts.pyrowave_lib.as_deref()) {
+            Ok(d) => Some(pyrowave::EncoderCache::new(d)),
+            Err(e) => {
+                warn!("PyroWave unavailable, lossless only: {e:#}");
+                None
+            }
+        }
+    } else {
+        if !device_pyro {
+            info!("device has no PyroWave decoder; lossless only");
+        }
+        None
+    };
+    let geo = Geometry {
+        width,
+        height,
+        width_mm: dev.physical_width_um as f32 / 1000.0 * (width as f32 / dev.panel_width.max(1) as f32),
+        height_mm: dev.physical_height_um as f32 / 1000.0 * (height as f32 / dev.panel_height.max(1) as f32),
+    };
+    let injector = if opts.no_input {
+        None
+    } else {
+        match Injector::new(geo) {
+            Ok(mut i) => {
+                i.pan_mode = opts.pan_mode;
+                Some(i)
+            }
+            Err(e) => {
+                warn!("input injection disabled: {e:#}");
+                None
+            }
+        }
+    };
+    let kind = compositor::detect()?;
+    let spec = OutputSpec { width, height, refresh_mhz, scale: opts.scale, position: opts.position };
+    let vout = VirtualOutput::create(kind, &spec, opts.output.as_deref())?;
+    if injector.is_some() {
+        for (p, n) in [(input::PRODUCT_PEN, input::PEN_NAME), (input::PRODUCT_TOUCH, input::TOUCH_NAME), (input::PRODUCT_POINTER, input::POINTER_NAME)] {
+            if let Err(e) = vout.map_input(&input::sway_identifier(p, n), n) {
+                warn!("could not map {n} to {}: {e:#}", vout.name);
+            }
+        }
+    }
+    let cap = Capturer::new(&vout.name, opts.paint_cursor, opts.force_wlr)?;
+    let enc = Encoder::new(width, height, 64, pyro, chroma444);
+    Ok(Desk { key, cap, enc, inj: Arc::new(Mutex::new(injector)), vout })
 }
 
 #[derive(Default)]
@@ -350,13 +544,13 @@ fn probe_throughput(w: &Writer, shared: &Shared) -> Result<f64> {
     for _ in 0..TOTAL / CHUNK {
         send(w, msg::FILL, 0, &zeros)?;
     }
-    let seq = 0xFFFF_0000;
+    let seq = PROBE_SEQ;
     let mut b = Buf::default();
     b.u32(seq).u32(0).u64(t0);
     send(w, msg::PING, 0, &b.0)?;
     let mut c = shared.clock.lock().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while c.last_pong_seq != seq {
+    while !c.probe_done {
         if shared.closed.load(Ordering::SeqCst) || Instant::now() > deadline {
             bail!("no PONG");
         }
@@ -369,12 +563,12 @@ fn probe_throughput(w: &Writer, shared: &Shared) -> Result<f64> {
 fn reader_loop(
     r: &mut Box<dyn std::io::Read + Send>,
     shared: &Shared,
-    mut inj: Option<Injector>,
+    inj: &Mutex<Option<Injector>>,
     mut gestures: Option<crate::gestures::Recognizer>,
 ) -> Result<()> {
     let mut pen_in_range = false;
-    let perform = |inj: &mut Option<Injector>, actions: Vec<crate::gestures::Action>| {
-        if let Some(i) = inj.as_mut() {
+    let perform = |inj: &Mutex<Option<Injector>>, actions: Vec<crate::gestures::Action>| {
+        if let Some(i) = inj.lock().unwrap().as_mut() {
             for a in &actions {
                 if let Err(e) = i.gesture(a) {
                     warn!("gesture inject: {e:#}");
@@ -386,10 +580,13 @@ fn reader_loop(
         let m = match proto::read_msg(r) {
             Ok(m) => m,
             Err(e) => {
-                info!("device disconnected: {e:#}");
+                if !shared.closed.load(Ordering::SeqCst) {
+                    info!("tablet disconnected: {e:#}");
+                }
                 return Ok(());
             }
         };
+        shared.last_rx_us.store(proto::now_us(), Ordering::SeqCst);
         match m.ty {
             msg::FRAME_ACK => {
                 let a = FrameAck::decode(&m.payload)?;
@@ -403,10 +600,10 @@ fn reader_loop(
                 let in_range = p.buttons & proto::pen::IN_RANGE != 0;
                 if in_range && !pen_in_range
                     && let Some(g) = gestures.as_mut() {
-                        perform(&mut inj, g.pen_in_range());
+                        perform(inj, g.pen_in_range());
                     }
                 pen_in_range = in_range;
-                if let Some(i) = inj.as_mut()
+                if let Some(i) = inj.lock().unwrap().as_mut()
                     && let Err(e) = i.pen(&p) {
                         warn!("pen inject: {e:#}");
                     }
@@ -417,16 +614,16 @@ fn reader_loop(
                     // Palm rejection: no touch gestures while the pen is near the screen.
                     if !pen_in_range {
                         let actions = g.feed(&t);
-                        perform(&mut inj, actions);
+                        perform(inj, actions);
                     }
-                } else if let Some(i) = inj.as_mut()
+                } else if let Some(i) = inj.lock().unwrap().as_mut()
                     && let Err(e) = i.touch(&t) {
                         warn!("touch inject: {e:#}");
                     }
             }
             msg::KEY => {
                 let k = Key::decode(&m.payload)?;
-                if let Some(i) = inj.as_mut() {
+                if let Some(i) = inj.lock().unwrap().as_mut() {
                     i.key(k.code, k.pressed)?;
                 }
             }
@@ -439,10 +636,11 @@ fn reader_loop(
                 let now = proto::now_us();
                 let rtt = now.saturating_sub(host_us);
                 let mut cs = shared.clock.lock().unwrap();
-                if seq < 0xFFFF_0000 {
+                if seq == PROBE_SEQ {
+                    cs.probe_done = true;
+                } else {
                     cs.add(rtt, dev_us as i64 - (host_us + rtt / 2) as i64);
                 }
-                cs.last_pong_seq = seq;
                 shared.pong_cv.notify_all();
             }
             msg::CONFIGURE_ACK => {
@@ -475,13 +673,16 @@ fn reader_loop(
                 let mut c = proto::Cur::new(&m.payload);
                 let reason = c.u32().unwrap_or(0);
                 let text = c.string().unwrap_or_default();
-                info!("device said bye ({reason}): {text}");
+                info!("tablet said bye ({reason}): {text}");
+                *shared.peer_bye.lock().unwrap() = Some(reason);
                 return Ok(());
             }
             other => debug!("ignoring message 0x{other:04x}"),
         }
     }
 }
+
+const PROBE_SEQ: u32 = 0xFFFF_0000;
 
 fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "linux".into())
