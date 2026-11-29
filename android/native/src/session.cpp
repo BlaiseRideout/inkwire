@@ -1,0 +1,444 @@
+#include "inkwire/session.h"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cstring>
+#include <sstream>
+
+#include "inkwire/log.h"
+#include "inkwire/pyrowave_stage.h"
+#include "inkwire/tile_codec.h"
+#include "inkwire_proto.h"
+
+namespace inkwire {
+
+static inline uint64_t now_us() { return now_ns() / 1000; }
+
+// Serial-number comparison: a <= b with wrap-around.
+static inline bool seq_le(uint32_t a, uint32_t b) { return int32_t(b - a) >= 0; }
+
+static void put_string(std::vector<uint8_t> &v, const std::string &s) {
+    uint16_t n = uint16_t(s.size() > 65535 ? 65535 : s.size());
+    v.push_back(uint8_t(n));
+    v.push_back(uint8_t(n >> 8));
+    v.insert(v.end(), s.begin(), s.begin() + n);
+}
+
+Session::Session(VkContext *ctx, DeviceInfo info, SessionCallbacks cb)
+    : ctx_(ctx), info_(std::move(info)), cb_(std::move(cb)) {
+    pyrowave_ = PyroWaveStage::create(ctx_);
+}
+
+Session::~Session() {
+    stop();
+    for (auto *t : aux_threads_) {
+        t->join();
+        delete t;
+    }
+    if (compositor_) compositor_->destroy();
+}
+
+void Session::stop() {
+    stop_ = true;
+    std::lock_guard<std::mutex> lock(fds_mu_);
+    for (int fd : fds_) ::shutdown(fd, SHUT_RDWR);
+}
+
+void Session::set_target(PresentTarget *target) {
+    std::lock_guard<std::mutex> lock(target_mu_);
+    target_ = target;
+}
+
+void Session::redraw() {
+    std::lock_guard<std::mutex> f(frame_mu_);
+    if (!compositor_) return;
+    std::lock_guard<std::mutex> lock(target_mu_);
+    if (target_) compositor_->redraw(target_);
+}
+
+bool Session::send(uint16_t type, const void *payload, uint32_t len) {
+    auto *w = writer_.get();
+    return w && w->send(type, payload, len);
+}
+
+bool Session::handshake() {
+    std::vector<uint8_t> hello(sizeof(inkw_hello_device));
+    inkw_hello_device h{};
+    std::memcpy(h.magic, INKW_MAGIC, 4);
+    h.proto_major = INKW_PROTO_MAJOR;
+    h.proto_minor = INKW_PROTO_MINOR;
+    h.panel_width = info_.panel_width;
+    h.panel_height = info_.panel_height;
+    h.physical_width_um = info_.physical_width_um;
+    h.physical_height_um = info_.physical_height_um;
+    h.codecs = supported_tile_codecs() | (pyrowave_ ? pyrowave_->codec_bits() : 0);
+    h.input_caps = info_.input_caps;
+    h.max_touch_points = info_.max_touch_points;
+    h.pen_max_tilt_deg = info_.pen_max_tilt_deg;
+    h.max_rx_kbps = info_.max_rx_kbps;
+    size_t nref = info_.refresh_mhz.size() > 16 ? 16 : info_.refresh_mhz.size();
+    h.num_refresh = uint8_t(nref);
+    std::memcpy(hello.data(), &h, sizeof(h));
+    for (size_t i = 0; i < nref; i++) {
+        uint32_t v = info_.refresh_mhz[i];
+        const uint8_t *b = reinterpret_cast<const uint8_t *>(&v);
+        hello.insert(hello.end(), b, b + 4);
+    }
+    put_string(hello, info_.name);
+    put_string(hello, info_.app_version);
+    MV_LOGI("HELLO_DEVICE %ux%u codecs=0x%x input=0x%x", h.panel_width, h.panel_height, h.codecs, h.input_caps);
+    return writer_->send(INKW_HELLO_DEVICE, hello.data(), uint32_t(hello.size()));
+}
+
+bool Session::handle_configure(const uint8_t *p, uint32_t len) {
+    if (len < sizeof(inkw_configure)) return false;
+    inkw_configure c;
+    std::memcpy(&c, p, sizeof(c));
+    uint32_t status = 0;
+    if (c.width == 0 || c.height == 0 || c.width > 16384 || c.height > 16384) status = 1;
+    uint32_t ours = supported_tile_codecs() | (pyrowave_ ? pyrowave_->codec_bits() : 0);
+    if (c.codecs & ~ours) status = 2;
+    if (status == 0) {
+        std::lock_guard<std::mutex> f(frame_mu_);
+        bool ok;
+        if (!compositor_) {
+            compositor_ = std::make_unique<Compositor>();
+            ok = compositor_->init(ctx_, c.width, c.height);
+        } else {
+            ok = (c.width == width_ && c.height == height_) || compositor_->resize(c.width, c.height);
+        }
+        if (!ok) status = 3;
+        width_ = c.width;
+        height_ = c.height;
+        refresh_mhz_ = c.refresh_mhz;
+        tile_size_ = c.tile_size ? c.tile_size : 64;
+        cells_x_ = (width_ + tile_size_ - 1) / tile_size_;
+        cells_y_ = (height_ + tile_size_ - 1) / tile_size_;
+        cell_frame_.assign(size_t(cells_x_) * cells_y_, 0);
+        refines_.clear();
+        if (pyrowave_) pyrowave_->reset();
+        config_id_ = c.config_id;
+        configured_ = status == 0;
+    }
+    MV_LOGI("CONFIGURE id=%u %ux%u @%u mHz codecs=0x%x budget=%u kbps -> %u", c.config_id, c.width, c.height,
+            c.refresh_mhz, c.codecs, c.link_budget_kbps, status);
+    if (status == 0 && cb_.on_configure) cb_.on_configure(c.width, c.height, c.refresh_mhz);
+    inkw_configure_ack ack{c.config_id, status};
+    return writer_->send(INKW_CONFIGURE_ACK, &ack, sizeof(ack));
+}
+
+void Session::mark_cells(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t frame_id) {
+    uint32_t x1 = (x + w - 1) / tile_size_, y1 = (y + h - 1) / tile_size_;
+    for (uint32_t cy = y / tile_size_; cy <= y1 && cy < cells_y_; cy++)
+        for (uint32_t cx = x / tile_size_; cx <= x1 && cx < cells_x_; cx++)
+            cell_frame_[size_t(cy) * cells_x_ + cx] = frame_id;
+}
+
+bool Session::cells_older_or_equal(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t base) const {
+    uint32_t x1 = (x + w - 1) / tile_size_, y1 = (y + h - 1) / tile_size_;
+    for (uint32_t cy = y / tile_size_; cy <= y1 && cy < cells_y_; cy++)
+        for (uint32_t cx = x / tile_size_; cx <= x1 && cx < cells_x_; cx++)
+            if (!seq_le(cell_frame_[size_t(cy) * cells_x_ + cx], base)) return false;
+    return true;
+}
+
+void Session::drain_refines(Compositor::Slot *slot) {
+    while (!refines_.empty()) {
+        PendingRefine &r = refines_.front();
+        if (r.config_id == config_id_ && cells_older_or_equal(r.x, r.y, r.w, r.h, r.base_frame_id)) {
+            uint8_t *dst = slot->alloc_rgbx(r.x, r.y, r.w, r.h);
+            if (dst) {
+                std::memcpy(dst, r.rgbx.data(), r.rgbx.size());
+                refines_applied_++;
+            }
+        } else {
+            refines_dropped_++;
+        }
+        refines_.pop_front();
+    }
+}
+
+bool Session::commit(Compositor::Slot *slot, uint64_t *present_ns) {
+    std::lock_guard<std::mutex> lock(target_mu_);
+    bool ok = compositor_->submit(slot, target_, present_ns);
+    if (!ok && target_) MV_LOGW("present failed (surface out of date?)");
+    last_present_ns_ = now_ns();
+    return true;
+}
+
+static bool in_bounds(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t W, uint32_t H) {
+    return w && h && x + w <= W && y + h <= H;
+}
+
+bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16_t flags) {
+    (void)flags;
+    if (len < sizeof(inkw_frame_begin)) return false;
+    inkw_frame_begin fb;
+    std::memcpy(&fb, begin, sizeof(fb));
+    uint64_t first_us = now_us();
+    bool stale = !configured_ || fb.config_id != config_id_;
+
+    std::unique_lock<std::mutex> f(frame_mu_);
+    Compositor::Slot *slot = stale ? nullptr : compositor_->acquire_slot();
+    std::vector<uint8_t> payload;
+    uint32_t updates = 0;
+    std::vector<uint32_t> rects;  // x,y,w,h for cell marking
+    uint64_t decode_ns = 0;
+
+    for (;;) {
+        inkw_header h;
+        if (!r.read_exact(&h, sizeof(h))) return false;
+        if (h.length > INKW_MAX_PAYLOAD) return false;
+        payload.resize(h.length);
+        if (!r.read_exact(payload.data(), h.length)) return false;
+        const uint8_t *p = payload.data();
+        uint64_t t0 = now_ns();
+        if (h.type == INKW_TILE && slot && h.length >= sizeof(inkw_tile)) {
+            inkw_tile t;
+            std::memcpy(&t, p, sizeof(t));
+            if (in_bounds(t.x, t.y, t.w, t.h, width_, height_)) {
+                uint8_t *dst = slot->alloc_rgbx(t.x, t.y, t.w, t.h);
+                if (!dst || !decode_tile_rgbx(t.encoding, t.format, p + sizeof(t), h.length - sizeof(t), t.w, t.h,
+                                              t.raw_len, dst, size_t(t.w) * 4))
+                    MV_LOGW("bad tile %u,%u %ux%u enc=%u", t.x, t.y, t.w, t.h, t.encoding);
+                rects.insert(rects.end(), {t.x, t.y, t.w, t.h});
+            }
+            updates++;
+        } else if (h.type == INKW_PYROWAVE && slot && h.length >= sizeof(inkw_pyrowave)) {
+            inkw_pyrowave pw;
+            std::memcpy(&pw, p, sizeof(pw));
+            if (pyrowave_ && in_bounds(pw.x, pw.y, pw.w, pw.h, width_, height_)) {
+                if (!pyrowave_->decode(slot, *compositor_, pw.x, pw.y, pw.w, pw.h, pw.chroma, pw.num_packets,
+                                       p + sizeof(pw), h.length - sizeof(pw)))
+                    MV_LOGW("PyroWave decode failed %ux%u", pw.w, pw.h);
+                rects.insert(rects.end(), {pw.x, pw.y, pw.w, pw.h});
+            }
+            updates++;
+        } else if (h.type == INKW_TILE || h.type == INKW_PYROWAVE) {
+            updates++;  // stale frame: skip
+        } else if (h.type == INKW_FRAME_END) {
+            break;
+        } else if (h.type == INKW_PING && h.length >= sizeof(inkw_ping)) {
+            inkw_ping ping;
+            std::memcpy(&ping, p, sizeof(ping));
+            inkw_pong pong{ping.seq, 0, ping.host_us, now_us()};
+            writer_->send(INKW_PONG, &pong, sizeof(pong));
+        } else {
+            MV_LOGW("unexpected msg 0x%x inside frame %u", h.type, fb.frame_id);
+        }
+        decode_ns += now_ns() - t0;
+    }
+    if (updates != fb.num_updates)
+        MV_LOGW("frame %u: expected %u updates, got %u", fb.frame_id, fb.num_updates, updates);
+
+    uint64_t received_us = now_us();
+    if (!slot) return true;  // stale frame dropped
+    // Apply pending refinements first (their cells are checked against state
+    // before this frame), then mark this frame's cells.
+    drain_refines(slot);
+    for (size_t i = 0; i + 3 < rects.size(); i += 4) mark_cells(rects[i], rects[i + 1], rects[i + 2], rects[i + 3], fb.frame_id);
+    uint64_t decoded_us = now_us();
+    uint64_t present_ns = 0;
+    commit(slot, &present_ns);
+    f.unlock();
+
+    frames_presented_++;
+    inkw_frame_ack ack{fb.frame_id, 0, received_us, decoded_us, present_ns / 1000};
+    (void)first_us;
+    writer_->send(INKW_FRAME_ACK, &ack, sizeof(ack));
+
+    stats_frames_++;
+    uint32_t dec_us = uint32_t(decode_ns / 1000);
+    stats_decode_sum_ += dec_us;
+    if (dec_us > stats_decode_max_) stats_decode_max_ = dec_us;
+    maybe_send_stats();
+    return true;
+}
+
+void Session::maybe_send_stats() {
+    uint64_t t = now_ns();
+    if (!stats_t0_) stats_t0_ = t;
+    if (t - stats_t0_ < 1000000000ull) return;
+    inkw_stats s{stats_frames_, stats_frames_ ? uint32_t(stats_decode_sum_ / stats_frames_) : 0, stats_decode_max_,
+                 refresh_mhz_};
+    writer_->send(INKW_STATS, &s, sizeof(s));
+    stats_t0_ = t;
+    stats_frames_ = 0;
+    stats_decode_sum_ = 0;
+    stats_decode_max_ = 0;
+}
+
+void Session::run_primary(int fd) {
+    {
+        std::lock_guard<std::mutex> lock(fds_mu_);
+        fds_.push_back(fd);
+    }
+    writer_ = std::make_unique<FdWriter>(fd);
+    FdReader reader(fd);
+    if (!handshake()) {
+        writer_.reset();
+        return;
+    }
+    std::vector<uint8_t> payload;
+    while (!stop_) {
+        inkw_header h;
+        if (!reader.read_exact(&h, sizeof(h))) break;
+        if (h.length > INKW_MAX_PAYLOAD) {
+            MV_LOGE("oversized message 0x%x len %u", h.type, h.length);
+            break;
+        }
+        if (h.type == INKW_FILL) {
+            if (!reader.skip(h.length)) break;
+            continue;
+        }
+        payload.resize(h.length);
+        if (!reader.read_exact(payload.data(), h.length)) break;
+        const uint8_t *p = payload.data();
+        switch (h.type) {
+        case INKW_HELLO_HOST: {
+            if (h.length < sizeof(inkw_hello_host) || std::memcmp(p, INKW_MAGIC, 4) != 0) goto done;
+            inkw_hello_host hh;
+            std::memcpy(&hh, p, sizeof(hh));
+            if (hh.proto_major != INKW_PROTO_MAJOR) {
+                uint32_t reason = INKW_BYE_VERSION;
+                writer_->send(INKW_BYE, &reason, 4);
+                goto done;
+            }
+            std::string name;
+            if (h.length >= sizeof(hh) + 2) {
+                uint16_t n = uint16_t(p[sizeof(hh)] | (p[sizeof(hh) + 1] << 8));
+                if (sizeof(hh) + 2 + n <= h.length) name.assign(reinterpret_cast<const char *>(p + sizeof(hh) + 2), n);
+            }
+            MV_LOGI("HELLO_HOST %s v%u.%u", name.c_str(), hh.proto_major, hh.proto_minor);
+            if (cb_.on_status) cb_.on_status("Connected to " + name);
+            break;
+        }
+        case INKW_CONFIGURE:
+            if (!handle_configure(p, h.length)) goto done;
+            break;
+        case INKW_PING:
+            if (h.length >= sizeof(inkw_ping)) {
+                inkw_ping ping;
+                std::memcpy(&ping, p, sizeof(ping));
+                inkw_pong pong{ping.seq, 0, ping.host_us, now_us()};
+                writer_->send(INKW_PONG, &pong, sizeof(pong));
+            }
+            break;
+        case INKW_FRAME_BEGIN:
+            if (!read_frame(reader, p, h.length, h.flags)) goto done;
+            break;
+        case INKW_AUX_OFFER:
+            if (info_.wifi_assist) start_aux(p, h.length);
+            break;
+        case INKW_BYE:
+            MV_LOGI("host said BYE");
+            goto done;
+        default:
+            break;  // unknown or out-of-frame update: ignore
+        }
+    }
+done:
+    MV_LOGI("primary link closed after %llu bytes", (unsigned long long)reader.bytes_read());
+    stop();
+    writer_.reset();
+    if (cb_.on_status) cb_.on_status("Disconnected");
+}
+
+void Session::start_aux(const uint8_t *p, uint32_t len) {
+    if (len < sizeof(inkw_aux_offer) + 2) return;
+    inkw_aux_offer off;
+    std::memcpy(&off, p, sizeof(off));
+    uint16_t n = uint16_t(p[sizeof(off)] | (p[sizeof(off) + 1] << 8));
+    if (sizeof(off) + 2 + n > len) return;
+    std::string addrs(reinterpret_cast<const char *>(p + sizeof(off) + 2), n);
+    uint16_t port = off.port;
+    auto *t = new std::thread([this, addrs, port, off]() {
+        std::stringstream ss(addrs);
+        std::string a;
+        while (std::getline(ss, a, ',') && !stop_) {
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(port);
+            if (inet_pton(AF_INET, a.c_str(), &sa.sin_addr) != 1) continue;  // IPv4 only for now
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) continue;
+            int one = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            timeval tv{2, 0};
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (::connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0) {
+                MV_LOGI("aux link connected to %s:%u", a.c_str(), port);
+                run_aux(fd, off.token);
+                ::close(fd);
+                return;
+            }
+            ::close(fd);
+        }
+        MV_LOGW("aux link: no reachable address in '%s'", addrs.c_str());
+    });
+    aux_threads_.push_back(t);
+}
+
+void Session::run_aux(int fd, const uint8_t token[16]) {
+    {
+        std::lock_guard<std::mutex> lock(fds_mu_);
+        fds_.push_back(fd);
+    }
+    FdWriter w(fd);
+    inkw_aux_hello ah;
+    std::memcpy(ah.token, token, 16);
+    if (!w.send(INKW_AUX_HELLO, &ah, sizeof(ah))) return;
+    FdReader r(fd);
+    std::vector<uint8_t> payload;
+    const uint64_t interval_ns = refresh_mhz_ ? 1000000000000ull / refresh_mhz_ : 11111111ull;
+    while (!stop_) {
+        inkw_header h;
+        if (!r.read_exact(&h, sizeof(h))) break;
+        if (h.length > INKW_MAX_PAYLOAD) break;
+        if (h.type != INKW_REFINE) {
+            if (!r.skip(h.length)) break;
+            continue;
+        }
+        payload.resize(h.length);
+        if (!r.read_exact(payload.data(), h.length)) break;
+        if (h.length < sizeof(inkw_refine) + sizeof(inkw_tile)) continue;
+        inkw_refine rf;
+        inkw_tile t;
+        std::memcpy(&rf, payload.data(), sizeof(rf));
+        std::memcpy(&t, payload.data() + sizeof(rf), sizeof(t));
+        if (rf.config_id != config_id_ || !in_bounds(t.x, t.y, t.w, t.h, width_, height_)) {
+            refines_dropped_++;
+            continue;
+        }
+        // Decode on this thread so the primary thread only does a memcpy.
+        PendingRefine pr{rf.base_frame_id, rf.config_id, t.x, t.y, t.w, t.h, {}};
+        pr.rgbx.resize(size_t(t.w) * t.h * 4);
+        const size_t hdr = sizeof(rf) + sizeof(t);
+        if (!decode_tile_rgbx(t.encoding, t.format, payload.data() + hdr, h.length - hdr, t.w, t.h, t.raw_len,
+                              pr.rgbx.data(), size_t(t.w) * 4)) {
+            refines_dropped_++;
+            continue;
+        }
+        // Queue it. If no primary frame is in progress and we haven't presented
+        // within one refresh interval, present the refinements ourselves.
+        std::unique_lock<std::mutex> f(frame_mu_, std::try_to_lock);
+        if (!f.owns_lock()) {
+            std::lock_guard<std::mutex> g(frame_mu_);  // primary mid-frame: queue for its FRAME_END
+            refines_.push_back(std::move(pr));
+            continue;
+        }
+        refines_.push_back(std::move(pr));
+        if (compositor_ && now_ns() - last_present_ns_ >= interval_ns) {
+            Compositor::Slot *slot = compositor_->acquire_slot();
+            drain_refines(slot);
+            commit(slot, nullptr);
+        }
+    }
+    MV_LOGI("aux link closed");
+}
+
+}  // namespace inkwire
