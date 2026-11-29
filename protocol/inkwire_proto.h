@@ -235,6 +235,9 @@ struct inkw_pyrowave {
     uint8_t chroma; /* 0 = 4:2:0, 1 = 4:4:4 */
     uint8_t reserved[3];
     uint32_t num_packets;
+    /* Then num_packets x (uint32_t size, bytes), then the tile mask:
+     * one bit per CONFIGURE tile the rect overlaps, row-major, LSB first,
+     * ceil(n/8) bytes. Write only tiles whose bit is set. */
 };
 
 struct inkw_frame_end {

@@ -75,6 +75,7 @@ fn main() -> Result<()> {
     info!("waiting for host on {}", a.listen);
     let mut fb: Vec<u8> = vec![];
     let (mut fw, mut fh) = (0u32, 0u32);
+    let mut tile = 64u32;
     let mut last_session: Option<[u8; 16]> = None;
     for conn in 0..a.connections {
     let (sock, peer) = listener.accept()?;
@@ -211,6 +212,7 @@ fn main() -> Result<()> {
             }
             msg::CONFIGURE => {
                 let cfg = Configure::decode(&m.payload)?;
+                tile = cfg.tile_size as u32;
                 info!("configure: {}x{} @ {:.2} Hz codecs {:#x} budget {} kbit/s", cfg.width, cfg.height, cfg.refresh_mhz as f64 / 1000.0, cfg.codecs, cfg.link_budget_kbps);
                 if (fw, fh) != (cfg.width, cfg.height) {
                     fw = cfg.width;
@@ -286,7 +288,26 @@ fn main() -> Result<()> {
                 dec.decode(&packets, &mut planes)?;
                 let mut rgb = vec![0u8; (pw * ph * 3) as usize];
                 pyrowave::planes_to_rgb(&planes, &mut rgb, pw as usize * 3);
-                blit(&mut fb, fw, x, y, pw, ph, &rgb)?;
+                // Write only the tiles in the mask; the rest keep their pixels.
+                let t = tile.max(1);
+                let (c0, r0, c1, r1) = (x / t, y / t, (x + pw).div_ceil(t), (y + ph).div_ceil(t));
+                let mask = c.bytes((((c1 - c0) * (r1 - r0)) as usize).div_ceil(8))?;
+                let mut bit = 0usize;
+                for tr in r0..r1 {
+                    for tc in c0..c1 {
+                        if mask[bit / 8] & (1 << (bit % 8)) != 0 {
+                            let (tx0, ty0) = ((tc * t).max(x), (tr * t).max(y));
+                            let (tx1, ty1) = (((tc + 1) * t).min(x + pw), ((tr + 1) * t).min(y + ph));
+                            let mut part = Vec::with_capacity(((tx1 - tx0) * (ty1 - ty0) * 3) as usize);
+                            for yy in ty0..ty1 {
+                                let o = (((yy - y) * pw + (tx0 - x)) * 3) as usize;
+                                part.extend_from_slice(&rgb[o..o + ((tx1 - tx0) * 3) as usize]);
+                            }
+                            blit(&mut fb, fw, tx0, ty0, tx1 - tx0, ty1 - ty0, &part)?;
+                        }
+                        bit += 1;
+                    }
+                }
             }
             msg::FRAME_END => {
                 let frame_id = Cur::new(&m.payload).u32()?;

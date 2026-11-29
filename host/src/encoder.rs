@@ -1,6 +1,11 @@
-//! Frame encoder: damage → changed tiles → lossless LZ4 rectangles, or a
-//! PyroWave rectangle when the change doesn't fit the per-frame byte budget,
-//! followed by lossless refinement of lossy areas once they stop changing.
+//! Frame encoder: damage → changed tiles → clusters of nearby changed tiles.
+//! Each cluster goes as lossless LZ4 rectangles, or, when the frame doesn't
+//! fit the per-frame byte budget, the biggest clusters go as one PyroWave
+//! rectangle each (whole regions, which suits the wavelet better than
+//! separate tiles). A PyroWave rectangle carries a tile mask so the device only
+//! overwrites the tiles that changed: unchanged pixels inside the rectangle
+//! stay lossless on the device. Lossy tiles are refined to lossless once they
+//! stop changing. The host's shadow copy is always lossless.
 
 use crate::capture::{Frame, PixelFormat, Rect};
 use crate::proto::{ENC_LZ4, FMT_RGB888, TileHeader};
@@ -9,14 +14,16 @@ use rayon::prelude::*;
 
 pub enum Update {
     Tile { hdr: TileHeader, data: Vec<u8> },
-    Pyro { rect: Rect, chroma: u8, packets: Vec<Vec<u8>> },
+    /// `mask`: one bit per stream tile the rect overlaps, row-major, LSB
+    /// first; the device writes only the tiles whose bit is set.
+    Pyro { rect: Rect, chroma: u8, packets: Vec<Vec<u8>>, mask: Vec<u8> },
 }
 
 impl Update {
     pub fn wire_len(&self) -> usize {
         match self {
             Update::Tile { data, .. } => 8 + TileHeader::LEN + data.len(),
-            Update::Pyro { packets, .. } => 8 + 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>(),
+            Update::Pyro { packets, mask, .. } => 8 + 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len(),
         }
     }
 }
@@ -51,6 +58,11 @@ pub struct Encoder {
 
 /// Wider than this fraction of the budget → PyroWave (if available).
 const PYRO_MIN_AREA_FRACTION: f64 = 0.02;
+/// At most this many PyroWave rectangles per frame.
+const MAX_CLUSTERS: usize = 4;
+/// Merge two clusters when their joint bounding box wastes at most this
+/// fraction more area than the two boxes alone.
+const MERGE_WASTE: f64 = 0.5;
 /// Lossy tiles must be unchanged for this many frames before refinement.
 const REFINE_AFTER_FRAMES: u32 = 2;
 
@@ -164,35 +176,69 @@ impl Encoder {
         }
         stats.changed_tiles = changed.iter().filter(|c| **c).count();
 
-        // 3. Lossless runs for changed tiles.
-        let runs = self.runs(|i| changed[i]);
-        let mut updates = self.compress_runs(&runs);
-        let lossless: usize = updates.iter().map(|u| u.wire_len()).sum();
+        // 3. Group changed tiles into clusters; lossless runs per cluster.
+        let (label, boxes) = self.clusters(&changed);
+        let mut per: Vec<Vec<Update>> = (0..boxes.len())
+            .map(|k| self.compress_runs(&self.runs(|i| changed[i] && label[i] == k as u16)))
+            .collect();
+        let size = |u: &[Update]| u.iter().map(|u| u.wire_len()).sum::<usize>();
+        let mut cost: Vec<usize> = per.iter().map(|u| size(u)).collect();
+        let lossless: usize = cost.iter().sum();
 
-        // 4. Over budget → PyroWave for the changed area's bounding box.
-        let area_frac = stats.changed_tiles as f64 / (self.cols * self.rows) as f64;
-        if lossless > budget && self.pyro.is_some() && area_frac >= PYRO_MIN_AREA_FRACTION
-            && let Some(bbox) = self.bbox(&changed) {
-                match self.encode_pyro(bbox, budget.saturating_sub(4096).max(16 * 1024)) {
-                    Ok(u) => {
-                        stats.pyro_bytes = u.wire_len();
-                        updates = vec![u];
-                        self.mark(bbox, |enc, i| enc.lossy[i] = true);
-                    }
-                    Err(e) => {
-                        log::warn!("PyroWave encode failed; lossless only from now on: {e:#}");
-                        self.pyro = None;
-                    }
+        // 4. Over budget → the clusters that cost most go as PyroWave, one
+        // rectangle each, until the rest fits.
+        let mut pyro_k: Vec<usize> = vec![];
+        if lossless > budget && self.pyro.is_some() {
+            let n_tiles = (self.cols * self.rows) as f64;
+            let mut order: Vec<usize> = (0..boxes.len()).collect();
+            order.sort_by_key(|k| std::cmp::Reverse(cost[*k]));
+            let mut rest = lossless;
+            for k in order {
+                if rest + pyro_k.len() * 16 * 1024 <= budget {
+                    break;
                 }
+                let tiles = label.iter().filter(|l| **l == k as u16).count();
+                if (tiles as f64 / n_tiles) < PYRO_MIN_AREA_FRACTION {
+                    continue;
+                }
+                rest -= cost[k];
+                pyro_k.push(k);
             }
-        if stats.pyro_bytes == 0 {
-            stats.lossless_bytes = lossless;
-            for (i, ch) in changed.iter().enumerate() {
-                if *ch {
-                    self.lossy[i] = false;
+            if !pyro_k.is_empty() {
+                let rects: Vec<Rect> = pyro_k.iter().map(|k| self.snap_box(boxes[*k])).collect();
+                let area: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
+                let pool = budget.saturating_sub(rest + 4096);
+                for (k, r) in pyro_k.clone().into_iter().zip(rects) {
+                    let share = (pool as u64 * (r.w as u64 * r.h as u64) / area.max(1)) as usize;
+                    let mask = self.mask(r, |i| label[i] == k as u16);
+                    match self.encode_pyro(r, share.max(16 * 1024), mask) {
+                        Ok(u) => {
+                            stats.pyro_bytes += u.wire_len();
+                            cost[k] = 0;
+                            per[k] = vec![u];
+                            for (l, lossy) in label.iter().zip(self.lossy.iter_mut()) {
+                                if *l == k as u16 {
+                                    *lossy = true;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("PyroWave encode failed; lossless only from now on: {e:#}");
+                            self.pyro = None;
+                            pyro_k.retain(|x| *x != k);
+                            break;
+                        }
+                    }
                 }
             }
         }
+        for (i, ch) in changed.iter().enumerate() {
+            if *ch && !pyro_k.contains(&(label[i] as usize)) {
+                self.lossy[i] = false;
+            }
+        }
+        stats.lossless_bytes = cost.iter().sum();
+        let mut updates: Vec<Update> = per.into_iter().flatten().collect();
 
         // 5. Refinement of settled lossy tiles with what's left of the budget.
         let used: usize = updates.iter().map(|u| u.wire_len()).sum();
@@ -289,45 +335,117 @@ impl Encoder {
             .collect()
     }
 
-    /// Bounding box of `tiles`, grown to multiples of 128 px (or the full
-    /// dimension) so few distinct encoder sizes are used.
-    fn bbox(&self, tiles: &[bool]) -> Option<Rect> {
-        let (mut c0, mut r0, mut c1, mut r1) = (u32::MAX, u32::MAX, 0, 0);
-        for r in 0..self.rows {
-            for c in 0..self.cols {
-                if tiles[(r * self.cols + c) as usize] {
-                    c0 = c0.min(c);
-                    r0 = r0.min(r);
-                    c1 = c1.max(c + 1);
-                    r1 = r1.max(r + 1);
+    /// Group changed tiles into at most MAX_CLUSTERS clusters. Returns a
+    /// label per tile (u16::MAX = unchanged) and each cluster's tile box
+    /// (c0, r0, c1, r1), exclusive ends. Tiles up to one tile apart join the
+    /// same cluster; boxes are then merged while that wastes little area.
+    fn clusters(&self, changed: &[bool]) -> (Vec<u16>, Vec<[u32; 4]>) {
+        let (cols, rows) = (self.cols as i32, self.rows as i32);
+        let mut comp = vec![u16::MAX; changed.len()];
+        let mut boxes: Vec<[u32; 4]> = vec![];
+        let mut stack = vec![];
+        for start in 0..changed.len() {
+            if !changed[start] || comp[start] != u16::MAX {
+                continue;
+            }
+            let id = boxes.len() as u16;
+            let mut b = [u32::MAX, u32::MAX, 0, 0];
+            comp[start] = id;
+            stack.push(start);
+            while let Some(i) = stack.pop() {
+                let (c, r) = ((i as i32) % cols, (i as i32) / cols);
+                b = [b[0].min(c as u32), b[1].min(r as u32), b[2].max(c as u32 + 1), b[3].max(r as u32 + 1)];
+                for dr in -2..=2 {
+                    for dc in -2..=2 {
+                        let (nc, nr) = (c + dc, r + dr);
+                        if nc < 0 || nr < 0 || nc >= cols || nr >= rows {
+                            continue;
+                        }
+                        let j = (nr * cols + nc) as usize;
+                        if changed[j] && comp[j] == u16::MAX {
+                            comp[j] = id;
+                            stack.push(j);
+                        }
+                    }
                 }
             }
+            boxes.push(b);
         }
-        if c0 == u32::MAX {
-            return None;
-        }
-        let t = self.tile;
-        let (x, w) = snap(c0 * t, (c1 * t).min(self.width), self.width);
-        let (y, h) = snap(r0 * t, (r1 * t).min(self.height), self.height);
-        Some(Rect { x, y, w, h })
-    }
-
-    fn mark(&mut self, r: Rect, f: impl Fn(&mut Self, usize)) {
-        let t = self.tile;
-        for row in r.y / t..(r.y + r.h).div_ceil(t).min(self.rows) {
-            for col in r.x / t..(r.x + r.w).div_ceil(t).min(self.cols) {
-                f(self, (row * self.cols + col) as usize);
+        // Merge: overlapping boxes always, others while cheap or too many.
+        let area = |b: &[u32; 4]| ((b[2] - b[0]) * (b[3] - b[1])) as f64;
+        let join = |a: &[u32; 4], b: &[u32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+        let mut map: Vec<u16> = (0..boxes.len() as u16).collect();
+        let mut live: Vec<Option<[u32; 4]>> = boxes.into_iter().map(Some).collect();
+        loop {
+            let ids: Vec<usize> = (0..live.len()).filter(|i| live[*i].is_some()).collect();
+            let mut best: Option<(f64, usize, usize)> = None;
+            for (x, &a) in ids.iter().enumerate() {
+                for &b in &ids[x + 1..] {
+                    let (ba, bb) = (live[a].unwrap(), live[b].unwrap());
+                    let waste = area(&join(&ba, &bb)) / (area(&ba) + area(&bb)) - 1.0;
+                    if best.is_none_or(|(w, ..)| waste < w) {
+                        best = Some((waste, a, b));
+                    }
+                }
+            }
+            match best {
+                Some((w, a, b)) if w <= MERGE_WASTE || ids.len() > MAX_CLUSTERS => {
+                    live[a] = Some(join(&live[a].unwrap(), &live[b].unwrap()));
+                    live[b] = None;
+                    for m in map.iter_mut() {
+                        if *m == b as u16 {
+                            *m = a as u16;
+                        }
+                    }
+                }
+                _ => break,
             }
         }
+        // Renumber densely.
+        let ids: Vec<usize> = (0..live.len()).filter(|i| live[*i].is_some()).collect();
+        let boxes = ids.iter().map(|i| live[*i].unwrap()).collect();
+        let label = comp
+            .into_iter()
+            .map(|c| if c == u16::MAX { c } else { ids.iter().position(|i| *i == map[c as usize] as usize).unwrap() as u16 })
+            .collect();
+        (label, boxes)
     }
 
-    fn encode_pyro(&mut self, r: Rect, max_bytes: usize) -> anyhow::Result<Update> {
+    /// A cluster's tile box in pixels, grown to multiples of 128 px (or the
+    /// full dimension) so few distinct encoder sizes are used.
+    fn snap_box(&self, b: [u32; 4]) -> Rect {
+        let t = self.tile;
+        let (x, w) = snap(b[0] * t, (b[2] * t).min(self.width), self.width);
+        let (y, h) = snap(b[1] * t, (b[3] * t).min(self.height), self.height);
+        Rect { x, y, w, h }
+    }
+
+    /// Tile mask for a PyroWave rect: one bit per stream tile it overlaps.
+    fn mask(&self, r: Rect, pick: impl Fn(usize) -> bool) -> Vec<u8> {
+        let t = self.tile;
+        let (c0, r0) = (r.x / t, r.y / t);
+        let (c1, r1) = ((r.x + r.w).div_ceil(t).min(self.cols), (r.y + r.h).div_ceil(t).min(self.rows));
+        let n = ((c1 - c0) * (r1 - r0)) as usize;
+        let mut m = vec![0u8; n.div_ceil(8)];
+        let mut bit = 0;
+        for row in r0..r1 {
+            for col in c0..c1 {
+                if pick((row * self.cols + col) as usize) {
+                    m[bit / 8] |= 1 << (bit % 8);
+                }
+                bit += 1;
+            }
+        }
+        m
+    }
+
+    fn encode_pyro(&mut self, r: Rect, max_bytes: usize, mask: Vec<u8>) -> anyhow::Result<Update> {
         let mut planes = Planes::new(r.w as usize, r.h as usize, self.pyro_chroma);
         let stride = self.width as usize * 3;
         let src = &self.shadow[(r.y as usize * stride + r.x as usize * 3)..];
         pyrowave::rgb_to_planes(src, stride, &mut planes);
         let packets = self.pyro.as_mut().unwrap().encode(&mut planes, max_bytes)?;
-        Ok(Update::Pyro { rect: r, chroma: (self.pyro_chroma == pyrowave::CHROMA_444) as u8, packets })
+        Ok(Update::Pyro { rect: r, chroma: (self.pyro_chroma == pyrowave::CHROMA_444) as u8, packets, mask })
     }
 }
 
@@ -364,6 +482,44 @@ mod tests {
 
     fn frame(data: &[u8], w: u32, h: u32, damage: Vec<Rect>) -> Frame<'_> {
         Frame { width: w, height: h, stride: w * 4, format: PixelFormat::Bgrx, data, damage, time_us: 0 }
+    }
+
+    fn tiles(enc: &Encoder, on: &[(u32, u32)]) -> Vec<bool> {
+        let mut t = vec![false; (enc.cols * enc.rows) as usize];
+        for (c, r) in on {
+            t[(r * enc.cols + c) as usize] = true;
+        }
+        t
+    }
+
+    #[test]
+    fn clusters_group_nearby_and_split_distant() {
+        let enc = Encoder::new(2200, 1440, 64, None, true); // 35x23 tiles
+        // Two blobs far apart, one with a 1-tile gap inside.
+        let t = tiles(&enc, &[(1, 1), (2, 1), (4, 1), (30, 20), (31, 20)]);
+        let (label, boxes) = enc.clusters(&t);
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(label[(enc.cols + 1) as usize], label[(enc.cols + 4) as usize]);
+        assert_ne!(label[(enc.cols + 1) as usize], label[(20 * enc.cols + 30) as usize]);
+        assert_eq!(label[0], u16::MAX);
+        // Many scattered tiles collapse to at most MAX_CLUSTERS.
+        let pts: Vec<(u32, u32)> = (0..8).map(|i| (i * 4, (i * 3) % 23)).collect();
+        let (label, boxes) = enc.clusters(&tiles(&enc, &pts));
+        assert!(boxes.len() <= MAX_CLUSTERS);
+        for (c, r) in pts {
+            assert!((label[(r * enc.cols + c) as usize] as usize) < boxes.len());
+        }
+    }
+
+    #[test]
+    fn mask_marks_only_picked_tiles() {
+        let enc = Encoder::new(2200, 1440, 64, None, true);
+        let t = tiles(&enc, &[(2, 1), (3, 2)]);
+        let r = enc.snap_box([2, 1, 4, 3]); // 128x128 at (128, 64)
+        assert_eq!((r.x, r.y, r.w, r.h), (128, 64, 128, 128));
+        let m = enc.mask(r, |i| t[i]);
+        // 2x2 tiles: (2,1)=bit0, (3,1)=bit1, (2,2)=bit2, (3,2)=bit3.
+        assert_eq!(m, vec![0b1001]);
     }
 
     #[test]

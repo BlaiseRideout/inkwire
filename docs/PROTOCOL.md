@@ -352,6 +352,15 @@ valid.
 | 9 | u8[3] | reserved |
 | 12 | u32 | `num_packets` |
 | 16 | … | `num_packets` × (`u32 size` + `size` bytes): the packets of one PyroWave frame for a `w`×`h` image, as produced by `pyrowave_encoder_packetize` |
+| … | u8[⌈n/8⌉] | `mask` — one bit per tile of the `CONFIGURE` tile grid that the rectangle overlaps: columns `⌊x/tile⌋ … ⌈(x+w)/tile⌉−1`, rows likewise, row-major, LSB first, `n` = columns × rows |
+
+The device decodes the whole rectangle but **writes only the tiles whose
+mask bit is set** (each clipped to the rectangle). The other tiles keep the
+pixels the device already has, so unchanged content inside the rectangle
+stays lossless. The host encodes whole regions (it groups nearby changed
+tiles into up to 4 rectangles per frame and sends one `PYROWAVE` per
+rectangle) because the wavelet does better on a continuous region than on
+separate tiles, and uses the mask so only changed tiles turn lossy.
 
 The device feeds each packet to `pyrowave_decoder_push_packet` in order, then
 decodes once `pyrowave_decoder_decode_is_ready(dec, false)` is true (it will
@@ -367,7 +376,7 @@ A device that cannot run PyroWave (it needs Vulkan 1.3 with
 then sends lossless tiles only and lets the frame rate drop on large motion.
 
 Colour: BT.709 matrix, full range, sRGB transfer (also signalled in the
-PyroWave sequence header). The device decodes to RGB and writes the rectangle.
+PyroWave sequence header). The device decodes to RGB and writes the masked tiles.
 
 ### 5.5 `FRAME_END` (H→D)
 
