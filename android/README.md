@@ -10,7 +10,7 @@ wire protocol.
 |---|---|
 | `native/` | Platform-neutral C++17 client core: protocol engine (`session.cpp`), lossless tile decode (`tile_codec.cpp`), Vulkan compositor and swapchain (`compositor.cpp`, `targets.cpp`), PyroWave GPU decode (`pyrowave_stage_impl.cpp`). Built into the app and on Linux for tests. |
 | `app/src/main/cpp/` | JNI bridge (Android surface, session thread). |
-| `app/src/main/java/.../` | Kotlin: `MainActivity` (surface, display mode, settings overlay), `InputCapture` (pen/touch/keys to PEN/TOUCH/KEY), `Connections` (AOA, adb, Wi-Fi + mDNS), `DeviceProbe` (capabilities for HELLO_DEVICE). |
+| `app/src/main/java/.../` | Kotlin: `MainActivity` (surface, panel-rate reporting, settings overlay), `InputCapture` (pen/touch/keys to PEN/TOUCH/KEY), `Connections` (AOA, adb, Wi-Fi + mDNS), `DeviceProbe` (capabilities for HELLO_DEVICE). |
 | `third_party/` | Submodules built from source: PyroWave, Granite (volk, Vulkan backend for PyroWave), LZ4, zstd. No prebuilt binaries. |
 
 ## How a frame gets to the screen

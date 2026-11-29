@@ -29,7 +29,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
 
 /**
  * The whole app: a full-screen Vulkan surface showing the desktop, plus an overlay for
@@ -60,7 +59,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var connections: Connections
     private lateinit var info: DeviceProbe.Info
     private var ui = Ui.WAITING
-    private var refreshHz = 0f
+    private var reportedPanelMhz = 0
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("inkwire", Context.MODE_PRIVATE) }
 
@@ -349,19 +348,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun onConfigure(width: Int, height: Int, refreshMhz: Int) = runOnUiThread {
         input.streamWidth = width
         input.streamHeight = height
-        refreshHz = refreshMhz / 1000f
-        selectDisplayMode()
-        applyFrameRate()
-        reportRefreshIfMatched()
+        reportedPanelMhz = 0
+        reportPanelRate()
         if (ui != Ui.MENU) setUi(Ui.CONNECTED)
     }
 
-    /** SET_REFRESH: switch the panel live (e.g. 90 -> 60 Hz in prefer-quality mode). */
-    private fun onRefresh(refreshMhz: Int) = runOnUiThread {
-        refreshHz = refreshMhz / 1000f
-        selectDisplayMode()
-        applyFrameRate()
-        reportRefreshIfMatched()
+    /**
+     * SET_REFRESH only tells us the rate the host now streams at. The tablet never changes its
+     * display mode for the host: the host adapts to the panel, not the other way round.
+     */
+    private fun onRefresh(refreshMhz: Int) {
+        android.util.Log.i("inkwire", "host streams at ${refreshMhz / 1000f} Hz; panel stays at ${currentDisplay().refreshRate} Hz")
     }
 
     private fun onPreset(preset: Int) = runOnUiThread {
@@ -373,15 +370,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun currentDisplay() =
         (if (Build.VERSION.SDK_INT >= 30) display else null) ?: @Suppress("DEPRECATION") windowManager.defaultDisplay
 
-    /** Confirms the switch to the host once the panel actually runs at the requested rate. */
-    private fun reportRefreshIfMatched() {
-        val actual = currentDisplay().refreshRate
-        if (refreshHz > 0f && abs(actual - refreshHz) < 1f) bridge.reportRefresh((actual * 1000f).toInt())
+    /** Tells the host the rate the panel actually runs at (STATS), whenever it changes. */
+    private fun reportPanelRate() {
+        val mhz = (currentDisplay().refreshRate * 1000f).toInt()
+        if (mhz != reportedPanelMhz) {
+            reportedPanelMhz = mhz
+            bridge.reportRefresh(mhz)
+        }
     }
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId == currentDisplay().displayId) reportRefreshIfMatched()
+            if (displayId == currentDisplay().displayId) reportPanelRate()
         }
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
@@ -394,6 +394,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (modes.contentEquals(info.refreshMhz)) return
             info = info.copy(refreshMhz = modes)
             bridge.setDisplayModes(modes)
+            applyFrameRate()
         }
     }
 
@@ -410,21 +411,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    /** Switch the panel to the refresh rate the host asked for (e.g. 90 Hz on the MovinkPad). */
-    private fun selectDisplayMode() {
-        if (refreshHz <= 0f) return
-        val display = currentDisplay()
-        val cur = display.mode
-        val best = display.supportedModes
-            .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
-            .minByOrNull { abs(it.refreshRate - refreshHz) } ?: return
-        window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
-    }
-
+    /**
+     * Votes for the native rate (the highest the user's display setting allows) so adaptive
+     * panels don't idle lower while we stream. It never asks for more than the user's setting
+     * and never follows the host.
+     */
     private fun applyFrameRate() {
-        if (Build.VERSION.SDK_INT >= 30 && refreshHz > 0f) {
+        val hz = (info.refreshMhz.firstOrNull() ?: 0) / 1000f
+        if (Build.VERSION.SDK_INT >= 30 && hz > 0f) {
             val s = surfaceView.holder.surface
-            if (s.isValid) s.setFrameRate(refreshHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            if (s.isValid) s.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
         }
     }
 
