@@ -166,7 +166,8 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeS
 // keeps ownership of fd and closes it afterwards.
 JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeRunSession(JNIEnv *env, jobject,
                                                                                           jlong h, jint fd,
-                                                                                          jstring wifi_addrs) {
+                                                                                          jstring wifi_addrs,
+                                                                                          jstring link_name) {
     App *a = from(h);
     JavaVM *vm = a->vm;
     jobject bridge = a->bridge;
@@ -179,6 +180,9 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
     const char *wa = env->GetStringUTFChars(wifi_addrs, nullptr);
     info.wifi_addrs = wa;
     env->ReleaseStringUTFChars(wifi_addrs, wa);
+    const char *ln = env->GetStringUTFChars(link_name, nullptr);
+    info.link_name = ln;
+    env->ReleaseStringUTFChars(link_name, ln);
 
     Session *self = nullptr;
     SessionCallbacks cb;
@@ -276,6 +280,17 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeS
     std::lock_guard<std::mutex> lock(a->mu);
     a->info.preset = uint8_t(preset);
     if (a->session) a->session->set_preset(uint8_t(preset));
+}
+
+JNIEXPORT jstring JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeDebugStats(JNIEnv *env, jobject,
+                                                                                            jlong h) {
+    App *a = from(h);
+    std::string text;
+    {
+        std::lock_guard<std::mutex> lock(a->mu);
+        text = a->session ? format_debug_stats(a->session->debug_stats()) : "Stats: not connected";
+    }
+    return env->NewStringUTF(text.c_str());
 }
 
 // The user changed the tablet's refresh setting: future HELLOs and the current

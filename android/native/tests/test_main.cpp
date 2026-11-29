@@ -98,8 +98,9 @@ struct FakeHost {
         m.insert(m.end(), payload.begin(), payload.end());
         return m;
     }
-    void send_frame(uint32_t id, uint32_t cfg, const std::vector<std::vector<uint8_t>> &tiles) {
-        inkw_frame_begin fb{id, cfg, 0, uint32_t(tiles.size())};
+    void send_frame(uint32_t id, uint32_t cfg, const std::vector<std::vector<uint8_t>> &tiles,
+                    uint64_t capture_us = 0) {
+        inkw_frame_begin fb{id, cfg, capture_us, uint32_t(tiles.size())};
         w.send(INKW_FRAME_BEGIN, &fb, sizeof(fb));
         uint32_t bytes = 0;
         for (auto &t : tiles) {
@@ -428,6 +429,41 @@ static void test_lifecycle(VkContext &ctx) {
         close(sv[0]);
         close(sv[1]);
     }
+    // 7) Debug stats: HOST_STATS gives the clock offset, so capture-to-present
+    //    latency shows up in the extended STATS and in the overlay snapshot.
+    run(5000, [](FakeHost &h, Session &s) {
+        const int64_t offset = 1000;  // device clock 1 ms ahead of the host
+        uint8_t hs[56] = {};
+        uint32_t streaming = 90000;
+        std::memcpy(hs + 52, &streaming, 4);
+        uint32_t budget = 300000, rtt = 2500;
+        std::memcpy(hs, &budget, 4);
+        std::memcpy(hs + 8, &rtt, 4);
+        std::memcpy(hs + 16, &offset, 8);
+        h.w.send(0x000C, hs, sizeof(hs));
+        auto tile = FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_LZ4, solid_rgb(64, 64, 1, 2, 3));
+        auto host_now = [&] { return now_ns() / 1000 - uint64_t(offset); };
+        std::vector<uint8_t> p;
+        for (uint32_t i = 1; i <= 3; i++) {
+            h.send_frame(i, 1, {tile}, host_now() - 5000);  // captured 5 ms ago
+            CHECK(h.expect(INKW_FRAME_ACK, p));
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        }
+        CHECK(h.expect(INKW_STATS, p));
+        CHECK(p.size() >= 36);
+        uint32_t f[9];
+        std::memcpy(f, p.data(), 36);
+        CHECK(f[4] >= 1);                       // frames_presented
+        CHECK(f[5] >= 5000 && f[5] < 1000000);  // latency_mean_us
+        CHECK(f[7] > 0);                        // primary_rx_kbps
+        DebugStats d = s.debug_stats();
+        CHECK(d.valid && d.host_valid && d.latency_mean_ms >= 5.f && d.lossless_share > 0.99f);
+        CHECK(d.lossless_ratio > 10.f && d.rtt_ms == 2.5f && d.host_refresh_hz == 90.f);
+        std::string text = format_debug_stats(d);
+        CHECK(text.find("Latency capture to screen") != std::string::npos);
+        std::printf("%s\n", text.c_str());
+        ::shutdown(h.fd, SHUT_RDWR);
+    }, END_LOST);
     // 6) PINGs keep a session alive past the idle timeout.
     run(300, [](FakeHost &h, Session &s) {
         for (int i = 0; i < 6; i++) {

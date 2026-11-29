@@ -53,6 +53,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var holdButton: TextView
     private lateinit var resumeButton: TextView
     private lateinit var qualityToggle: CheckBox
+    private lateinit var statsText: TextView
     private var applyingHostPreset = false
     private lateinit var bridge: NativeBridge
     private lateinit var input: InputCapture
@@ -84,6 +85,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         root.setBackgroundColor(Color.BLACK)
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
         root.addView(buildOverlay(), FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        statsText = TextView(this).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 12f
+            setTextColor(0xFFE0FFE0.toInt())
+            setBackgroundColor(0xB0000000.toInt())
+            setPadding(16, 12, 16, 12)
+            isClickable = false
+            isFocusable = false
+            visibility = View.GONE
+        }
+        root.addView(statsText, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
         setContentView(root)
         hideSystemBars()
 
@@ -138,6 +150,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             input.ignoreTouchWhilePenInRange = it
         })
         settings.addView(toggle("Lowest latency presentation", KEY_LOW_LATENCY, true) { bridge.setLowLatency(it) })
+        settings.addView(toggle("Show debug stats", KEY_STATS, false) { showStats(it) })
         overlay.addView(settings)
         return overlay
     }
@@ -222,6 +235,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         }
 
+    // ---------------- debug stats ----------------
+
+    private val statsTick = object : Runnable {
+        override fun run() {
+            statsText.text = bridge.debugStats()
+            handler.postDelayed(this, STATS_INTERVAL_MS)
+        }
+    }
+
+    private fun showStats(on: Boolean) {
+        handler.removeCallbacks(statsTick)
+        statsText.visibility = if (on) View.VISIBLE else View.GONE
+        if (on) statsTick.run()
+    }
+
     private fun listen() = connections.listen(prefs.getBoolean(KEY_WIFI, false), info.name)
 
     // ---------------- life cycle ----------------
@@ -230,11 +258,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         super.onStart()
         sendDeviceEvent(Proto.DEV_FOREGROUND)
         handleAccessoryIntent(intent)
+        showStats(prefs.getBoolean(KEY_STATS, false))
     }
 
     override fun onStop() {
         // Screen off or app hidden: tell the host to pause frames, but keep the stream.
         sendDeviceEvent(Proto.DEV_BACKGROUND)
+        handler.removeCallbacks(statsTick)
         super.onStop()
     }
 
@@ -404,6 +434,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_PALM = "ignore_touch_with_pen"
         private const val KEY_LOW_LATENCY = "low_latency"
         private const val KEY_QUALITY = "prefer_quality"
+        private const val KEY_STATS = "show_stats"
+        private const val STATS_INTERVAL_MS = 500L
         private const val HOLD_TO_END_MS = 1500L
     }
 }

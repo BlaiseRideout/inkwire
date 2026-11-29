@@ -123,7 +123,7 @@ class Connections(
         val t = Thread({
             Log.i(TAG, "session start: $kind")
             try {
-                bridge.runSession(pfd.fd, wifiAddresses())
+                bridge.runSession(pfd.fd, wifiAddresses(), kind)
             } finally {
                 try { pfd.close() } catch (_: IOException) {}
                 cleanup()

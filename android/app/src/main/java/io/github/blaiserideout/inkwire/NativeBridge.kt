@@ -27,7 +27,12 @@ class NativeBridge(
      * Blocks until the session on [fd] ends. Call from a background thread. Several may run at
      * once: a newer connection takes over the screen when its handshake completes.
      */
-    fun runSession(fd: Int, wifiAddrs: String) { if (ok) nativeRunSession(handle, fd, wifiAddrs) }
+    fun runSession(fd: Int, wifiAddrs: String, linkName: String) {
+        if (ok) nativeRunSession(handle, fd, wifiAddrs, linkName)
+    }
+
+    /** Multi-line debug stats for the current session (last one-second window). */
+    fun debugStats(): String = if (ok) nativeDebugStats(handle) else "Vulkan is not available"
     /** Stops every running session without BYE (app shutting down). */
     fun stopSessions() { if (ok) nativeStopSession(handle) }
     /** Intentional end from the tablet: BYE reason 1. */
@@ -65,7 +70,8 @@ class NativeBridge(
     private external fun nativeDestroy(handle: Long)
     private external fun nativeHasPyroWave(handle: Long): Boolean
     private external fun nativeSetSurface(handle: Long, surface: android.view.Surface?)
-    private external fun nativeRunSession(handle: Long, fd: Int, wifiAddrs: String)
+    private external fun nativeRunSession(handle: Long, fd: Int, wifiAddrs: String, linkName: String)
+    private external fun nativeDebugStats(handle: Long): String
     private external fun nativeStopSession(handle: Long)
     private external fun nativeEndSession(handle: Long)
     private external fun nativeSend(handle: Long, type: Int, buf: ByteBuffer, len: Int): Boolean

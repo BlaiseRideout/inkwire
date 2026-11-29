@@ -34,7 +34,38 @@ struct DeviceInfo {
     std::string wifi_addrs;
     // 0 = prefer responsiveness, 1 = prefer quality (drop refresh before going lossy).
     uint8_t preset = 0;
+    // How this stream reached us ("USB (accessory)", "Wi-Fi 192.168.1.5"), for the stats overlay.
+    std::string link_name;
 };
+
+// One second of measurements for the debug overlay (and the host via STATS).
+// Rates are per second over the last completed window. -1 means unknown.
+struct DebugStats {
+    bool valid = false;
+    std::string link;
+    bool aux_connected = false;
+    float window_s = 0;
+    float fps_received = 0, fps_presented = 0, refresh_hz = 0;
+    float decode_mean_ms = 0, decode_max_ms = 0;
+    // Host capture to present on the tablet (needs HOST_STATS clock offset).
+    float latency_mean_ms = -1, latency_max_ms = -1;
+    // First byte of the frame received to present, measured on the tablet alone.
+    float receive_to_present_ms = 0;
+    float primary_rx_mbps = 0, aux_rx_mbps = 0;
+    // Updates by kind: bitrate and share of updated pixels.
+    float lossless_mbps = 0, lossless_ratio = 0, lossless_share = 0;
+    float pyrowave_mbps = 0, pyrowave_share = 0;
+    float refine_mbps = 0, refines_per_s = 0;
+    // From HOST_STATS.
+    bool host_valid = false;
+    float budget_primary_mbps = 0, budget_aux_mbps = 0, rtt_ms = 0;
+    float host_capture_fps = 0, host_skipped_fps = 0, encode_ms = 0, input_ms = -1;
+    float host_tx_primary_mbps = 0, host_tx_aux_mbps = 0;
+    float host_compressed_fps = 0, host_refresh_hz = 0;
+};
+
+// Multi-line text for the overlay.
+std::string format_debug_stats(const DebugStats &s);
 
 struct SessionCallbacks {
     // CONFIGURE arrived: the app should switch the panel to refresh_mhz.
@@ -97,6 +128,9 @@ public:
     // [0] = native target). The host answers with SET_REFRESH.
     void set_display_modes(const std::vector<uint32_t> &refresh_mhz);
 
+    // Latest completed one-second window (any thread).
+    DebugStats debug_stats() const;
+
     // Test hooks.
     Compositor *compositor() { return compositor_.get(); }
     uint64_t frames_presented() const { return frames_presented_; }
@@ -158,11 +192,27 @@ private:
     std::atomic<uint8_t> preset_{0};
     void handle_set_refresh(const uint8_t *p, uint32_t len);
     std::atomic<uint64_t> frames_presented_{0}, refines_applied_{0}, refines_dropped_{0};
-    // STATS accumulation
-    uint64_t stats_t0_ = 0;
-    uint32_t stats_frames_ = 0;
-    uint64_t stats_decode_sum_ = 0;
-    uint32_t stats_decode_max_ = 0;
+    // Stats window, owned by the primary thread; aux counters are cumulative atomics.
+    struct Window {
+        uint64_t t0 = 0, rx0 = 0, aux_rx0 = 0, refine_bytes0 = 0, refine_px0 = 0, refines0 = 0;
+        uint32_t frames_rx = 0, frames_presented = 0;
+        uint64_t decode_sum = 0;
+        uint32_t decode_max = 0;
+        uint64_t lat_sum = 0, local_sum = 0;
+        uint32_t lat_max = 0, lat_n = 0;
+        uint64_t lossless_bytes = 0, lossless_raw = 0, lossless_px = 0, pw_bytes = 0, pw_px = 0;
+    };
+    Window win_;
+    const FdReader *primary_reader_ = nullptr;
+    std::atomic<uint64_t> aux_rx_bytes_{0}, refine_bytes_{0}, refine_px_{0};
+    std::atomic<bool> aux_connected_{false};
+    // HOST_STATS (latest), clock offset device minus host in µs.
+    std::atomic<bool> have_offset_{false};
+    std::atomic<int64_t> clock_offset_us_{0};
+    void handle_host_stats(const uint8_t *p, uint32_t len);
+    mutable std::mutex dbg_mu_;
+    DebugStats dbg_;  // published snapshot
+    DebugStats host_part_;  // host fields, merged into each snapshot
 };
 
 }  // namespace inkwire
