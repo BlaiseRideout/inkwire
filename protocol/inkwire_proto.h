@@ -166,6 +166,8 @@ struct inkw_pong {
     uint64_t device_us;
 };
 
+/* SET_REFRESH: informational, the rate the host now streams at. The device
+ * keeps its panel mode; the host follows the tablet's refresh. */
 struct inkw_set_refresh {
     uint32_t refresh_mhz;
 };
@@ -187,7 +189,7 @@ struct inkw_stats {
     uint32_t frames;
     uint32_t mean_decode_us;
     uint32_t max_decode_us;
-    uint32_t refresh_mhz;
+    uint32_t refresh_mhz; /* panel's actual rate; also sent on change and after CONFIGURE */
     uint32_t frames_presented;
     uint32_t latency_mean_us; /* capture to present; 0 until the first HOST_STATS */
     uint32_t latency_max_us;
