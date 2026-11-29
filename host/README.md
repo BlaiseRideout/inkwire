@@ -1,0 +1,161 @@
+# inkwire-host
+
+Linux side of Inkwire: creates a virtual monitor sized for the tablet,
+streams it to the Android app, and turns pen/touch from the tablet into
+virtual input devices. Works on **Hyprland** and **Sway** (wlroots).
+
+## Install
+
+```sh
+./install.sh                # build, install to ~/.local/bin, add "Inkwire" to your app launcher
+./install.sh --autostart    # ...and launch at login
+./install.sh --uinput       # ...and give your user access to /dev/uinput (uses sudo; log out and back in)
+./install.sh --uninstall
+```
+
+Needs Rust (`cargo`) and `adb` (android-tools). `--prefix DIR` installs
+somewhere else.
+
+**Launch at login** can also be switched from the tray menu or with
+`inkwire-host --autostart on|off`. It writes `~/.config/autostart/inkwire.desktop`
+(run by KDE, GNOME, and Hyprland/Sway configs that run `dex -a`, uwsm or
+systemd's xdg-autostart). If your Hyprland config runs none of those, it also
+adds one marked startup line to it: `hl.on("hyprland.start", …)  -- inkwire-autostart`
+in `hyprland.lua` (Hyprland 0.55+), or `exec-once = …` in `hyprland.conf` on
+older versions (editing through a symlink if your config lives in a dotfiles repo) and
+removes it when turned off. Only one
+`inkwire-host` runs at a time, so starting it twice is harmless. At login it
+waits quietly in the tray until the tablet connects.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+### PyroWave (optional, recommended)
+
+Without it the host sends lossless tiles only, and the frame rate drops
+during large motion. Build and install the shared library:
+
+```sh
+git clone https://github.com/Themaister/pyrowave && cd pyrowave
+./checkout_granite.sh
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$HOME/.local
+ninja -C build install
+```
+
+The host finds `libpyrowave-shared.so.1` via the normal library path (add
+`$HOME/.local/lib` to `LD_LIBRARY_PATH`), or pass `--pyrowave-lib PATH`.
+Encoding needs a Vulkan 1.3 GPU (any recent NVIDIA/AMD/Intel driver).
+
+### Input permissions
+
+The host creates uinput devices, so your user needs write access to
+`/dev/uinput` (`./install.sh --uinput` does this):
+
+```sh
+echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-inkwire-uinput.rules
+sudo usermod -aG input $USER   # then log out and back in
+sudo udevadm control --reload && sudo udevadm trigger
+```
+
+## Run
+
+Plug in the tablet with USB debugging enabled, open the Inkwire app, then:
+
+```sh
+inkwire-host                         # adb over USB, tablet's native size and refresh
+inkwire-host --touch-gestures --pan space   # host-side gestures for apps without touch support
+inkwire-host --via tcp --addr 192.168.1.50   # Wi-Fi
+inkwire-host --help
+```
+
+The virtual monitor appears to the right of your other monitors (`--position X,Y`
+to change) and is removed when the host exits.
+
+Hyprland: the monitor is `INKWIRE-1`. The host sets its mode to the tablet's;
+its **position** comes from your own rule if you have one (e.g.
+`hl.monitor({ output = "INKWIRE-1", position = "auto-center-down" })` in
+`hyprland.lua`), else `--position`, else Hyprland's `auto`. You can also give it
+workspaces (`hl.workspace_rule({ workspace = "9", monitor = "INKWIRE-1" })`).
+Rules the host sets are applied again after every config reload. The pen, touch and
+pointer devices are mapped to it automatically.
+
+### Touch
+
+Touch is passed through as a real multitouch touchscreen ("Inkwire Touch") on
+the tablet's monitor, separate from the pen, so apps such as Clip Studio Paint
+handle taps, pinch and pan with their own gesture bindings. Palm rejection
+happens on the tablet, from each contact's size and shape: palms are dropped
+or cancelled there (a cancelled touch is lifted as a palm, so no click). On
+top of that, touch is off while the pen is on the screen (not while it
+hovers) and back the moment it lifts, so draw, pan/zoom, draw flows without a
+wait. For apps that don't read
+touch input, `--touch-gestures` turns gestures into shortcuts and pointer actions
+on the host instead (2-finger tap undo, 3-finger tap redo, pinch zoom, 1-finger
+pan; see `--undo`, `--redo`, `--pan`).
+
+## USB: accessory mode or adb
+
+By default (`--via auto`) the host uses, in order:
+
+1. **USB accessory mode (AOA)**: no USB debugging needed, less overhead than
+   adb. Needs `./install.sh --usb` (a udev rule) once. When you plug in an
+   Android device, the tray offers **Use <tablet> over USB**; pick it once and
+   that tablet is switched to accessory mode whenever it's plugged in (saved
+   in `~/.config/inkwire/host.conf`, or pass `--serial`). The first time,
+   Android asks whether to open Inkwire for this accessory: tick *always*.
+   While Inkwire uses it, the tablet's file transfer (MTP) is unavailable.
+2. **adb** (`adb` installed, USB debugging on).
+3. **Wi-Fi**, at the addresses the tablet announced.
+
+It moves up this list by itself when it can (replugging, pairing). `--via
+aoa|adb|tcp` limits it to one (plus Wi-Fi as the fallback).
+
+## Disconnects, sleep and ending a session
+
+- **Tray icon** (StatusNotifierItem: Waybar's `tray` module, KDE, GNOME with
+  AppIndicator). It shows the link and offers *End session…* and
+  *Quit Inkwire…*, each behind a confirmation submenu. `--no-tray` disables it.
+- **Unplugging / dropping Wi-Fi.** Either side drops a link after 3 s without
+  data (pings go every second). The host keeps the virtual monitor and windows
+  for 30 s and reconnects over whatever link is left (USB first, then the
+  tablet's Wi-Fi addresses), resuming the same session.
+- **Replugging.** While on Wi-Fi the host asks the adb server for USB devices every 2 s and
+  moves the session back to USB as soon as the tablet is plugged in.
+- **Tablet sleep.** Frames pause; if the link drops while the tablet sleeps, the
+  monitor is kept for 10 minutes.
+- **Desktop suspend.** The host takes a logind delay inhibitor, tells the
+  tablet (BYE 4), and reconnects after resume.
+- **Ending on purpose** (tray, the tablet's end gesture, or Ctrl+C) removes the
+  monitor right away.
+
+## Refresh, quality and stats
+
+- The host streams at the tablet's **native refresh** (its current display
+  setting: 60 Hz on a MovinkPad set to 60, 120 on a 120 Hz tablet) and follows
+  changes live. `--refresh HZ` caps it.
+- **Prefer responsiveness** (default) keeps that refresh and compresses busy
+  frames with PyroWave, refining them to lossless once still. **Prefer quality**
+  first steps down to 60 Hz (never lower), and only compresses if lossless
+  can't hold 60 Hz either. It steps back up after a few calm seconds. Pick it in
+  the tray, on the tablet, or with `--prefer quality|responsiveness`; the last
+  choice is saved in `~/.config/inkwire/host.conf`.
+- Link speed is measured at connect and re-estimated from frame timing, so a
+  faster link (USB 3 over AOA, better Wi-Fi) raises the budget mid-session.
+  Note that `adb` forwarding itself tops out around 40 MB/s.
+- **Stats** (tray submenu, or `--stats` to log every second): frame rate,
+  capture-to-screen latency, encode time, PyroWave share, bitrate, link speed
+  and use, round trip, and pen/touch input latency. The tablet shows the same
+  in its overlay.
+
+## Test without a tablet
+
+```sh
+inkwire-sim --size 2200x1440 --dump /tmp/fb.png &
+inkwire-host --via tcp --addr 127.0.0.1 --no-input
+```
+
+`inkwire-sim` implements the device side of the protocol and writes what it
+received to the PNG.

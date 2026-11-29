@@ -1,0 +1,59 @@
+//! Settings changed from the tray or the tablet, kept across restarts in
+//! `~/.config/inkwire/host.conf` (`key = value` lines). Command-line flags
+//! override them for that run.
+
+use log::warn;
+use std::path::PathBuf;
+
+fn path() -> PathBuf {
+    crate::autostart::config_dir().join("inkwire").join("host.conf")
+}
+
+fn read() -> Vec<(String, String)> {
+    std::fs::read_to_string(path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+fn get(key: &str) -> Option<String> {
+    read().into_iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn set(key: &str, value: &str) {
+    let mut kv: Vec<(String, String)> = read().into_iter().filter(|(k, _)| k != key).collect();
+    kv.push((key.to_string(), value.to_string()));
+    let text: String = std::iter::once("# Written by inkwire-host; changed from the tray or the tablet.\n".to_string())
+        .chain(kv.iter().map(|(k, v)| format!("{k} = {v}\n")))
+        .collect();
+    let p = path();
+    let r = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, text));
+    if let Err(e) = r {
+        warn!("could not save {}: {e}", p.display());
+    }
+}
+
+/// USB serials of tablets the user chose to use in accessory mode (AOA).
+pub fn aoa_paired() -> Vec<String> {
+    get("aoa_paired").map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default()
+}
+
+pub fn set_aoa_paired(serials: &[String]) {
+    set("aoa_paired", &serials.join(","));
+}
+
+/// "Prefer quality" (true) or "prefer responsiveness" (false), if saved.
+pub fn prefer_quality() -> Option<bool> {
+    match get("prefer")?.as_str() {
+        "quality" => Some(true),
+        "responsiveness" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn set_prefer_quality(q: bool) {
+    set("prefer", if q { "quality" } else { "responsiveness" });
+}

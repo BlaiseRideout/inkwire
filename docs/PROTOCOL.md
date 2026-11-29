@@ -19,7 +19,7 @@ Bindings, in order of preference:
 | Binding | How the stream is made | Notes |
 |---|---|---|
 | `aoa` | Host puts the device into Android Open Accessory mode (manufacturer `Inkwire`, model `InkwireDesktop`, version `0.1`). The stream is the accessory's bulk IN/OUT endpoint pair. | No adb, no TCP overhead. Fastest on USB 2.0. |
-| `adb` | Device app listens on TCP `127.0.0.1:47820`. Host runs `adb forward tcp:47820 tcp:47820` and connects to `127.0.0.1:47820`. | Default during development. |
+| `adb` | Device app listens on TCP `127.0.0.1:47820`. Host asks the adb server (`127.0.0.1:5037`) for `host:transport-usb` then `tcp:47820`, and the socket becomes the stream (same as `adb forward`, without a local port). | Default during development. |
 | `tcp` | Device listens on TCP `0.0.0.0:47820` when the user enables Wi-Fi connections, and advertises mDNS/DNS-SD service `_inkwire._tcp` (TXT `v=0.1`, `name=<device name>`). Host connects to it. | Wi-Fi-only mode: the full protocol (video + input) runs over it when USB is absent. |
 
 **Link selection.** The host prefers USB (`aoa`, then `adb`) as the primary
@@ -31,6 +31,56 @@ this is a new session (full handshake, `FULL` frame).
 
 Exactly one session per stream. Either side closing the stream ends the
 session; the device returns to its "waiting for host" screen.
+
+### 1.1 Liveness, link loss and ending a session
+
+- **Heartbeat.** The host sends `PING` every 1 s on the primary stream, even
+  when no frames are flowing; the device answers each with `PONG`. If the
+  host sees no message at all from the device for **3 s**, or the device sees
+  no message at all from the host for **3 s**, that side treats the link as
+  lost and closes the stream. (USB unplug usually shows up sooner as a read
+  error or AOA detach; Wi-Fi loss usually only shows up as silence.)
+- **Link lost (not ended).** A stream that closes without a `BYE` is a lost
+  link, not the end of the session. The host keeps its virtual monitor and
+  input devices for a **grace period (30 s)** and reconnects over any
+  available link (USB first, then Wi-Fi); the device keeps showing its last
+  frame dimmed with a "reconnecting" overlay and accepts a new connection.
+  A reconnect is a new handshake followed by a `FULL` frame. After the grace
+  period the host removes the monitor and devices and the device goes back
+  to "waiting for host".
+- **Link switching (degrade and upgrade).** When the host reconnects within
+  the grace period, `HELLO_HOST.session_id` equals the previous one. The
+  device then keeps its framebuffer on screen (no "waiting" screen) until the
+  new stream's `FULL` frame arrives. This is how the host moves a live
+  session to another link:
+  - *Degrade:* USB unplugged → host reconnects over Wi-Fi using the
+    addresses from `HELLO_DEVICE.wifi_addrs`.
+  - *Upgrade:* while the primary is Wi-Fi, the host checks for the tablet on
+    USB every 2 s. When it appears, the host opens a new primary over USB
+    (the device must accept a second connection while one is active), and
+    once the USB handshake completes, sends `BYE` reason 5 on the old Wi-Fi
+    stream and closes it, or keeps it as the aux link via `AUX_OFFER`.
+    A device that receives a `HELLO_HOST` with the current `session_id` on a
+    new stream switches to that stream and drops the old one when it
+    receives `BYE` 5 (or after 3 s).
+  The new link's throughput is measured at its handshake, so quality ramps
+  up (or down) to match it.
+- **Aux link lost.** If only the Wi-Fi aux stream drops, nothing else
+  changes; refinement continues over the primary.
+- **Ending a session on purpose** is always a `BYE` with reason 1, after
+  which both sides tear down immediately (no grace period, no reconnect until
+  the user starts a new session). Both UIs must make this hard to trigger by
+  accident (confirmation step or press-and-hold), since it removes the
+  monitor and moves its windows.
+- **Sleep.** The device sends `DEVICE_EVENT` 1 when its screen turns off or
+  the app leaves the foreground, and 2 when it is back; in between the host
+  sends no frames (pings continue while the device is awake enough to answer;
+  if it stops answering, the link-lost rules apply, with a **10 min** grace
+  period instead of 30 s because the device said it was going to sleep).
+  Sleep is **not** a `BYE`: a `BYE` removes the monitor and moves the
+  user's windows, which must not happen every time the tablet dozes. When the desktop is
+  about to suspend, the host sends `BYE` reason 4 and closes; when it resumes
+  it reconnects as after a lost link if the device is still waiting.
 
 On TCP bindings both sides set `TCP_NODELAY`.
 
@@ -69,6 +119,10 @@ Every message is an 8-byte header followed by `length` payload bytes.
 | 0x0006 | `PONG` | D→H |
 | 0x0007 | `BYE` | both |
 | 0x0008 | `STATS` | D→H |
+| 0x0009 | `SET_REFRESH` | H→D |
+| 0x000A | `PREFERENCES` | both |
+| 0x000B | `DISPLAY_MODES` | D→H |
+| 0x000C | `HOST_STATS` | H→D |
 | 0x0010 | `FRAME_BEGIN` | H→D |
 | 0x0011 | `TILE` | H→D |
 | 0x0012 | `PYROWAVE` | H→D |
@@ -117,9 +171,10 @@ side that notices sends `BYE` (reason 2) and closes.
 | 36 | u32 | `max_rx_kbps` — device's estimate of what it can receive (0 = unknown) |
 | 40 | u8 | `num_refresh` (N ≤ 16) |
 | 41 | u8[3] | reserved, 0 |
-| 44 | u32[N] | refresh rates supported by the panel, **millihertz** (e.g. 90000) |
+| 44 | u32[N] | refresh rates supported by the panel at its resolution, **millihertz** (e.g. 90000). **`[0]` is the native target**: the highest rate the tablet's display setting currently allows (a MovinkPad set to 60 Hz sends `[60000, 90000]`). The host streams at `[0]` unless the user caps it lower. |
 | 44+4N | string | device name, e.g. `"Wacom MovinkPad 11"` |
 | … | string | app version |
+| … | string | `wifi_addrs` — comma-separated `ip:port` the device listens on over Wi-Fi, empty if Wi-Fi connections are off (lets the host fall back to Wi-Fi after USB is unplugged) |
 
 ### 4.2 `HELLO_HOST` (H→D)
 
@@ -130,6 +185,7 @@ side that notices sends `BYE` (reason 2) and closes.
 | 6 | u16 | `proto_minor` |
 | 8 | string | host name |
 | … | string | host version |
+| … | u8[16] | `session_id` — random per desktop session; the same value on every reconnect or link switch of that session |
 
 ### 4.3 `CONFIGURE` (H→D)
 
@@ -180,6 +236,59 @@ size, 2 = unsupported codec, 3 = other).
 | 5 | `PEN_ERASER` — distinct eraser tool (Android `TOOL_TYPE_ERASER`) |
 | 6 | `PEN_BUTTONS` — barrel button(s) |
 | 7 | `KEYBOARD` |
+
+### 4.6 `SET_REFRESH` (H→D)
+
+`u32 refresh_mhz`: the rate the host now streams at, one of the rates from
+`HELLO_DEVICE` / `DISPLAY_MODES`. **Informational only.** Unlike `CONFIGURE`
+it keeps the framebuffer valid, and the device never changes its panel mode
+in response: the tablet's display setting is the user's, and the host adapts
+to it, not the other way round. The device may log it or show it in its
+stats. The host does not wait for any reply; it simply sends frames at the
+new rate (e.g. 60 Hz into a 90 Hz panel under prefer quality), and the
+device presents each frame on the next vsync.
+
+The host's rate follows the tablet: `HELLO_DEVICE.refresh[0]`, then each
+`DISPLAY_MODES`, then any change in `STATS.refresh_mhz` (the panel's actual
+rate), capped by the host's `--refresh` limit and lowered by prefer quality
+(§4.7).
+
+### 4.7 `PREFERENCES` (both)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u8 | `preset` — 0 = prefer responsiveness, 1 = prefer quality |
+| 1 | u8[3] | reserved, 0 |
+
+- **Prefer responsiveness** (default): stay at the highest refresh; when a
+  frame doesn't fit the per-frame budget, compress it (PyroWave) and refine
+  to lossless later (§5).
+- **Prefer quality**: when lossless frames don't fit at the current refresh,
+  first stream at the next lower rate the panel offers (announced with
+  `SET_REFRESH`; the panel itself stays at its rate),
+  never below 60 Hz (or the panel's lowest rate, if that is above 60 Hz).
+  Only at that floor does the host compress. It steps back up when frames
+  would fit at the higher rate again.
+
+The device sends it right after `HELLO_DEVICE` and whenever the user changes
+it on the tablet; the host sends it after `CONFIGURE` and whenever the user
+changes it on the desktop. The most recent change from either side wins;
+neither side echoes a value it received.
+
+### 4.8 `DISPLAY_MODES` (D→H)
+
+`u8 num_refresh`, `u8[3]` reserved, `u32 refresh_mhz[num_refresh]`: the same
+list as in `HELLO_DEVICE`, `[0]` again the native target. Sent when the user
+changes the tablet's refresh setting mid-session. The host answers with
+`SET_REFRESH` to the new target (or, under prefer quality, the rate its
+step-down logic picks from the new list, still not below 60 Hz).
+
+### 4.9 Link throughput
+
+Nothing assumes a USB version. The host measures throughput with `FILL` at
+connect and keeps re-estimating it from `FRAME_ACK.received_us` of large
+frames, so a faster link (USB 3 via AOA, a better Wi-Fi channel) raises the
+per-frame budget mid-session. `max_rx_kbps` is a hint only.
 
 ## 5. Video
 
@@ -312,9 +421,42 @@ Device timestamps in input events and acks are converted with it.
 | 0 | u32 | frames presented since last STATS |
 | 4 | u32 | mean decode time, µs |
 | 8 | u32 | max decode time, µs |
-| 12 | u32 | display refresh actually in use, millihertz |
+| 12 | u32 | `refresh_mhz` — the panel's actual refresh, millihertz. Sent in a `STATS` right after `CONFIGURE` and again whenever the panel rate changes (e.g. the user changes the display setting), besides the periodic ones |
+| 16 | u32 | `frames_presented` |
+| 20 | u32 | `latency_mean_us` — capture to present, using `HOST_STATS.clock_offset_us` (0 until the first `HOST_STATS`) |
+| 24 | u32 | `latency_max_us` |
+| 28 | u32 | `primary_rx_kbps` |
+| 32 | u32 | `aux_rx_kbps` |
 
-`BYE` (both): `u32 reason` (0 normal, 1 user quit, 2 version mismatch, 3 error), then a string message.
+Each `STATS` covers the window since the previous one. Fields from offset 16
+were added later; a receiver treats missing trailing fields as 0 and ignores
+extra ones (this holds for `HOST_STATS` too).
+
+### 6.1 `HOST_STATS` (H→D)
+
+About once a second, for the tablet's debug overlay; window since the
+previous one. 56 bytes.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u32 | `primary_budget_kbps` — live link estimate × 0.85 |
+| 4 | u32 | `aux_budget_kbps` |
+| 8 | u32 | `rtt_us` — best PING round trip |
+| 12 | u32 | `frames_captured` |
+| 16 | i64 | `clock_offset_us` — device clock minus host clock |
+| 24 | u32 | `frames_sent` |
+| 28 | u32 | `frames_skipped` — captured with nothing to send |
+| 32 | u32 | `encode_mean_us` — capture to last byte queued |
+| 36 | u32 | `input_mean_us` — device input `time_us` to host injection |
+| 40 | u32 | `primary_tx_kbps` |
+| 44 | u32 | `aux_tx_kbps` |
+| 48 | u32 | `compressed_frames` — frames that used PyroWave |
+| 52 | u32 | `refresh_mhz` — rate the host is streaming at |
+
+`BYE` (both): `u32 reason`, then a string message. Reasons: 0 normal,
+1 user ended the session, 2 version mismatch, 3 error, 4 host suspending
+(device should keep waiting and accept a reconnect), 5 replaced by a newer
+session.
 
 ## 7. Input (D→H)
 
@@ -350,6 +492,22 @@ Contact:
 | 8 | f32 | `y` |
 | 12 | f32 | `pressure` 0..1 (1 if unknown) |
 | 16 | f32 | `major` — contact major axis, pixels (0 if unknown) |
+
+**Palm rejection is the device's job**, per contact, from its size and shape
+(`TOOL_TYPE_PALM`, touch major/minor, `FLAG_CANCELED`), not from pen
+proximity, so fingers keep working between strokes and a palm left on the
+screen after the pen lifts stays rejected. A contact judged a palm before it
+was ever sent is simply not sent (or sent only with `state = 2`, which the
+host ignores for an id it hasn't seen). A contact judged a palm after it was
+sent as down is sent once with `state = 2`; the host lifts it as a palm
+(`MT_TOOL_PALM`, so no click or gesture) and ignores that id until it is
+reused by a new down.
+
+Separately, the host turns touch off while the pen is **touching** the
+screen (`PEN` bit1), not while it hovers: on pen-down it lifts active
+touches as palms and ignores contacts that are down during the stroke until
+each lifts. Touch is back the moment the pen lifts, with no holdoff, so new
+contacts after the stroke work right away.
 
 ### 7.2 `PEN`
 

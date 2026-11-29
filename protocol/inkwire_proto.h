@@ -31,6 +31,10 @@ enum inkw_msg_type {
     INKW_PONG = 0x0006,
     INKW_BYE = 0x0007,
     INKW_STATS = 0x0008,
+    INKW_SET_REFRESH = 0x0009,
+    INKW_PREFERENCES = 0x000A,
+    INKW_DISPLAY_MODES = 0x000B,
+    INKW_HOST_STATS = 0x000C,
     INKW_FRAME_BEGIN = 0x0010,
     INKW_TILE = 0x0011,
     INKW_PYROWAVE = 0x0012,
@@ -79,7 +83,25 @@ enum inkw_pen_buttons {
 };
 enum inkw_touch_state { INKW_TOUCH_LIFTED = 0, INKW_TOUCH_DOWN = 1, INKW_TOUCH_CANCELLED = 2 };
 enum inkw_device_event { INKW_DEV_BACKGROUND = 1, INKW_DEV_FOREGROUND = 2, INKW_DEV_ROTATED = 3 };
-enum inkw_bye_reason { INKW_BYE_NORMAL = 0, INKW_BYE_USER = 1, INKW_BYE_VERSION = 2, INKW_BYE_ERROR = 3 };
+enum inkw_bye_reason {
+    INKW_BYE_NORMAL = 0,
+    INKW_BYE_USER = 1,
+    INKW_BYE_VERSION = 2,
+    INKW_BYE_ERROR = 3,
+    INKW_BYE_HOST_SUSPEND = 4,
+    INKW_BYE_REPLACED = 5,
+};
+
+/* PREFERENCES.preset (PROTOCOL.md 4.7). */
+enum inkw_preset { INKW_PRESET_RESPONSIVENESS = 0, INKW_PRESET_QUALITY = 1 };
+/* Prefer quality never steps below this (or the panel's lowest rate, if higher). */
+#define INKW_QUALITY_MIN_REFRESH_MHZ 60000
+
+/* Liveness (PROTOCOL.md 1.1). */
+#define INKW_PING_INTERVAL_MS 1000
+#define INKW_LINK_TIMEOUT_MS 3000
+#define INKW_RECONNECT_GRACE_MS 30000
+#define INKW_SLEEP_GRACE_MS 600000
 
 #pragma pack(push, 1)
 
@@ -144,10 +166,50 @@ struct inkw_pong {
     uint64_t device_us;
 };
 
+/* SET_REFRESH: informational, the rate the host now streams at. The device
+ * keeps its panel mode; the host follows the tablet's refresh. */
+struct inkw_set_refresh {
+    uint32_t refresh_mhz;
+};
+
+struct inkw_preferences {
+    uint8_t preset; /* enum inkw_preset */
+    uint8_t reserved[3];
+};
+
+/* DISPLAY_MODES: header below, then uint32_t refresh_mhz[num_refresh];
+ * refresh_mhz[0] is the native target (also in HELLO_DEVICE). */
+struct inkw_display_modes {
+    uint8_t num_refresh;
+    uint8_t reserved[3];
+};
+
+/* Receivers treat missing trailing fields as 0 and ignore extra ones. */
 struct inkw_stats {
     uint32_t frames;
     uint32_t mean_decode_us;
     uint32_t max_decode_us;
+    uint32_t refresh_mhz; /* panel's actual rate; also sent on change and after CONFIGURE */
+    uint32_t frames_presented;
+    uint32_t latency_mean_us; /* capture to present; 0 until the first HOST_STATS */
+    uint32_t latency_max_us;
+    uint32_t primary_rx_kbps;
+    uint32_t aux_rx_kbps;
+};
+
+struct inkw_host_stats {
+    uint32_t primary_budget_kbps;
+    uint32_t aux_budget_kbps;
+    uint32_t rtt_us;
+    uint32_t frames_captured;
+    int64_t clock_offset_us; /* device clock minus host clock */
+    uint32_t frames_sent;
+    uint32_t frames_skipped;
+    uint32_t encode_mean_us; /* capture to last byte queued */
+    uint32_t input_mean_us;  /* device input time_us to host injection */
+    uint32_t primary_tx_kbps;
+    uint32_t aux_tx_kbps;
+    uint32_t compressed_frames;
     uint32_t refresh_mhz;
 };
 

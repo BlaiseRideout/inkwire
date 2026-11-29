@@ -1,0 +1,397 @@
+//! Input injection: a virtual pen tablet and a virtual multitouch screen via
+//! uinput (evdev crate). libinput picks them up like real tablets, and Sway
+//! maps them to the tablet's output with `map_to_output`.
+
+use crate::proto::{self, Pen, Touch};
+use anyhow::{Context, Result};
+use evdev::{
+    AbsInfo, AbsoluteAxisCode as Abs, AttributeSet, RelativeAxisCode as Rel, BusType, EventType, InputEvent, InputId, KeyCode, PropType, UinputAbsSetup,
+    uinput::VirtualDevice,
+};
+use std::collections::HashMap;
+
+pub const VENDOR: u16 = 0x1209; // pid.codes open-source vendor id
+pub const PRODUCT_PEN: u16 = 0x494b;
+pub const PRODUCT_TOUCH: u16 = 0x494c;
+pub const PRODUCT_KEYS: u16 = 0x494d;
+pub const PEN_NAME: &str = "Inkwire Pen";
+pub const TOUCH_NAME: &str = "Inkwire Touch";
+pub const KEYS_NAME: &str = "Inkwire Keys";
+pub const PRODUCT_POINTER: u16 = 0x494e;
+pub const POINTER_NAME: &str = "Inkwire Pointer";
+
+/// How a one-finger drag pans the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanMode {
+    /// Hold the middle mouse button (Krita, GIMP, Inkscape, browsers).
+    Middle,
+    /// Hold Space and the left button (Clip Studio Paint, Photoshop-style apps).
+    Space,
+}
+
+/// Sub-pixel units per stream pixel on the X/Y axes.
+const SUB: f32 = 16.0;
+const PRESSURE_MAX: i32 = 65535;
+const DISTANCE_MAX: i32 = 1024;
+const MAX_SLOTS: i32 = 16;
+const BTN_STYLUS3: KeyCode = KeyCode(0x149);
+const MT_TOOL_FINGER: i32 = 0;
+const MT_TOOL_PALM: i32 = 2;
+
+pub struct Geometry {
+    pub width: u32,
+    pub height: u32,
+    /// Physical size of the active area in mm (0 = unknown → assume 96 dpi).
+    pub width_mm: f32,
+    pub height_mm: f32,
+}
+
+impl Geometry {
+    fn res(&self) -> (i32, i32) {
+        let rx = if self.width_mm > 0.0 { self.width as f32 * SUB / self.width_mm } else { SUB * 96.0 / 25.4 };
+        let ry = if self.height_mm > 0.0 { self.height as f32 * SUB / self.height_mm } else { SUB * 96.0 / 25.4 };
+        (rx.round().max(1.0) as i32, ry.round().max(1.0) as i32)
+    }
+}
+
+fn abs(code: Abs, min: i32, max: i32, res: i32) -> UinputAbsSetup {
+    UinputAbsSetup::new(code, AbsInfo::new(0, min, max, 0, 0, res))
+}
+
+fn ev(ty: EventType, code: u16, value: i32) -> InputEvent {
+    InputEvent::new(ty.0, code, value)
+}
+fn ev_abs(code: Abs, v: i32) -> InputEvent {
+    ev(EventType::ABSOLUTE, code.0, v)
+}
+fn ev_key(code: KeyCode, v: bool) -> InputEvent {
+    ev(EventType::KEY, code.0, v as i32)
+}
+
+pub struct Injector {
+    pen: VirtualDevice,
+    touch: VirtualDevice,
+    keys: VirtualDevice,
+    pointer: VirtualDevice,
+    pub pan_mode: PanMode,
+    panning: bool,
+    wheel_rem: i32,
+    geo: Geometry,
+    pen_tool: u8,
+    pen_buttons: u8,
+    /// Android pointer id → slot.
+    slots: HashMap<u16, i32>,
+    next_tracking_id: i32,
+}
+
+impl Injector {
+    pub fn new(geo: Geometry) -> Result<Self> {
+        let (rx, ry) = geo.res();
+        let xmax = (geo.width as f32 * SUB) as i32 - 1;
+        let ymax = (geo.height as f32 * SUB) as i32 - 1;
+        let direct = {
+            let mut p = AttributeSet::<PropType>::new();
+            p.insert(PropType::DIRECT);
+            p
+        };
+
+        let mut pen_keys = AttributeSet::<KeyCode>::new();
+        for k in [KeyCode::BTN_TOOL_PEN, KeyCode::BTN_TOOL_RUBBER, KeyCode::BTN_TOUCH, KeyCode::BTN_STYLUS, KeyCode::BTN_STYLUS2, BTN_STYLUS3] {
+            pen_keys.insert(k);
+        }
+        // Tilt in degrees; libinput reads the resolution as units per radian.
+        let pen = VirtualDevice::builder()
+            .context("opening /dev/uinput (are you in the 'input' group / is the udev rule installed?)")?
+            .name(PEN_NAME)
+            .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_PEN, 1))
+            .with_properties(&direct)?
+            .with_keys(&pen_keys)?
+            .with_absolute_axis(&abs(Abs::ABS_X, 0, xmax, rx))?
+            .with_absolute_axis(&abs(Abs::ABS_Y, 0, ymax, ry))?
+            .with_absolute_axis(&abs(Abs::ABS_PRESSURE, 0, PRESSURE_MAX, 0))?
+            .with_absolute_axis(&abs(Abs::ABS_TILT_X, -90, 90, 57))?
+            .with_absolute_axis(&abs(Abs::ABS_TILT_Y, -90, 90, 57))?
+            .with_absolute_axis(&abs(Abs::ABS_DISTANCE, 0, DISTANCE_MAX, 0))?
+            .build()?;
+
+        let mut touch_keys = AttributeSet::<KeyCode>::new();
+        touch_keys.insert(KeyCode::BTN_TOUCH);
+        let touch = VirtualDevice::builder()?
+            .name(TOUCH_NAME)
+            .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_TOUCH, 1))
+            .with_properties(&direct)?
+            .with_keys(&touch_keys)?
+            .with_absolute_axis(&abs(Abs::ABS_X, 0, xmax, rx))?
+            .with_absolute_axis(&abs(Abs::ABS_Y, 0, ymax, ry))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_SLOT, 0, MAX_SLOTS - 1, 0))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_TRACKING_ID, 0, 65535, 0))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_POSITION_X, 0, xmax, rx))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_POSITION_Y, 0, ymax, ry))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_PRESSURE, 0, 1023, 0))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_TOUCH_MAJOR, 0, xmax, rx))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_TOOL_TYPE, 0, 2, 0))?
+            .build()?;
+
+        let mut all_keys = AttributeSet::<KeyCode>::new();
+        for code in 1..=248u16 {
+            all_keys.insert(KeyCode(code));
+        }
+        let keys = VirtualDevice::builder()?
+            .name(KEYS_NAME)
+            .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_KEYS, 1))
+            .with_keys(&all_keys)?
+            .build()?;
+
+        let mut ptr_keys = AttributeSet::<KeyCode>::new();
+        for k in [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE] {
+            ptr_keys.insert(k);
+        }
+        let mut rel = AttributeSet::<Rel>::new();
+        for r in [Rel::REL_WHEEL, Rel::REL_HWHEEL, Rel::REL_WHEEL_HI_RES, Rel::REL_HWHEEL_HI_RES] {
+            rel.insert(r);
+        }
+        // Absolute pointer (like a VM "tablet" mouse): udev classifies it as a mouse
+        // with absolute motion, which compositors map to an output.
+        let pointer = VirtualDevice::builder()?
+            .name(POINTER_NAME)
+            .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_POINTER, 1))
+            .with_keys(&ptr_keys)?
+            .with_relative_axes(&rel)?
+            .with_absolute_axis(&abs(Abs::ABS_X, 0, xmax, rx))?
+            .with_absolute_axis(&abs(Abs::ABS_Y, 0, ymax, ry))?
+            .build()?;
+
+        Ok(Injector { pen, touch, keys, pointer, pan_mode: PanMode::Middle, panning: false, wheel_rem: 0, geo, pen_tool: 0, pen_buttons: 0, slots: HashMap::new(), next_tracking_id: 1 })
+    }
+
+    fn xy(&self, x: f32, y: f32) -> (i32, i32) {
+        let x = (x.clamp(0.0, self.geo.width as f32 - 1.0 / SUB) * SUB) as i32;
+        let y = (y.clamp(0.0, self.geo.height as f32 - 1.0 / SUB) * SUB) as i32;
+        (x, y)
+    }
+
+    pub fn pen(&mut self, p: &Pen) -> Result<()> {
+        let mut evs = Vec::with_capacity(12);
+        let tool_key = |t: u8| if t == proto::pen::TOOL_ERASER { KeyCode::BTN_TOOL_RUBBER } else { KeyCode::BTN_TOOL_PEN };
+        let tool = if p.buttons & proto::pen::IN_RANGE != 0 { p.tool } else { proto::pen::TOOL_NONE };
+
+        // Tool changed (or left range): release everything on the old tool first.
+        if self.pen_tool != proto::pen::TOOL_NONE && tool != self.pen_tool {
+            evs.push(ev_key(KeyCode::BTN_TOUCH, false));
+            evs.push(ev_abs(Abs::ABS_PRESSURE, 0));
+            for (bit, k) in self.button_keys() {
+                if self.pen_buttons & bit != 0 {
+                    evs.push(ev_key(k, false));
+                }
+            }
+            evs.push(ev_key(tool_key(self.pen_tool), false));
+            self.pen.emit(&evs)?;
+            evs.clear();
+            self.pen_buttons = 0;
+        }
+        if tool == proto::pen::TOOL_NONE {
+            self.pen_tool = tool;
+            return Ok(());
+        }
+
+        let (x, y) = self.xy(p.x, p.y);
+        evs.push(ev_abs(Abs::ABS_X, x));
+        evs.push(ev_abs(Abs::ABS_Y, y));
+        let touching = p.buttons & proto::pen::TOUCHING != 0;
+        let pressure = if touching { (p.pressure.clamp(0.0, 1.0) * PRESSURE_MAX as f32) as i32 } else { 0 };
+        evs.push(ev_abs(Abs::ABS_PRESSURE, pressure));
+        evs.push(ev_abs(Abs::ABS_TILT_X, p.tilt_x_deg.clamp(-90.0, 90.0).round() as i32));
+        evs.push(ev_abs(Abs::ABS_TILT_Y, p.tilt_y_deg.clamp(-90.0, 90.0).round() as i32));
+        if p.distance >= 0.0 {
+            evs.push(ev_abs(Abs::ABS_DISTANCE, if touching { 0 } else { (p.distance.min(1.0) * DISTANCE_MAX as f32) as i32 }));
+        }
+        if tool != self.pen_tool {
+            evs.push(ev_key(tool_key(tool), true));
+        }
+        evs.push(ev_key(KeyCode::BTN_TOUCH, touching));
+        for (bit, k) in self.button_keys() {
+            if (p.buttons ^ self.pen_buttons) & bit != 0 {
+                evs.push(ev_key(k, p.buttons & bit != 0));
+            }
+        }
+        self.pen.emit(&evs)?;
+        self.pen_tool = tool;
+        self.pen_buttons = p.buttons & (proto::pen::BUTTON1 | proto::pen::BUTTON2 | proto::pen::BUTTON3);
+        Ok(())
+    }
+
+    fn button_keys(&self) -> [(u8, KeyCode); 3] {
+        [(proto::pen::BUTTON1, KeyCode::BTN_STYLUS), (proto::pen::BUTTON2, KeyCode::BTN_STYLUS2), (proto::pen::BUTTON3, BTN_STYLUS3)]
+    }
+
+    pub fn touch(&mut self, t: &Touch) -> Result<()> {
+        let mut evs = Vec::with_capacity(8 * t.contacts.len() + 4);
+        let mut first: Option<(i32, i32)> = None;
+        for c in &t.contacts {
+            let slot = match self.slots.get(&c.id) {
+                Some(s) => *s,
+                None => {
+                    if c.state != proto::TOUCH_DOWN {
+                        continue;
+                    }
+                    let Some(free) = (0..MAX_SLOTS).find(|s| !self.slots.values().any(|v| v == s)) else {
+                        continue;
+                    };
+                    self.slots.insert(c.id, free);
+                    evs.push(ev_abs(Abs::ABS_MT_SLOT, free));
+                    evs.push(ev_abs(Abs::ABS_MT_TRACKING_ID, self.next_tracking_id));
+                    evs.push(ev_abs(Abs::ABS_MT_TOOL_TYPE, MT_TOOL_FINGER));
+                    self.next_tracking_id = (self.next_tracking_id + 1) % 65535;
+                    free
+                }
+            };
+            evs.push(ev_abs(Abs::ABS_MT_SLOT, slot));
+            match c.state {
+                proto::TOUCH_DOWN => {
+                    let (x, y) = self.xy(c.x, c.y);
+                    evs.push(ev_abs(Abs::ABS_MT_POSITION_X, x));
+                    evs.push(ev_abs(Abs::ABS_MT_POSITION_Y, y));
+                    evs.push(ev_abs(Abs::ABS_MT_PRESSURE, (c.pressure.clamp(0.0, 1.0) * 1023.0) as i32));
+                    if c.major > 0.0 {
+                        evs.push(ev_abs(Abs::ABS_MT_TOUCH_MAJOR, (c.major * SUB) as i32));
+                    }
+                    first.get_or_insert((x, y));
+                }
+                proto::TOUCH_CANCELLED => {
+                    // libinput turns MT_TOOL_PALM into a touch cancel, so no click happens.
+                    evs.push(ev_abs(Abs::ABS_MT_TOOL_TYPE, MT_TOOL_PALM));
+                    evs.push(ev_abs(Abs::ABS_MT_TRACKING_ID, -1));
+                    self.slots.remove(&c.id);
+                }
+                _ => {
+                    evs.push(ev_abs(Abs::ABS_MT_TRACKING_ID, -1));
+                    self.slots.remove(&c.id);
+                }
+            }
+        }
+        if evs.is_empty() {
+            return Ok(());
+        }
+        evs.push(ev_key(KeyCode::BTN_TOUCH, !self.slots.is_empty()));
+        if let Some((x, y)) = first {
+            evs.push(ev_abs(Abs::ABS_X, x));
+            evs.push(ev_abs(Abs::ABS_Y, y));
+        }
+        self.touch.emit(&evs)?;
+        Ok(())
+    }
+
+    pub fn key(&mut self, code: u32, pressed: bool) -> Result<()> {
+        if (1..=248).contains(&code) {
+            self.keys.emit(&[ev_key(KeyCode(code as u16), pressed)])?;
+        }
+        Ok(())
+    }
+}
+
+impl Injector {
+    /// Cancel every active touch as a palm (no click, no gesture): used when
+    /// the pen touches the screen.
+    pub fn cancel_touches(&mut self) -> Result<()> {
+        let ids: Vec<u16> = self.slots.keys().copied().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let t = Touch {
+            time_us: 0,
+            contacts: ids.into_iter().map(|id| proto::TouchContact { id, state: proto::TOUCH_CANCELLED, ..Default::default() }).collect(),
+        };
+        self.touch(&t)
+    }
+
+    /// Lift the pen, all touches and any held buttons (link lost mid-stroke).
+    pub fn release_all(&mut self) {
+        let _ = self.pen(&Pen::default());
+        let ids: Vec<u16> = self.slots.keys().copied().collect();
+        if !ids.is_empty() {
+            let t = Touch {
+                time_us: 0,
+                contacts: ids.into_iter().map(|id| proto::TouchContact { id, state: proto::TOUCH_LIFTED, ..Default::default() }).collect(),
+            };
+            let _ = self.touch(&t);
+        }
+        let _ = self.gesture(&crate::gestures::Action::PanEnd);
+    }
+
+    fn move_to(&mut self, x: f32, y: f32) -> Result<()> {
+        let (x, y) = self.xy(x, y);
+        self.pointer.emit(&[ev_abs(Abs::ABS_X, x), ev_abs(Abs::ABS_Y, y)])?;
+        Ok(())
+    }
+
+    fn keys_down(&mut self, keys: &[u16], down: bool) -> Result<()> {
+        let evs: Vec<_> = if down {
+            keys.iter().map(|k| ev_key(KeyCode(*k), true)).collect()
+        } else {
+            keys.iter().rev().map(|k| ev_key(KeyCode(*k), false)).collect()
+        };
+        self.keys.emit(&evs)?;
+        Ok(())
+    }
+
+    /// Perform a recognised touch gesture.
+    pub fn gesture(&mut self, a: &crate::gestures::Action) -> Result<()> {
+        use crate::gestures::Action;
+        match *a {
+            Action::Click { x, y } => {
+                self.move_to(x, y)?;
+                self.pointer.emit(&[ev_key(KeyCode::BTN_LEFT, true)])?;
+                self.pointer.emit(&[ev_key(KeyCode::BTN_LEFT, false)])?;
+            }
+            Action::Combo(ref keys) => {
+                let keys = keys.clone();
+                self.keys_down(&keys, true)?;
+                self.keys_down(&keys, false)?;
+            }
+            Action::PanStart { x, y } => {
+                self.move_to(x, y)?;
+                match self.pan_mode {
+                    PanMode::Middle => self.pointer.emit(&[ev_key(KeyCode::BTN_MIDDLE, true)])?,
+                    PanMode::Space => {
+                        self.keys_down(&[KeyCode::KEY_SPACE.code()], true)?;
+                        self.pointer.emit(&[ev_key(KeyCode::BTN_LEFT, true)])?;
+                    }
+                }
+                self.panning = true;
+            }
+            Action::PanMove { x, y } => self.move_to(x, y)?,
+            Action::PanEnd => {
+                if self.panning {
+                    match self.pan_mode {
+                        PanMode::Middle => self.pointer.emit(&[ev_key(KeyCode::BTN_MIDDLE, false)])?,
+                        PanMode::Space => {
+                            self.pointer.emit(&[ev_key(KeyCode::BTN_LEFT, false)])?;
+                            self.keys_down(&[KeyCode::KEY_SPACE.code()], false)?;
+                        }
+                    }
+                    self.panning = false;
+                }
+            }
+            Action::Zoom { x, y, hi_res } => {
+                self.move_to(x, y)?;
+                self.keys_down(&[KeyCode::KEY_LEFTCTRL.code()], true)?;
+                // Legacy REL_WHEEL clicks for apps that ignore hi-res scrolling.
+                self.wheel_rem += hi_res;
+                let notches = self.wheel_rem / 120;
+                self.wheel_rem -= notches * 120;
+                let mut evs = vec![ev(EventType::RELATIVE, Rel::REL_WHEEL_HI_RES.0, hi_res)];
+                if notches != 0 {
+                    evs.push(ev(EventType::RELATIVE, Rel::REL_WHEEL.0, notches));
+                }
+                self.pointer.emit(&evs)?;
+                self.keys_down(&[KeyCode::KEY_LEFTCTRL.code()], false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sway input identifier ("vendor:product:name" with spaces as underscores).
+pub fn sway_identifier(product: u16, name: &str) -> String {
+    format!("{}:{}:{}", VENDOR, product, name.replace(' ', "_"))
+}

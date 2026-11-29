@@ -1,0 +1,26 @@
+[package]
+name = "inkwire-host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = { version = "3.5.3", features = ["termination"] }
+env_logger = "0.11.12"
+evdev = "0.13"
+ksni = { version = "0.3.8", features = ["blocking"] }
+libc = "0.2.191"
+libloading = "0.9.1"
+log = "0.4.35"
+lz4_flex = "0.14.2"
+memmap2 = "0.9.12"
+nusb = "0.2.9"
+png = "0.18.1"
+rayon = "1.12.0"
+serde_json = "1.0.154"
+swayipc = "4.0.0"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+zbus = "5"

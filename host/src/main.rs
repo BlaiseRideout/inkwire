@@ -1,0 +1,398 @@
+use anyhow::Result;
+use clap::{Parser, ValueEnum};
+use inkwire_host::gestures::parse_combo;
+use inkwire_host::input::PanMode;
+use inkwire_host::session::{Control, End};
+use inkwire_host::{session, transport};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+use log::{error, info, warn};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Via {
+    /// USB accessory (AOA) if a paired tablet is plugged in, else adb, else Wi-Fi.
+    Auto,
+    /// USB accessory mode only (then Wi-Fi as a fallback).
+    Aoa,
+    /// adb only (then Wi-Fi as a fallback).
+    Adb,
+    /// Wi-Fi / TCP only.
+    Tcp,
+}
+
+/// Use an Android tablet as a display, pen tablet and touchscreen for Hyprland or Sway.
+#[derive(Parser, Debug)]
+#[command(version)]
+struct Args {
+    /// Transport to the tablet.
+    #[arg(long, value_enum, default_value = "auto")]
+    via: Via,
+    /// adb device serial (when several are connected).
+    #[arg(long)]
+    serial: Option<String>,
+    /// Tablet's Wi-Fi address (host[:port]); used for --via tcp, and as a fallback when USB is unplugged.
+    #[arg(long)]
+    addr: Option<String>,
+    /// TCP port.
+    #[arg(long, default_value_t = inkwire_host::proto::DEFAULT_PORT)]
+    port: u16,
+    /// Stream size WxH (default: the tablet's panel size).
+    #[arg(long, value_parser = parse_size)]
+    size: Option<(u32, u32)>,
+    /// Highest refresh rate to use, Hz (default: the tablet's highest).
+    #[arg(long)]
+    refresh: Option<f64>,
+    /// Capture an existing output instead of creating a headless one.
+    #[arg(long)]
+    output: Option<String>,
+    /// Position of the virtual output in the Sway layout, X,Y (default: right of all outputs).
+    #[arg(long, value_parser = parse_pos)]
+    position: Option<(i32, i32)>,
+    /// Output scale for the virtual output.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f64,
+    /// Draw the cursor into the stream.
+    #[arg(long)]
+    cursor: bool,
+    /// Use wlr-screencopy even if ext-image-copy-capture is available.
+    #[arg(long)]
+    wlr_screencopy: bool,
+    /// Link throughput in Mbit/s (default: measured at connect).
+    #[arg(long)]
+    link_mbps: Option<f64>,
+    /// Disable PyroWave (lossless tiles only).
+    #[arg(long)]
+    no_pyrowave: bool,
+    /// Path to libpyrowave-shared.so.
+    #[arg(long)]
+    pyrowave_lib: Option<String>,
+    /// Use 4:2:0 chroma for PyroWave instead of 4:4:4.
+    #[arg(long)]
+    chroma420: bool,
+    /// Don't create virtual input devices.
+    #[arg(long)]
+    no_input: bool,
+    /// Max frames sent but not yet shown by the tablet.
+    #[arg(long, default_value_t = 2)]
+    max_in_flight: u32,
+    /// Turn touch gestures into shortcuts and pointer actions on the host
+    /// (for apps that don't handle touchscreens). By default touch is passed
+    /// through as a multitouch touchscreen, so apps like Clip Studio Paint
+    /// handle gestures with their own bindings. The options below apply
+    /// only with this flag.
+    #[arg(long)]
+    touch_gestures: bool,
+    /// Shortcut for a two-finger tap.
+    #[arg(long, default_value = "ctrl+z")]
+    undo: String,
+    /// Shortcut for a three-finger tap (Clip Studio Paint uses ctrl+y).
+    #[arg(long, default_value = "ctrl+shift+z")]
+    redo: String,
+    /// How one-finger drags pan: "middle" (middle-button drag) or "space" (Space+drag, e.g. Clip Studio Paint).
+    #[arg(long, default_value = "middle")]
+    pan: String,
+    /// Don't click on a one-finger tap.
+    #[arg(long)]
+    no_tap_click: bool,
+    /// Don't show a tray icon (the process then exits when the session is ended).
+    #[arg(long)]
+    no_tray: bool,
+    /// Exit after the first session instead of reconnecting.
+    #[arg(long)]
+    once: bool,
+    /// When the link can't carry lossless frames at the tablet's refresh:
+    /// "responsiveness" keeps the refresh and compresses (PyroWave);
+    /// "quality" first steps the refresh down (not below 60 Hz). Default:
+    /// the last choice from the tray or tablet, else responsiveness.
+    #[arg(long, value_enum)]
+    prefer: Option<Prefer>,
+    /// Log debug stats (frame rate, latency, compression, bitrate, link use)
+    /// every second. They're always in the tray's Stats submenu.
+    #[arg(long)]
+    stats: bool,
+    /// Turn launch at login on or off, then exit (also in the tray menu).
+    #[arg(long, value_enum, value_name = "on|off")]
+    autostart: Option<OnOff>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Prefer {
+    Quality,
+    Responsiveness,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s.split_once('x').ok_or("expected WxH")?;
+    Ok((w.parse().map_err(|_| "bad width")?, h.parse().map_err(|_| "bad height")?))
+}
+
+fn parse_pos(s: &str) -> Result<(i32, i32), String> {
+    let (x, y) = s.split_once(',').ok_or("expected X,Y")?;
+    Ok((x.parse().map_err(|_| "bad x")?, y.parse().map_err(|_| "bad y")?))
+}
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let a = Args::parse();
+    if let Some(v) = a.autostart {
+        return inkwire_host::autostart::set(matches!(v, OnOff::On));
+    }
+    let Some(_lock) = inkwire_host::autostart::single_instance() else {
+        info!("inkwire-host is already running");
+        return Ok(());
+    };
+    let opts = session::Options {
+        size: a.size,
+        max_refresh: a.refresh,
+        output: a.output.clone(),
+        position: a.position,
+        scale: a.scale,
+        paint_cursor: a.cursor,
+        force_wlr: a.wlr_screencopy,
+        link_mbps: a.link_mbps,
+        pyrowave: !a.no_pyrowave,
+        pyrowave_lib: a.pyrowave_lib.clone(),
+        chroma444: !a.chroma420,
+        no_input: a.no_input,
+        max_in_flight: a.max_in_flight.max(1),
+        gestures: a.touch_gestures,
+        gesture_cfg: inkwire_host::gestures::Config {
+            undo: parse_combo(&a.undo).map_err(anyhow::Error::msg)?,
+            redo: parse_combo(&a.redo).map_err(anyhow::Error::msg)?,
+            one_finger_tap_clicks: !a.no_tap_click,
+            ..Default::default()
+        },
+        pan_mode: match a.pan.as_str() {
+            "middle" => PanMode::Middle,
+            "space" => PanMode::Space,
+            other => anyhow::bail!("--pan must be middle or space, not {other}"),
+        },
+        stats_log: a.stats,
+    };
+    let ctl = Arc::new(Control::default());
+    let prefer_quality = match a.prefer {
+        Some(p) => matches!(p, Prefer::Quality),
+        None => inkwire_host::settings::prefer_quality().unwrap_or(false),
+    };
+    ctl.prefer_quality.store(prefer_quality, Ordering::SeqCst);
+    *ctl.aoa_paired.lock().unwrap() = inkwire_host::settings::aoa_paired();
+    if !matches!(a.via, Via::Adb | Via::Tcp) {
+        watch_usb_candidates(ctl.clone());
+    }
+    info!("prefer {}", if prefer_quality { "quality" } else { "responsiveness" });
+    {
+        let ctl = ctl.clone();
+        inkwire_host::compositor::cleanup_on_signal(move || {
+            info!("signal received; ending the session");
+            ctl.end.store(true, Ordering::SeqCst);
+            ctl.quit.store(true, Ordering::SeqCst);
+        });
+    }
+    if !a.no_tray
+        && let Err(e) = inkwire_host::tray::spawn(ctl.clone())
+    {
+        warn!("no tray icon: {e:#}");
+    }
+    if let Err(e) = inkwire_host::sleep::watch(ctl.clone()) {
+        warn!("not watching for desktop suspend: {e:#}");
+    }
+
+    let mut wifi: Vec<String> = a.addr.iter().cloned().collect();
+    let mut session_id = new_session_id();
+    let mut desk: Option<session::Desk> = None;
+    let mut grace_until: Option<Instant> = None;
+    let mut old: Option<session::OldLink> = None;
+    let mut waiting_logged = false;
+    loop {
+        if ctl.quit.load(Ordering::SeqCst) {
+            break;
+        }
+        if ctl.suspend.load(Ordering::SeqCst) {
+            ctl.suspend_handled.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        if ctl.idle.load(Ordering::SeqCst) {
+            if ctl.connect.swap(false, Ordering::SeqCst) {
+                ctl.idle.store(false, Ordering::SeqCst);
+                ctl.end.store(false, Ordering::SeqCst);
+            } else {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        }
+        if let Some(t) = grace_until {
+            if Instant::now() >= t {
+                info!("the tablet didn't come back; removing the virtual monitor");
+                desk = None;
+                grace_until = None;
+                session_id = new_session_id();
+            } else {
+                ctl.set_status(|s| s.detail = format!("Reconnecting… (monitor kept {} s more)", (t - Instant::now()).as_secs()));
+            }
+        }
+        if ctl.end.swap(false, Ordering::SeqCst) && desk.is_some() {
+            // Ended from the tray while disconnected.
+            desk = None;
+            grace_until = None;
+            ctl.idle.store(true, Ordering::SeqCst);
+            continue;
+        }
+
+        // USB first (accessory mode, then adb); fall back to Wi-Fi addresses
+        // the tablet told us about.
+        let paired = paired_serials(&ctl, a.serial.as_deref());
+        let wifi_fallback = |e: anyhow::Error| if wifi.is_empty() { Err(e) } else { transport::connect_any_tcp(&wifi) };
+        let link = match a.via {
+            Via::Auto => {
+                let aoa = if inkwire_host::aoa::available(&paired) {
+                    inkwire_host::aoa::connect(&paired).inspect_err(|e| warn_once(&format!("USB accessory: {e:#}")))
+                } else {
+                    Err(anyhow::anyhow!("no tablet in accessory mode"))
+                };
+                aoa.or_else(|_| transport::connect_adb(a.serial.as_deref(), a.port)).or_else(wifi_fallback)
+            }
+            Via::Aoa => inkwire_host::aoa::connect(&paired).or_else(wifi_fallback),
+            Via::Adb => transport::connect_adb(a.serial.as_deref(), a.port).or_else(wifi_fallback),
+            Via::Tcp => transport::connect_any_tcp(&wifi),
+        };
+        let link = match link {
+            Ok(l) => l,
+            Err(e) => {
+                if !waiting_logged {
+                    info!("waiting for the tablet ({e:#})");
+                    waiting_logged = true;
+                }
+                if grace_until.is_none() {
+                    ctl.set_status(|s| s.detail = String::new());
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        };
+        waiting_logged = false;
+        // Upgrades while connected: Wi-Fi → USB (accessory or adb), adb → accessory.
+        let via = a.via;
+        let serial = a.serial.clone();
+        let ctl2 = ctl.clone();
+        let better_link = move |kind: &str| -> bool {
+            let paired = paired_serials(&ctl2, serial.as_deref());
+            let aoa = !matches!(via, Via::Adb) && inkwire_host::aoa::available(&paired);
+            match kind {
+                "tcp" => aoa || (!matches!(via, Via::Aoa) && transport::usb_available(serial.as_deref())),
+                "adb" => aoa,
+                _ => false,
+            }
+        };
+        let args = session::SessionArgs {
+            opts: &opts,
+            ctl: &ctl,
+            session_id,
+            better_link: if matches!(a.via, Via::Tcp) { None } else { Some(&better_link) },
+        };
+        let r = session::run(link, &args, &mut desk, old.take(), &mut wifi);
+        let mut upgrading = false;
+        match r {
+            Ok((End::UserEnded, _)) => {
+                desk = None;
+                grace_until = None;
+                session_id = new_session_id();
+                info!("session ended");
+                if a.once || a.no_tray {
+                    break;
+                }
+                ctl.idle.store(true, Ordering::SeqCst);
+            }
+            Ok((End::LinkLost { device_asleep }, _)) => {
+                if desk.is_some() {
+                    let ms = if device_asleep { RECONNECT_SLEEP_MS } else { RECONNECT_MS };
+                    info!("link lost; keeping the monitor for {} s while reconnecting", ms / 1000);
+                    grace_until = Some(Instant::now() + Duration::from_millis(ms));
+                }
+            }
+            Ok((End::Suspended, _)) => {
+                ctl.suspend_handled.store(true, Ordering::SeqCst);
+                grace_until = Some(Instant::now() + Duration::from_millis(RECONNECT_SLEEP_MS));
+            }
+            Ok((End::Upgrade, o)) => {
+                old = o;
+                upgrading = true;
+            }
+            Ok((End::Rejected, _)) => {
+                desk = None;
+                grace_until = None;
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Err(e) => {
+                error!("session failed: {e:#}");
+                if desk.is_some() && grace_until.is_none() {
+                    grace_until = Some(Instant::now() + Duration::from_millis(RECONNECT_MS));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        if !upgrading && grace_until.is_some() && desk.is_none() {
+            grace_until = None;
+        }
+        if a.once && !upgrading {
+            break;
+        }
+    }
+    drop(desk);
+    Ok(())
+}
+
+const RECONNECT_MS: u64 = inkwire_host::proto::RECONNECT_GRACE_MS;
+const RECONNECT_SLEEP_MS: u64 = inkwire_host::proto::SLEEP_GRACE_MS;
+
+/// Log a warning unless it's the same as the previous one (connection
+/// attempts repeat every second).
+fn warn_once(msg: &str) {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap();
+    if *last != msg {
+        warn!("{msg}");
+        *last = msg.to_string();
+    }
+}
+
+/// Tablets that may be switched to accessory mode: paired in the tray (or
+/// host.conf), plus `--serial` if given.
+fn paired_serials(ctl: &Control, serial: Option<&str>) -> Vec<String> {
+    let mut v = ctl.aoa_paired.lock().unwrap().clone();
+    v.extend(serial.map(String::from));
+    v
+}
+
+/// Keep the tray's list of Android devices that could be paired for
+/// accessory mode up to date (every 2 s), and save new pairings.
+fn watch_usb_candidates(ctl: Arc<Control>) {
+    std::thread::Builder::new()
+        .name("inkwire-usb".into())
+        .spawn(move || {
+            loop {
+                let paired = ctl.aoa_paired.lock().unwrap().clone();
+                let c: Vec<_> = inkwire_host::aoa::candidates().into_iter().filter(|c| !paired.contains(&c.serial)).collect();
+                *ctl.aoa_candidates.lock().unwrap() = c;
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        })
+        .ok();
+}
+
+fn new_session_id() -> [u8; 16] {
+    use std::io::Read;
+    let mut id = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut id);
+    }
+    id
+}

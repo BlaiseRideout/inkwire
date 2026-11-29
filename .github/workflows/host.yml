@@ -1,0 +1,23 @@
+name: host
+on:
+  push:
+    paths: ["host/**", "protocol/**", ".github/workflows/host.yml"]
+  pull_request:
+    paths: ["host/**", "protocol/**", ".github/workflows/host.yml"]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host
+      - run: cargo build --release --locked
+      - run: cargo test --locked
+      - run: cargo clippy --locked -- -D warnings
