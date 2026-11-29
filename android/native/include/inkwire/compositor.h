@@ -69,6 +69,11 @@ public:
     // Test helper: copies the canvas to host memory (RGBA8). Waits for idle.
     bool read_canvas(std::vector<uint8_t> &out);
 
+    // COPY (§5.9): moves a w*h rect of the canvas by (dx, dy) with memmove
+    // semantics, recorded into slot->cmd before the frame's other updates.
+    // Caller has checked both rects are inside the canvas.
+    void record_copy(Slot *slot, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, int32_t dx, int32_t dy);
+
     // Barrier the user must emit after writing the canvas from a shader inside
     // slot->cmd, so later transfers see the writes.
     static void canvas_write_barrier(VkCommandBuffer cmd);
@@ -81,6 +86,8 @@ private:
     VkContext *ctx_ = nullptr;
     Image canvas_;
     bool canvas_cleared_ = false;
+    Image scratch_;  // COPY bounce image (source and destination may overlap)
+    bool scratch_ready_ = false;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     static constexpr int kSlots = 3;
     Slot slots_[kSlots];

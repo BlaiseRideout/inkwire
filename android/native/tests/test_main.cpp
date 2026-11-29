@@ -583,6 +583,57 @@ static void test_pyrowave(VkContext &ctx) {
 }
 #endif
 
+// COPY (§5.9): an overlapping move with memmove semantics, applied before the
+// frame's tiles.
+static void test_copy(VkContext &ctx) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    DeviceInfo info;
+    info.panel_width = 128;
+    info.panel_height = 64;
+    SessionCallbacks cb;
+    Session session(&ctx, info, cb);
+    std::thread client([&] { session.run_primary(sv[0]); });
+    FakeHost host(sv[1]);
+    std::vector<uint8_t> p;
+    CHECK(host.expect(INKW_HELLO_DEVICE, p));
+    host.hello_and_configure(1, 128, 64);
+    CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+    // Frame 1: red channel = x, so a shift is easy to check.
+    std::vector<uint8_t> grad(128 * 64 * 3);
+    for (uint32_t y = 0; y < 64; y++)
+        for (uint32_t x = 0; x < 128; x++) {
+            uint8_t *px = &grad[(y * 128 + x) * 3];
+            px[0] = uint8_t(x);
+            px[1] = uint8_t(y);
+            px[2] = 7;
+        }
+    host.send_frame(1, 1, {FakeHost::tile_msg(0, 0, 128, 64, INKW_ENC_RAW, grad)});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    // Frame 2: COPY 0,0 96x64 right by 32 (overlapping), then a tile on the
+    // exposed strip x 0..32.
+    inkw_frame_begin fb{2, 1, 0, 1};
+    host.w.send(INKW_FRAME_BEGIN, &fb, sizeof(fb));
+    inkw_copy cp{0, 0, 96, 64, 32, 0};
+    host.w.send(INKW_COPY, &cp, sizeof(cp));
+    auto strip = FakeHost::tile_msg(0, 0, 32, 64, INKW_ENC_RAW, solid_rgb(32, 64, 200, 0, 0));
+    host.w.send(INKW_TILE, strip.data(), uint32_t(strip.size()));
+    inkw_frame_end fe{2, 0};
+    host.w.send(INKW_FRAME_END, &fe, sizeof(fe));
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    std::vector<uint8_t> px;
+    CHECK(session.compositor()->read_canvas(px));
+    auto at = [&](uint32_t x, uint32_t y) { return &px[(y * 128 + x) * 4]; };
+    CHECK(at(5, 3)[0] == 200);                        // exposed strip, new tile
+    CHECK(at(32, 10)[0] == 0 && at(32, 10)[1] == 10);  // moved from x 0
+    CHECK(at(100, 20)[0] == 68 && at(127, 63)[0] == 95 && at(127, 63)[1] == 63);
+    ::shutdown(sv[1], SHUT_RDWR);
+    client.join();
+    close(sv[0]);
+    close(sv[1]);
+    std::printf("copy ok\n");
+}
+
 // PYROWAVE tile mask (§5.4): only set tiles are written, clipped to the rect.
 static void test_pyrowave_mask() {
     // Rect 32,64 160x64 on a 64 px grid: columns 0..2 (x 32..192), row 1 => 3 bits.
@@ -618,6 +669,7 @@ int main() {
     }
     test_session(ctx);
     test_lifecycle(ctx);
+    test_copy(ctx);
 #if INKWIRE_WITH_PYROWAVE
     // PyroWave's own C test crashes on lavapipe (software Vulkan), so the
     // round trip only runs where a real GPU is available: INKWIRE_TEST_PYROWAVE=1.
