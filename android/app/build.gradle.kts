@@ -57,3 +57,8 @@ android {
 kotlin {
     jvmToolchain(17)
 }
+
+// Unit tests only (JVM); nothing ships in the APK.
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+}

@@ -74,7 +74,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             ::onConfigure, ::onStatus, ::onEnded, ::onRefresh, ::onPreset,
         )
         input = InputCapture(bridge)
-        input.ignoreTouchWhilePenInRange = prefs.getBoolean(KEY_PALM, true)
+        input.palm.enabled = prefs.getBoolean(KEY_PALM, true)
+        input.pxPerMm = resources.displayMetrics.xdpi / 25.4f
         input.onFourFingerHold = { runOnUiThread { if (ui == Ui.CONNECTED) setUi(Ui.MENU) } }
         bridge.setLowLatency(prefs.getBoolean(KEY_LOW_LATENCY, true))
 
@@ -145,8 +146,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         settings.addView(toggle("Use Wi-Fi to add bandwidth while on USB", KEY_WIFI_ASSIST, false) {
             statusText.text = "Restart the app to apply"
         })
-        settings.addView(toggle("Ignore touch while the pen is near", KEY_PALM, true) {
-            input.ignoreTouchWhilePenInRange = it
+        settings.addView(toggle("Extra palm rejection by contact size (on top of the tablet's own)", KEY_PALM, true) {
+            input.palm.enabled = it
         })
         settings.addView(toggle("Lowest latency presentation", KEY_LOW_LATENCY, true) { bridge.setLowLatency(it) })
         settings.addView(toggle("Show debug stats", KEY_STATS, false) { showStats(it) })
@@ -427,7 +428,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     companion object {
         private const val KEY_WIFI = "allow_wifi"
         private const val KEY_WIFI_ASSIST = "wifi_assist"
-        private const val KEY_PALM = "ignore_touch_with_pen"
+        private const val KEY_PALM = "palm_size_check"
         private const val KEY_LOW_LATENCY = "low_latency"
         private const val KEY_QUALITY = "prefer_quality"
         private const val KEY_STATS = "show_stats"
