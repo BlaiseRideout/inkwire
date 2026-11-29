@@ -39,6 +39,12 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+          # Reuse downloaded Gradle dependencies: Maven Central answers 429 when
+          # every run fetches the whole plugin and dependency graph again.
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle.kts
+            android/gradle/wrapper/gradle-wrapper.properties
       # The runner image ships the Android SDK; use its sdkmanager directly.
       - name: Install NDK and CMake
         run: |
