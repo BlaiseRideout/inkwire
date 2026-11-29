@@ -524,9 +524,11 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
             still = true;
             let t0 = proto::now_us();
             let updates = d.enc.idle_refinement(budget);
-            let mut st = crate::encoder::EncodeStats::default();
-            st.refine_bytes = updates.iter().map(|u| u.wire_len()).sum();
-            st.encode_us = proto::now_us() - t0;
+            let st = crate::encoder::EncodeStats {
+                refine_bytes: updates.iter().map(|u| u.wire_len()).sum(),
+                encode_us: proto::now_us() - t0,
+                ..Default::default()
+            };
             (updates, false, st, t0)
         } else {
             continue;
