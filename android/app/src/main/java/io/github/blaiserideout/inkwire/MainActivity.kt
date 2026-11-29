@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.database.ContentObserver
 import android.graphics.Color
 import android.hardware.display.DisplayManager
 import android.hardware.usb.UsbAccessory
@@ -88,6 +89,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         connections = Connections(this, bridge, ::onStatus)
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, handler)
+        for (uri in DeviceProbe.REFRESH_SETTINGS) contentResolver.registerContentObserver(uri, false, refreshSettingObserver)
         setUi(Ui.WAITING, if (bridge.ok) null else "Vulkan is not available on this device")
         listen()
     }
@@ -238,6 +240,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
+        contentResolver.unregisterContentObserver(refreshSettingObserver)
         connections.shutdown()
         bridge.destroy()
         super.onDestroy()
@@ -352,6 +355,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         override fun onDisplayAdded(displayId: Int) {}
         override fun onDisplayRemoved(displayId: Int) {}
+    }
+
+    /** The user changed the tablet's refresh setting (e.g. MovinkPad 90 Hz to 60 Hz): retarget the host. */
+    private val refreshSettingObserver = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean) {
+            val modes = DeviceProbe.refreshModes(this@MainActivity, currentDisplay())
+            if (modes.contentEquals(info.refreshMhz)) return
+            info = info.copy(refreshMhz = modes)
+            bridge.setDisplayModes(modes)
+        }
     }
 
     private fun onStatus(status: String) = runOnUiThread {

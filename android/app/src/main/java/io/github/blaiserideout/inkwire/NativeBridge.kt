@@ -32,6 +32,8 @@ class NativeBridge(
     fun stopSessions() { if (ok) nativeStopSession(handle) }
     /** Intentional end from the tablet: BYE reason 1. */
     fun endSession() { if (ok) nativeEndSession(handle) }
+    /** The tablet's refresh setting changed; [0] is the new native target. */
+    fun setDisplayModes(refreshMhz: IntArray) { if (ok) nativeSetDisplayModes(handle, refreshMhz) }
     fun send(type: Int, buf: ByteBuffer, len: Int): Boolean = ok && nativeSend(handle, type, buf, len)
     /** The panel is now at [mhz]; confirms SET_REFRESH to the host. */
     fun reportRefresh(mhz: Int) { if (ok) nativeReportRefresh(handle, mhz) }
@@ -69,6 +71,7 @@ class NativeBridge(
     private external fun nativeSend(handle: Long, type: Int, buf: ByteBuffer, len: Int): Boolean
     private external fun nativeReportRefresh(handle: Long, mhz: Int)
     private external fun nativeSetPreset(handle: Long, preset: Int)
+    private external fun nativeSetDisplayModes(handle: Long, refreshMhz: IntArray)
     private external fun nativeSetLowLatency(handle: Long, on: Boolean)
 
     companion object {

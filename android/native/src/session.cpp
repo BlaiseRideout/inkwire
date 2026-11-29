@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstring>
 #include <sstream>
 
@@ -28,6 +29,9 @@
 #endif
 #ifndef INKW_PREFERENCES
 #define INKW_PREFERENCES 0x000A
+#endif
+#ifndef INKW_DISPLAY_MODES
+#define INKW_DISPLAY_MODES 0x000B
 #endif
 
 namespace inkwire {
@@ -89,6 +93,16 @@ void Session::set_preset(uint8_t preset) {
     preset_ = preset;
     uint8_t p[4] = {preset, 0, 0, 0};
     send(INKW_PREFERENCES, p, sizeof(p));
+}
+
+void Session::set_display_modes(const std::vector<uint32_t> &refresh_mhz) {
+    // Same layout as HELLO_DEVICE's refresh part; [0] is the native target.
+    size_t n = std::min<size_t>(refresh_mhz.size(), 255);
+    std::vector<uint8_t> m(4 + 4 * n, 0);
+    m[0] = uint8_t(n);
+    if (n) std::memcpy(m.data() + 4, refresh_mhz.data(), 4 * n);
+    MV_LOGI("DISPLAY_MODES native=%u mHz", n ? refresh_mhz[0] : 0);
+    send(INKW_DISPLAY_MODES, m.data(), uint32_t(m.size()));
 }
 
 void Session::handle_set_refresh(const uint8_t *p, uint32_t len) {

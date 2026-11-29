@@ -1,6 +1,10 @@
 package io.github.blaiserideout.inkwire
 
 import android.app.Activity
+import android.content.Context
+import android.provider.Settings
+import android.util.Log
+import android.view.Display
 import android.content.pm.PackageManager
 import android.os.Build
 import android.view.InputDevice
@@ -24,6 +28,45 @@ object DeviceProbe {
         val appVersion: String,
     )
 
+    /** Settings keys the refresh-rate pickers write. Watched so a mid-session change reaches the host. */
+    val REFRESH_SETTINGS = listOf(
+        Settings.System.getUriFor("peak_refresh_rate"),   // AOSP "Smooth display" / per-device pickers
+        Settings.Secure.getUriFor("refresh_rate_mode"),   // Samsung: 0 = standard (60 Hz)
+    )
+
+    /**
+     * Refresh rates at the current resolution, in mHz, with the native target first: the highest
+     * rate the user's display setting allows (a MovinkPad set to 60 Hz gives [60000, 90000]).
+     * The rest follow, highest first.
+     */
+    fun refreshModes(context: Context, display: Display): IntArray {
+        val mode = display.mode
+        val all = display.supportedModes
+            .filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
+            .map { it.refreshRate }
+            .distinct()
+            .sortedDescending()
+        if (all.isEmpty()) return intArrayOf((mode.refreshRate * 1000f).roundToInt())
+        val cap = userPeakHz(context)
+        val native = if (cap != null) all.firstOrNull { it <= cap + 0.5f } ?: all.last() else all.first()
+        Log.i("inkwire", "refresh modes $all, user cap $cap, native $native")
+        return (listOf(native) + all.filter { it != native })
+            .map { (it * 1000f).roundToInt() }
+            .take(16)
+            .toIntArray()
+    }
+
+    /** The user's refresh-rate ceiling from system settings, or null when unset or unreadable. */
+    private fun userPeakHz(context: Context): Float? {
+        val cr = context.contentResolver
+        try {
+            if (Settings.Secure.getInt(cr, "refresh_rate_mode", -1) == 0) return 60f
+        } catch (_: Exception) {}
+        return try {
+            Settings.System.getFloat(cr, "peak_refresh_rate", 0f).takeIf { it > 0f && it.isFinite() }
+        } catch (_: Exception) { null }
+    }
+
     fun probe(activity: Activity): Info {
         @Suppress("DEPRECATION")
         val display = (if (Build.VERSION.SDK_INT >= 30) activity.display else null)
@@ -37,13 +80,7 @@ object DeviceProbe {
         val ydpi = if (mode.physicalWidth >= mode.physicalHeight) dm.ydpi else dm.xdpi
         val widthUm = if (xdpi > 0) (w / xdpi * 25400f).roundToInt() else 0
         val heightUm = if (ydpi > 0) (h / ydpi * 25400f).roundToInt() else 0
-        val rates = display.supportedModes
-            .filter { it.physicalWidth == mode.physicalWidth && it.physicalHeight == mode.physicalHeight }
-            .map { (it.refreshRate * 1000f).roundToInt() }
-            .distinct()
-            .sortedDescending()
-            .take(16)
-            .toIntArray()
+        val rates = refreshModes(activity, display)
 
         var caps = 0
         var tiltDeg = 0

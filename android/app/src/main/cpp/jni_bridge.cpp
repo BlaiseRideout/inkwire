@@ -278,6 +278,22 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeS
     if (a->session) a->session->set_preset(uint8_t(preset));
 }
 
+// The user changed the tablet's refresh setting: future HELLOs and the current
+// host learn the new native target ([0]).
+JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeSetDisplayModes(JNIEnv *env, jobject,
+                                                                                               jlong h,
+                                                                                               jintArray refresh_mhz) {
+    App *a = from(h);
+    std::vector<uint32_t> v;
+    jsize n = env->GetArrayLength(refresh_mhz);
+    jint *r = env->GetIntArrayElements(refresh_mhz, nullptr);
+    for (jsize i = 0; i < n; i++) v.push_back(uint32_t(r[i]));
+    env->ReleaseIntArrayElements(refresh_mhz, r, JNI_ABORT);
+    std::lock_guard<std::mutex> lock(a->mu);
+    a->info.refresh_mhz = v;
+    if (a->session) a->session->set_display_modes(v);
+}
+
 // Sends one message whose payload the Kotlin side has laid out in a direct
 // ByteBuffer (little endian, PROTOCOL.md §7).
 JNIEXPORT jboolean JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeSend(JNIEnv *env, jobject, jlong h,

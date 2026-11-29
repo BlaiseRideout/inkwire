@@ -417,6 +417,12 @@ static void test_lifecycle(VkContext &ctx) {
         host.w.send(0x000A, pref, 4);
         for (int i = 0; i < 100 && got_preset != 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         CHECK(got_preset == 1);
+        session.set_display_modes({60000, 90000});  // user picked 60 Hz in Android settings
+        CHECK(host.expect(0x000B, p));
+        CHECK(p.size() == 12 && p[0] == 2);
+        uint32_t first;
+        std::memcpy(&first, p.data() + 4, 4);
+        CHECK(first == 60000);
         ::shutdown(sv[1], SHUT_RDWR);
         client.join();
         close(sv[0]);

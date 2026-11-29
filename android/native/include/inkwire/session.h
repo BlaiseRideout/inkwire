@@ -93,6 +93,9 @@ public:
     void report_refresh(uint32_t mhz);
     // User changed the quality/responsiveness preset on the tablet.
     void set_preset(uint8_t preset);
+    // Tells the host the user changed the tablet's refresh setting (DISPLAY_MODES,
+    // [0] = native target). The host answers with SET_REFRESH.
+    void set_display_modes(const std::vector<uint32_t> &refresh_mhz);
 
     // Test hooks.
     Compositor *compositor() { return compositor_.get(); }
