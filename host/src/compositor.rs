@@ -293,6 +293,49 @@ mod hypr {
 
     pub fn forget_rules() {
         REAPPLY.lock().unwrap().clear();
+        *TABLET.lock().unwrap() = None;
+    }
+
+    // Drawing apps (Krita, Clip Studio Paint by default; `tablet_apps` in
+    // host.conf) go to the tablet monitor's workspace while it exists: ones
+    // already open when it appears, and new windows as they open.
+    static TABLET: Mutex<Option<String>> = Mutex::new(None);
+
+    fn is_tablet_app(class: &str) -> bool {
+        let c = class.to_lowercase();
+        crate::settings::tablet_apps().iter().any(|a| c.contains(a.as_str()))
+    }
+
+    fn move_to_tablet(address: &str, class: &str) {
+        let Some(mon) = TABLET.lock().unwrap().clone() else { return };
+        let ws = monitors().ok().and_then(|m| m.into_iter().find(|m| m["name"] == mon.as_str())).and_then(|m| m["activeWorkspace"]["id"].as_i64());
+        let Some(ws) = ws else { return };
+        let addr = if address.starts_with("0x") { address.to_string() } else { format!("0x{address}") };
+        match request(&format!("dispatch movetoworkspacesilent {ws},address:{addr}")).and_then(ok) {
+            Ok(()) => info!("moved {class} to the tablet (workspace {ws})"),
+            Err(e) => warn!("could not move {class} to the tablet: {e:#}"),
+        }
+    }
+
+    fn adopt_tablet_apps(monitor: &str) {
+        *TABLET.lock().unwrap() = Some(monitor.to_string());
+        if crate::settings::tablet_apps().is_empty() {
+            return;
+        }
+        let clients: serde_json::Value = match request("j/clients").map(|s| serde_json::from_str(&s)) {
+            Ok(Ok(v)) => v,
+            _ => return,
+        };
+        for c in clients.as_array().into_iter().flatten() {
+            let (Some(addr), Some(class)) = (c["address"].as_str(), c["class"].as_str()) else { continue };
+            if is_tablet_app(class) && c["monitor"].as_i64() != monitor_id(monitor) {
+                move_to_tablet(addr, class);
+            }
+        }
+    }
+
+    fn monitor_id(name: &str) -> Option<i64> {
+        monitors().ok()?.into_iter().find(|m| m["name"] == name)?["id"].as_i64()
     }
 
     fn watch_reloads() {
@@ -306,6 +349,14 @@ mod hypr {
                 Ok(s) => {
                     for line in std::io::BufReader::new(s).lines() {
                         let Ok(line) = line else { break };
+                        if let Some(rest) = line.strip_prefix("openwindow>>") {
+                            // ADDRESS,WORKSPACE,CLASS,TITLE
+                            let mut f = rest.splitn(4, ',');
+                            let (addr, _ws, class) = (f.next().unwrap_or(""), f.next(), f.next().unwrap_or(""));
+                            if is_tablet_app(class) {
+                                move_to_tablet(addr, class);
+                            }
+                        }
                         if line.starts_with("configreloaded>>") {
                             let cmds = REAPPLY.lock().unwrap().clone();
                             if !cmds.is_empty() {
@@ -359,6 +410,7 @@ mod hypr {
                 if let Some(m) = monitors()?.into_iter().find(|m| m["name"] == name.as_str())
                     && m["width"] == spec.width && m["height"] == spec.height {
                         info!("virtual output {name} {}x{}@{:.2}Hz at {},{} (scale {})", spec.width, spec.height, m["refreshRate"].as_f64().unwrap_or(0.0), m["x"], m["y"], spec.scale);
+                        adopt_tablet_apps(&name);
                         return Ok(());
                     }
                 std::thread::sleep(Duration::from_millis(50));
