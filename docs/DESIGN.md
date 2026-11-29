@@ -62,7 +62,7 @@ tablet's port is the bottleneck. So we compress, but differently from h264:
 | `input.rs` | Virtual pen (pressure, tilt, hover distance, eraser, 3 barrel buttons), multitouch, absolute pointer, keyboard | `evdev` (uinput) |
 | `gestures.rs` | 2-finger tap undo, 3-finger tap redo, pinch zoom (Ctrl+wheel), 1-finger drag pan (middle-drag or Space+drag), tap click; palm cancel and pen proximity suppress touch | — |
 | `session.rs` | Handshake, throughput probe, flow control, clock sync, reader thread | — |
-| `transport.rs` | adb forward / TCP links | `adb` CLI |
+| `transport.rs` | adb / TCP links | adb server socket protocol (`host:transport-usb`, `tcp:P`); `adb start-server` only if the server isn't running |
 | `bin/inkwire-sim.rs` | Fake tablet for testing without Android | `png` |
 
 Pen buttons are passed through as real press/release events (`BTN_STYLUS`,

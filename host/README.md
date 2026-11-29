@@ -86,7 +86,7 @@ pointer devices are mapped to it automatically (`device[inkwire-pen]:output`).
   data (pings go every second). The host keeps the virtual monitor and windows
   for 30 s and reconnects over whatever link is left (USB first, then the
   tablet's Wi-Fi addresses), resuming the same session.
-- **Replugging.** While on Wi-Fi the host checks `adb get-state` every 2 s and
+- **Replugging.** While on Wi-Fi the host asks the adb server for USB devices every 2 s and
   moves the session back to USB as soon as the tablet is plugged in.
 - **Tablet sleep.** Frames pause; if the link drops while the tablet sleeps, the
   monitor is kept for 10 minutes.

@@ -3,15 +3,16 @@
 //! Writes an XDG autostart entry (`~/.config/autostart/inkwire.desktop`),
 //! which KDE, GNOME, and Hyprland/Sway sessions that run `dex -a`, uwsm or
 //! systemd's xdg-autostart generator pick up. Plain Hyprland ignores XDG
-//! autostart, so if the Hyprland config doesn't run one of those we also add
-//! one marked `exec-once` line to it (and remove it again when turned off).
+//! autostart, so if the Hyprland config (`hyprland.lua`, or `hyprland.conf`
+//! before 0.55) doesn't run one of those we also add one marked startup line
+//! to it (and remove it again when turned off).
 //! Starting twice is harmless: the host is single-instance.
 
 use anyhow::{Context, Result};
 use log::{info, warn};
 use std::path::{Path, PathBuf};
 
-const MARK: &str = "# inkwire-autostart";
+const MARK: &str = "inkwire-autostart";
 
 fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -24,8 +25,24 @@ pub fn desktop_entry_path() -> PathBuf {
     config_dir().join("autostart").join("inkwire.desktop")
 }
 
+/// Hyprland 0.55+ reads `hyprland.lua` (0.57 only that); older versions
+/// read `hyprland.conf`.
 fn hyprland_conf() -> PathBuf {
-    config_dir().join("hypr").join("hyprland.conf")
+    let dir = config_dir().join("hypr");
+    let lua = dir.join("hyprland.lua");
+    if lua.exists() { lua } else { dir.join("hyprland.conf") }
+}
+
+fn is_lua(conf: &Path) -> bool {
+    conf.extension().is_some_and(|e| e == "lua")
+}
+
+/// Does a command word run XDG autostart entries?
+fn runs_autostart(text: &str) -> bool {
+    text.split(|c: char| !(c.is_alphanumeric() || "-_./".contains(c))).any(|w| {
+        let w = w.rsplit('/').next().unwrap_or(w);
+        w == "dex" || w == "uwsm" || w.contains("xdg-autostart")
+    })
 }
 
 pub fn is_enabled() -> bool {
@@ -73,6 +90,9 @@ pub fn set(enabled: bool) -> Result<()> {
 /// Does this Hyprland config (or a file it `source`s) already run XDG
 /// autostart entries, via dex, uwsm or systemd's xdg-autostart?
 fn hyprland_runs_xdg_autostart(conf: &Path) -> bool {
+    if is_lua(conf) {
+        return lua_runs_xdg_autostart(conf);
+    }
     let home = std::env::var("HOME").unwrap_or_default();
     let mut todo = vec![conf.to_path_buf()];
     let mut seen = Vec::new();
@@ -87,17 +107,36 @@ fn hyprland_runs_xdg_autostart(conf: &Path) -> bool {
             let line = line.split('#').next().unwrap_or("").trim();
             let Some((key, val)) = line.split_once('=') else { continue };
             let (key, val) = (key.trim(), val.trim());
-            if key.starts_with("exec") {
-                let runs = val.split(|c: char| c.is_whitespace() || c == ';' || c == '&').any(|w| {
-                    let w = w.rsplit('/').next().unwrap_or(w);
-                    w == "dex" || w == "uwsm" || w.contains("xdg-autostart")
-                });
-                if runs {
-                    return true;
-                }
+            if key.starts_with("exec") && runs_autostart(val) {
+                return true;
             } else if key == "source" && !val.contains('*') {
                 let p = val.strip_prefix("~/").map(|r| PathBuf::from(&home).join(r)).unwrap_or_else(|| dir.join(val));
                 todo.push(p);
+            }
+        }
+    }
+    false
+}
+
+/// Lua configs can `require` files by module name, so rather than resolve
+/// modules, look at every `.lua` file in the config's directory tree.
+fn lua_runs_xdg_autostart(conf: &Path) -> bool {
+    let mut todo = vec![conf.parent().map(Path::to_path_buf).unwrap_or_default()];
+    let mut files = 0;
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if todo.len() < 64 {
+                    todo.push(p);
+                }
+            } else if is_lua(&p) && files < 256 {
+                files += 1;
+                let Ok(text) = std::fs::read_to_string(&p) else { continue };
+                if text.lines().any(|l| runs_autostart(l.split("--").next().unwrap_or(""))) {
+                    return true;
+                }
             }
         }
     }
@@ -113,7 +152,13 @@ fn set_hyprland(conf: &Path, enabled: bool, exe: &str) -> Result<()> {
     let had = kept.len() != text.lines().count();
     let enabled = enabled && !hyprland_runs_xdg_autostart(conf);
     if enabled {
-        let line = format!("exec-once = {exe}  {MARK}");
+        let line = if is_lua(conf) {
+            format!(
+                "hl.on(\"hyprland.start\", function() hl.exec_cmd({exe:?}) end)  -- {MARK}"
+            )
+        } else {
+            format!("exec-once = {exe}  # {MARK}")
+        };
         kept.push(&line);
         let out = kept.join("\n") + "\n";
         if out != text {
@@ -165,6 +210,26 @@ mod tests {
         std::fs::write(&conf, format!("{orig}source = autostart.conf\n")).unwrap();
         set_hyprland(&conf, true, "/usr/bin/inkwire-host").unwrap();
         assert!(!std::fs::read_to_string(&conf).unwrap().contains(MARK));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hyprland_lua() {
+        let dir = std::env::temp_dir().join(format!("inkwire-test-lua-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("conf")).unwrap();
+        let conf = dir.join("hyprland.lua");
+        let orig = "require(\"conf.binds\")\n-- dex -a would go here\n";
+        std::fs::write(&conf, orig).unwrap();
+        std::fs::write(dir.join("conf/binds.lua"), "hl.bind(\"SUPER + Q\", hl.dsp.exec_cmd(\"foot\"))\n").unwrap();
+        set_hyprland(&conf, true, "/usr/bin/inkwire-host").unwrap();
+        let on = std::fs::read_to_string(&conf).unwrap();
+        assert!(on.contains("hl.on(\"hyprland.start\", function() hl.exec_cmd(\"/usr/bin/inkwire-host\") end)"), "{on}");
+        set_hyprland(&conf, false, "/usr/bin/inkwire-host").unwrap();
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), orig);
+        // dex started from a required module: leave the config alone.
+        std::fs::write(dir.join("conf/autostart.lua"), "hl.on(\"hyprland.start\", function() hl.exec_cmd(\"dex -a\") end)\n").unwrap();
+        set_hyprland(&conf, true, "/usr/bin/inkwire-host").unwrap();
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), orig);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -19,7 +19,7 @@ Bindings, in order of preference:
 | Binding | How the stream is made | Notes |
 |---|---|---|
 | `aoa` | Host puts the device into Android Open Accessory mode (manufacturer `Inkwire`, model `InkwireDesktop`, version `0.1`). The stream is the accessory's bulk IN/OUT endpoint pair. | No adb, no TCP overhead. Fastest on USB 2.0. |
-| `adb` | Device app listens on TCP `127.0.0.1:47820`. Host runs `adb forward tcp:47820 tcp:47820` and connects to `127.0.0.1:47820`. | Default during development. |
+| `adb` | Device app listens on TCP `127.0.0.1:47820`. Host asks the adb server (`127.0.0.1:5037`) for `host:transport-usb` then `tcp:47820`, and the socket becomes the stream (same as `adb forward`, without a local port). | Default during development. |
 | `tcp` | Device listens on TCP `0.0.0.0:47820` when the user enables Wi-Fi connections, and advertises mDNS/DNS-SD service `_inkwire._tcp` (TXT `v=0.1`, `name=<device name>`). Host connects to it. | Wi-Fi-only mode: the full protocol (video + input) runs over it when USB is absent. |
 
 **Link selection.** The host prefers USB (`aoa`, then `adb`) as the primary

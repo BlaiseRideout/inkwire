@@ -3,7 +3,8 @@
 //!
 //! - Sway: IPC via the `swayipc` crate (`create_output`, `output X unplug`).
 //! - Hyprland: its request socket directly (`output create headless NAME`,
-//!   `keyword monitor`, `keyword device[...]:output`, `output remove NAME`).
+//!   `eval hl.monitor{...}` / `eval hl.device{...}` on Lua-configured
+//!   Hyprland (0.55+), `keyword ...` on older versions, `output remove NAME`).
 //!   The `hyprland` crate's 0.3 API can't name outputs and pulls in tokio,
 //!   while the socket protocol is one line of text per request.
 
@@ -106,7 +107,7 @@ impl VirtualOutput {
             Kind::Sway => sway::run(&format!("input {sway_id} map_to_output {}", self.name)),
             Kind::Hyprland => {
                 let dev = name.to_lowercase().replace(' ', "-");
-                hypr::ok(hypr::request(&format!("keyword device[{dev}]:output {}", self.name))?)
+                hypr::set_device_output(&dev, &self.name)
             }
         }
     }
@@ -205,6 +206,42 @@ mod hypr {
         if reply.trim() == "ok" { Ok(()) } else { bail!("hyprland: {}", reply.trim()) }
     }
 
+    /// Quote a string as a Lua literal.
+    fn lua_str(s: &str) -> String {
+        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    /// Hyprland 0.55+ is configured in Lua and dropped `keyword` (0.57 has
+    /// only `eval`); older versions only have `keyword`. Try `eval`, and fall
+    /// back to the legacy keyword if `eval` isn't understood.
+    fn eval_or_keyword(lua: &str, keyword: &str) -> Result<()> {
+        let reply = request(&format!("eval {lua}"))?;
+        let t = reply.trim();
+        if t == "ok" {
+            return Ok(());
+        }
+        if t.contains("only supported with the lua") || t.to_lowercase().contains("unknown request") {
+            return ok(request(&format!("keyword {keyword}"))?);
+        }
+        bail!("hyprland: {t}")
+    }
+
+    fn set_monitor(name: &str, mode: &str, pos: &str, scale: f64, legacy_rule: &str) -> Result<()> {
+        let lua = format!(
+            "hl.monitor({{ output = {}, mode = {}, position = {}, scale = {} }})",
+            lua_str(name),
+            lua_str(mode),
+            lua_str(pos),
+            lua_str(&scale.to_string())
+        );
+        eval_or_keyword(&lua, &format!("monitor {legacy_rule}"))
+    }
+
+    pub fn set_device_output(dev: &str, output: &str) -> Result<()> {
+        let lua = format!("hl.device({{ name = {}, output = {} }})", lua_str(dev), lua_str(output));
+        eval_or_keyword(&lua, &format!("device[{dev}]:output {output}"))
+    }
+
     pub fn monitors() -> Result<Vec<serde_json::Value>> {
         let v: serde_json::Value = serde_json::from_str(&request("j/monitors all")?)?;
         Ok(v.as_array().cloned().unwrap_or_default())
@@ -227,7 +264,8 @@ mod hypr {
         let pos = spec.position.map(|(x, y)| format!("{x}x{y}")).unwrap_or_else(|| "auto-right".into());
         let hz = spec.refresh_mhz as f64 / 1000.0;
         let rule = format!("{name},{}x{}@{:.3},{pos},{}", spec.width, spec.height, hz, spec.scale);
-        let r = ok(request(&format!("keyword monitor {rule}"))?).and_then(|_| {
+        let mode = format!("{}x{}@{:.3}", spec.width, spec.height, hz);
+        let r = set_monitor(&name, &mode, &pos, spec.scale, &rule).and_then(|_| {
             // Monitor rules apply asynchronously; poll briefly.
             for _ in 0..20 {
                 if let Some(m) = monitors()?.into_iter().find(|m| m["name"] == name.as_str())
