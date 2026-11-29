@@ -17,42 +17,10 @@
 #include "inkwire/tile_codec.h"
 #include "inkwire_proto.h"
 
-#ifndef INKW_BYE_HOST_SUSPEND
-#define INKW_BYE_HOST_SUSPEND 4
-#endif
-#ifndef INKW_BYE_REPLACED
-#define INKW_BYE_REPLACED 5
-#endif
-
-// Proposed to the host thread; guarded until the shared header has them.
-#ifndef INKW_SET_REFRESH
-#define INKW_SET_REFRESH 0x0009
-#endif
-#ifndef INKW_PREFERENCES
-#define INKW_PREFERENCES 0x000A
-#endif
-#ifndef INKW_DISPLAY_MODES
-#define INKW_DISPLAY_MODES 0x000B
-#endif
-#ifndef INKW_HOST_STATS
-#define INKW_HOST_STATS 0x000C
-#endif
-
-// Proposed layouts (until the shared header has them).
-#pragma pack(push, 1)
-struct HostStatsWire {
-    uint32_t primary_budget_kbps, aux_budget_kbps, rtt_us, frames_captured;
-    int64_t clock_offset_us;  // device clock minus host clock
-    uint32_t frames_sent, frames_skipped, encode_mean_us, input_mean_us, primary_tx_kbps, aux_tx_kbps;
-    uint32_t compressed_frames;  // frames that used PyroWave in the window (offset 48)
-    uint32_t refresh_mhz;        // rate the host streams at (offset 52)
-};
-struct StatsWire {  // inkw_stats + debug fields
-    uint32_t frames, mean_decode_us, max_decode_us, refresh_mhz;
-    uint32_t frames_presented, latency_mean_us, latency_max_us, primary_rx_kbps, aux_rx_kbps;
-};
-#pragma pack(pop)
+using HostStatsWire = inkw_host_stats;
+using StatsWire = inkw_stats;
 static_assert(sizeof(HostStatsWire) == 56, "HOST_STATS layout");
+static_assert(sizeof(StatsWire) == 36, "STATS layout");
 
 namespace inkwire {
 
