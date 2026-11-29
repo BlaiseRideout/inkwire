@@ -141,11 +141,18 @@ impl Encoder {
         let mut copy = None;
         if !full {
             let n = candidate.iter().filter(|c| **c).count();
-            if n >= COPY_MIN_TILES
+            let tc = crate::proto::now_us();
+            let hit = if n >= COPY_MIN_TILES
                 && let Some(r) = self.tile_bbox(&candidate)
                 && let Some((dx, dy)) = self.find_shift(frame, r)
-                && let Some(src) = self.verify_shift(frame, r, dx, dy)
             {
+                let v = self.verify_shift(frame, r, dx, dy).map(|src| (src, dx, dy));
+                log::debug!("pan search ({dx},{dy}): {} in {} us", if v.is_some() { "hit" } else { "rejected" }, crate::proto::now_us() - tc);
+                v
+            } else {
+                None
+            };
+            if let Some((src, dx, dy)) = hit {
                 self.apply_copy(src, dx, dy);
                 stats.copied_px = (src.w * src.h) as usize;
                 copy = Some(Update::Copy { src, dx, dy });
@@ -530,7 +537,7 @@ impl Encoder {
 
     /// Check a shift tile by tile: the destination is the part of `r` the
     /// shifted content still covers. Returns the source rect to copy if at
-    /// least half the destination's whole tiles match the shifted shadow exactly.
+    /// least 80% of the destination's whole tiles match the shifted shadow exactly.
     fn verify_shift(&self, frame: &Frame, r: Rect, dx: i32, dy: i32) -> Option<Rect> {
         let (rx0, ry0, rx1, ry1) = (r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32);
         // Destination = r intersected with (r + d).
@@ -564,7 +571,9 @@ impl Encoder {
                 (ok.iter().filter(|o| **o).count(), ok.len())
             })
             .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        (matched * 2 >= total).then(|| Rect { x: (x0 - dx) as u32, y: (y0 - dy) as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
+        // Mostly-matching only: a partial match still leaves most of the area
+        // to encode, and the search isn't free.
+        (matched * 5 >= total * 4).then(|| Rect { x: (x0 - dx) as u32, y: (y0 - dy) as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
     }
 
     /// Apply a COPY to the shadow and move the lossy marks with it.
