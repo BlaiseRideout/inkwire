@@ -74,9 +74,12 @@ inkwire-host --help
 The virtual monitor appears to the right of your other monitors (`--position X,Y`
 to change) and is removed when the host exits.
 
-Hyprland: the monitor is `INKWIRE-1`; you can add rules for it in your config
-(e.g. `hl.workspace_rule({ workspace = "9", monitor = "INKWIRE-1" })` in
-`hyprland.lua`). The pen, touch and
+Hyprland: the monitor is `INKWIRE-1`. The host sets its mode to the tablet's;
+its **position** comes from your own rule if you have one (e.g.
+`hl.monitor({ output = "INKWIRE-1", position = "auto-center-down" })` in
+`hyprland.lua`), else `--position`, else Hyprland's `auto`. You can also give it
+workspaces (`hl.workspace_rule({ workspace = "9", monitor = "INKWIRE-1" })`).
+Rules the host sets are applied again after every config reload. The pen, touch and
 pointer devices are mapped to it automatically.
 
 ## Disconnects, sleep and ending a session

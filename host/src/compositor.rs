@@ -79,7 +79,10 @@ fn force_cleanup_and_exit() -> ! {
 fn remove(kind: Kind, name: &str) {
     let r = match kind {
         Kind::Sway => sway::run(&format!("output {name} unplug")),
-        Kind::Hyprland => hypr::request(&format!("output remove {name}")).and_then(hypr::ok),
+        Kind::Hyprland => {
+            hypr::forget_rules();
+            hypr::request(&format!("output remove {name}")).and_then(hypr::ok)
+        }
     };
     match r {
         Ok(()) => info!("removed virtual output {name}"),
@@ -218,6 +221,7 @@ mod hypr {
         let reply = request(&format!("eval {lua}"))?;
         let t = reply.trim();
         if t == "ok" {
+            remember(lua);
             return Ok(());
         }
         if t.contains("only supported with the lua") || t.to_lowercase().contains("unknown request") {
@@ -226,12 +230,14 @@ mod hypr {
         bail!("hyprland: {t}")
     }
 
-    fn set_monitor(name: &str, mode: &str, pos: &str, scale: f64, legacy_rule: &str) -> Result<()> {
+    /// `pos: None` leaves the position to the user's own rule for this
+    /// output, if their config has one (else Hyprland's "auto").
+    fn set_monitor(name: &str, mode: &str, pos: Option<&str>, scale: f64, legacy_rule: &str) -> Result<()> {
+        let pos = pos.map(|p| format!(", position = {}", lua_str(p))).unwrap_or_default();
         let lua = format!(
-            "hl.monitor({{ output = {}, mode = {}, position = {}, scale = {} }})",
+            "hl.monitor({{ output = {}, mode = {}{pos}, scale = {} }})",
             lua_str(name),
             lua_str(mode),
-            lua_str(pos),
             lua_str(&scale.to_string())
         );
         eval_or_keyword(&lua, &format!("monitor {legacy_rule}"))
@@ -240,6 +246,57 @@ mod hypr {
     pub fn set_device_output(dev: &str, output: &str) -> Result<()> {
         let lua = format!("hl.device({{ name = {}, output = {} }})", lua_str(dev), lua_str(output));
         eval_or_keyword(&lua, &format!("device[{dev}]:output {output}"))
+    }
+
+    // A config reload (hyprctl reload, or saving hyprland.lua) clears rules
+    // set at runtime, which would drop the tablet monitor back to the
+    // catch-all mode and unmap the pen. Watch the event socket and apply
+    // ours again after each reload.
+    static REAPPLY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn remember(lua: &str) {
+        let mut v = REAPPLY.lock().unwrap();
+        if !v.iter().any(|l| l == lua) {
+            v.push(lua.to_string());
+        }
+        static WATCH: std::sync::Once = std::sync::Once::new();
+        WATCH.call_once(|| {
+            let _ = std::thread::Builder::new().name("inkwire-hypr-events".into()).spawn(watch_reloads);
+        });
+    }
+
+    pub fn forget_rules() {
+        REAPPLY.lock().unwrap().clear();
+    }
+
+    fn watch_reloads() {
+        use std::io::BufRead;
+        loop {
+            let path = match socket() {
+                Ok(p) => p.with_file_name(".socket2.sock"),
+                Err(_) => return,
+            };
+            match UnixStream::connect(&path) {
+                Ok(s) => {
+                    for line in std::io::BufReader::new(s).lines() {
+                        let Ok(line) = line else { break };
+                        if line.starts_with("configreloaded>>") {
+                            let cmds = REAPPLY.lock().unwrap().clone();
+                            if !cmds.is_empty() {
+                                info!("Hyprland config reloaded; applying the tablet monitor's rules again");
+                            }
+                            for c in cmds {
+                                if let Err(e) = request(&format!("eval {c}")).and_then(ok) {
+                                    warn!("re-applying {c}: {e:#}");
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => log::debug!("Hyprland event socket: {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 
     pub fn monitors() -> Result<Vec<serde_json::Value>> {
@@ -261,16 +318,17 @@ mod hypr {
                 }
             }
         };
-        let pos = spec.position.map(|(x, y)| format!("{x}x{y}")).unwrap_or_else(|| "auto-right".into());
+        let user_pos = spec.position.map(|(x, y)| format!("{x}x{y}"));
+        let pos = user_pos.clone().unwrap_or_else(|| "auto-right".into());
         let hz = spec.refresh_mhz as f64 / 1000.0;
         let rule = format!("{name},{}x{}@{:.3},{pos},{}", spec.width, spec.height, hz, spec.scale);
         let mode = format!("{}x{}@{:.3}", spec.width, spec.height, hz);
-        let r = set_monitor(&name, &mode, &pos, spec.scale, &rule).and_then(|_| {
+        let r = set_monitor(&name, &mode, user_pos.as_deref(), spec.scale, &rule).and_then(|_| {
             // Monitor rules apply asynchronously; poll briefly.
             for _ in 0..20 {
                 if let Some(m) = monitors()?.into_iter().find(|m| m["name"] == name.as_str())
                     && m["width"] == spec.width && m["height"] == spec.height {
-                        info!("virtual output {name} {}x{}@{:.2}Hz ({pos}, scale {})", spec.width, spec.height, m["refreshRate"].as_f64().unwrap_or(0.0), spec.scale);
+                        info!("virtual output {name} {}x{}@{:.2}Hz at {},{} (scale {})", spec.width, spec.height, m["refreshRate"].as_f64().unwrap_or(0.0), m["x"], m["y"], spec.scale);
                         return Ok(());
                     }
                 std::thread::sleep(Duration::from_millis(50));
