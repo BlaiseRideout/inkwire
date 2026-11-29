@@ -6,14 +6,17 @@ import java.nio.ByteBuffer
 class NativeBridge(
     info: DeviceProbe.Info,
     wifiAssist: Boolean,
+    preset: Int,
     private val onConfigureCb: (width: Int, height: Int, refreshMhz: Int) -> Unit,
     private val onStatusCb: (String) -> Unit,
     private val onEndedCb: (kind: Int, message: String) -> Unit,
+    private val onRefreshCb: (refreshMhz: Int) -> Unit,
+    private val onPresetCb: (preset: Int) -> Unit,
 ) {
     private var handle: Long = nativeCreate(
         info.panelWidth, info.panelHeight, info.physicalWidthUm, info.physicalHeightUm,
         info.refreshMhz, info.inputCaps, info.maxTouchPoints, info.penMaxTiltDeg,
-        info.name, info.appVersion, wifiAssist,
+        info.name, info.appVersion, wifiAssist, preset,
     )
 
     val ok: Boolean get() = handle != 0L
@@ -30,6 +33,10 @@ class NativeBridge(
     /** Intentional end from the tablet: BYE reason 1. */
     fun endSession() { if (ok) nativeEndSession(handle) }
     fun send(type: Int, buf: ByteBuffer, len: Int): Boolean = ok && nativeSend(handle, type, buf, len)
+    /** The panel is now at [mhz]; confirms SET_REFRESH to the host. */
+    fun reportRefresh(mhz: Int) { if (ok) nativeReportRefresh(handle, mhz) }
+    /** 0 = prefer responsiveness, 1 = prefer quality. Sent to the host (PREFERENCES). */
+    fun setPreset(preset: Int) { if (ok) nativeSetPreset(handle, preset) }
     fun setLowLatency(on: Boolean) { if (ok) nativeSetLowLatency(handle, on) }
 
     fun destroy() {
@@ -43,11 +50,15 @@ class NativeBridge(
     @Suppress("unused")
     private fun onStatus(status: String) = onStatusCb(status)
     @Suppress("unused")
+    private fun onRefresh(mhz: Int) = onRefreshCb(mhz)
+    @Suppress("unused")
+    private fun onPreset(preset: Int) = onPresetCb(preset)
+    @Suppress("unused")
     private fun onEnded(kind: Int, message: String) = onEndedCb(kind, message)
 
     private external fun nativeCreate(
         panelW: Int, panelH: Int, physWUm: Int, physHUm: Int, refreshMhz: IntArray, inputCaps: Int,
-        maxTouch: Int, penTiltDeg: Int, name: String, version: String, wifiAssist: Boolean,
+        maxTouch: Int, penTiltDeg: Int, name: String, version: String, wifiAssist: Boolean, preset: Int,
     ): Long
     private external fun nativeDestroy(handle: Long)
     private external fun nativeHasPyroWave(handle: Long): Boolean
@@ -56,6 +67,8 @@ class NativeBridge(
     private external fun nativeStopSession(handle: Long)
     private external fun nativeEndSession(handle: Long)
     private external fun nativeSend(handle: Long, type: Int, buf: ByteBuffer, len: Int): Boolean
+    private external fun nativeReportRefresh(handle: Long, mhz: Int)
+    private external fun nativeSetPreset(handle: Long, preset: Int)
     private external fun nativeSetLowLatency(handle: Long, on: Boolean)
 
     companion object {

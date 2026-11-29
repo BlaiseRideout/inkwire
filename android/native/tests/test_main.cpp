@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -376,7 +377,52 @@ static void test_lifecycle(VkContext &ctx) {
         std::memcpy(&reason, p.data(), 4);
         CHECK(reason == INKW_BYE_USER);
     }, END_ENDED);
-    // 5) PINGs keep a session alive past the idle timeout.
+    // 5) Preset is announced after HELLO; SET_REFRESH reaches the app; report_refresh
+    //    sends STATS with the new rate; set_preset sends PREFERENCES.
+    {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        DeviceInfo info;
+        info.panel_width = 64;
+        info.panel_height = 64;
+        info.preset = 1;
+        uint32_t asked = 0;
+        std::atomic<int> got_preset{-1};
+        SessionCallbacks cb;
+        cb.on_preset = [&](uint8_t v) { got_preset = v; };
+        Session *sp = nullptr;
+        cb.on_refresh = [&](uint32_t mhz) {
+            asked = mhz;
+            sp->report_refresh(mhz);  // as the app does once the panel switched
+        };
+        Session session(&ctx, info, cb);
+        sp = &session;
+        std::thread client([&] { session.run_primary(sv[0]); });
+        FakeHost host(sv[1]);
+        std::vector<uint8_t> p;
+        CHECK(host.expect(0x000A, p));
+        CHECK(p.size() == 4 && p[0] == 1);
+        host.hello_and_configure(1, 64, 64);
+        CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+        uint32_t mhz = 60000;
+        host.w.send(0x0009, &mhz, 4);
+        CHECK(host.expect(INKW_STATS, p));
+        inkw_stats st;
+        std::memcpy(&st, p.data(), sizeof(st));
+        CHECK(asked == 60000 && st.refresh_mhz == 60000);
+        session.set_preset(0);
+        CHECK(host.expect(0x000A, p));
+        CHECK(p[0] == 0);
+        uint8_t pref[4] = {1, 0, 0, 0};  // host-side tray toggle
+        host.w.send(0x000A, pref, 4);
+        for (int i = 0; i < 100 && got_preset != 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(got_preset == 1);
+        ::shutdown(sv[1], SHUT_RDWR);
+        client.join();
+        close(sv[0]);
+        close(sv[1]);
+    }
+    // 6) PINGs keep a session alive past the idle timeout.
     run(300, [](FakeHost &h, Session &s) {
         for (int i = 0; i < 6; i++) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));

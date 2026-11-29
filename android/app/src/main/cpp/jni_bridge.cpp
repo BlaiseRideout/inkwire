@@ -24,7 +24,8 @@ namespace {
 struct App {
     JavaVM *vm = nullptr;
     jobject bridge = nullptr;  // global ref to the Kotlin NativeBridge instance
-    jmethodID on_configure = nullptr, on_status = nullptr, on_ended = nullptr;
+    jmethodID on_configure = nullptr, on_status = nullptr, on_ended = nullptr, on_refresh = nullptr,
+              on_preset = nullptr;
 
     VkContext ctx;
     DeviceInfo info;
@@ -75,7 +76,8 @@ extern "C" {
 
 JNIEXPORT jlong JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeCreate(
     JNIEnv *env, jobject self, jint panel_w, jint panel_h, jint phys_w_um, jint phys_h_um, jintArray refresh_mhz,
-    jint input_caps, jint max_touch, jint pen_tilt_deg, jstring name, jstring version, jboolean wifi_assist) {
+    jint input_caps, jint max_touch, jint pen_tilt_deg, jstring name, jstring version, jboolean wifi_assist,
+    jint preset) {
     auto *a = new App();
     env->GetJavaVM(&a->vm);
     a->bridge = env->NewGlobalRef(self);
@@ -83,6 +85,8 @@ JNIEXPORT jlong JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_native
     a->on_configure = env->GetMethodID(cls, "onConfigure", "(III)V");
     a->on_status = env->GetMethodID(cls, "onStatus", "(Ljava/lang/String;)V");
     a->on_ended = env->GetMethodID(cls, "onEnded", "(ILjava/lang/String;)V");
+    a->on_refresh = env->GetMethodID(cls, "onRefresh", "(I)V");
+    a->on_preset = env->GetMethodID(cls, "onPreset", "(I)V");
 
     a->info.panel_width = uint32_t(panel_w);
     a->info.panel_height = uint32_t(panel_h);
@@ -92,6 +96,7 @@ JNIEXPORT jlong JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_native
     a->info.max_touch_points = uint16_t(max_touch);
     a->info.pen_max_tilt_deg = uint16_t(pen_tilt_deg);
     a->info.wifi_assist = wifi_assist;
+    a->info.preset = uint8_t(preset);
     jsize n = env->GetArrayLength(refresh_mhz);
     jint *r = env->GetIntArrayElements(refresh_mhz, nullptr);
     for (jsize i = 0; i < n; i++) a->info.refresh_mhz.push_back(uint32_t(r[i]));
@@ -166,7 +171,11 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
     JavaVM *vm = a->vm;
     jobject bridge = a->bridge;
     jmethodID on_configure = a->on_configure, on_status = a->on_status, on_ended = a->on_ended;
-    DeviceInfo info = a->info;
+    DeviceInfo info;
+    {
+        std::lock_guard<std::mutex> lock(a->mu);
+        info = a->info;
+    }
     const char *wa = env->GetStringUTFChars(wifi_addrs, nullptr);
     info.wifi_addrs = wa;
     env->ReleaseStringUTFChars(wifi_addrs, wa);
@@ -200,6 +209,21 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
         e->CallVoidMethod(bridge, on_status, js);
         e->DeleteLocalRef(js);
         if (att) vm->DetachCurrentThread();
+    };
+    jmethodID on_refresh = a->on_refresh, on_preset = a->on_preset;
+    auto call_int = [=](jmethodID m, int v) {
+        bool att;
+        JNIEnv *e = env_for(vm, &att);
+        e->CallVoidMethod(bridge, m, jint(v));
+        if (att) vm->DetachCurrentThread();
+    };
+    cb.on_refresh = [=](uint32_t mhz) { call_int(on_refresh, int(mhz)); };
+    cb.on_preset = [=](uint8_t v) {
+        {
+            std::lock_guard<std::mutex> lock(a->mu);
+            a->info.preset = v;  // new connections announce the latest choice
+        }
+        call_int(on_preset, v);
     };
     Session session(&a->ctx, info, cb);
     self = &session;
@@ -237,6 +261,21 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeE
     App *a = from(h);
     std::lock_guard<std::mutex> lock(a->mu);
     if (a->session) a->session->end(INKW_BYE_USER, "Ended on the tablet");
+}
+
+JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeReportRefresh(JNIEnv *, jobject, jlong h,
+                                                                                             jint mhz) {
+    App *a = from(h);
+    std::lock_guard<std::mutex> lock(a->mu);
+    if (a->session) a->session->report_refresh(uint32_t(mhz));
+}
+
+JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeSetPreset(JNIEnv *, jobject, jlong h,
+                                                                                         jint preset) {
+    App *a = from(h);
+    std::lock_guard<std::mutex> lock(a->mu);
+    a->info.preset = uint8_t(preset);
+    if (a->session) a->session->set_preset(uint8_t(preset));
 }
 
 // Sends one message whose payload the Kotlin side has laid out in a direct

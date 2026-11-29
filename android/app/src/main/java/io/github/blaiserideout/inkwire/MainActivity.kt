@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.hardware.display.DisplayManager
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
@@ -50,6 +51,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var settings: LinearLayout
     private lateinit var holdButton: TextView
     private lateinit var resumeButton: TextView
+    private lateinit var qualityToggle: CheckBox
+    private var applyingHostPreset = false
     private lateinit var bridge: NativeBridge
     private lateinit var input: InputCapture
     private lateinit var connections: Connections
@@ -65,7 +68,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         try { window.setSustainedPerformanceMode(true) } catch (_: Exception) {}
 
         info = DeviceProbe.probe(this)
-        bridge = NativeBridge(info, prefs.getBoolean(KEY_WIFI_ASSIST, false), ::onConfigure, ::onStatus, ::onEnded)
+        bridge = NativeBridge(
+            info, prefs.getBoolean(KEY_WIFI_ASSIST, false), if (prefs.getBoolean(KEY_QUALITY, false)) 1 else 0,
+            ::onConfigure, ::onStatus, ::onEnded, ::onRefresh, ::onPreset,
+        )
         input = InputCapture(bridge)
         input.ignoreTouchWhilePenInRange = prefs.getBoolean(KEY_PALM, true)
         input.onFourFingerHold = { runOnUiThread { if (ui == Ui.CONNECTED) setUi(Ui.MENU) } }
@@ -81,6 +87,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         hideSystemBars()
 
         connections = Connections(this, bridge, ::onStatus)
+        (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, handler)
         setUi(Ui.WAITING, if (bridge.ok) null else "Vulkan is not available on this device")
         listen()
     }
@@ -117,6 +124,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 info.refreshMhz.joinToString("/") { "${it / 1000}" } + " Hz" +
                 (if (bridge.hasPyroWave) " · PyroWave" else " · lossless only")
         })
+        qualityToggle = toggle("Prefer quality: drop to 60 Hz before compressing", KEY_QUALITY, false) {
+            if (!applyingHostPreset) bridge.setPreset(if (it) 1 else 0)
+        }
+        settings.addView(qualityToggle)
         settings.addView(toggle("Allow Wi-Fi connections", KEY_WIFI, false) { listen() })
         settings.addView(toggle("Use Wi-Fi to add bandwidth while on USB", KEY_WIFI_ASSIST, false) {
             statusText.text = "Restart the app to apply"
@@ -226,6 +237,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         connections.shutdown()
         bridge.destroy()
         super.onDestroy()
@@ -307,7 +319,39 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         refreshHz = refreshMhz / 1000f
         selectDisplayMode()
         applyFrameRate()
+        reportRefreshIfMatched()
         if (ui != Ui.MENU) setUi(Ui.CONNECTED)
+    }
+
+    /** SET_REFRESH: switch the panel live (e.g. 90 -> 60 Hz in prefer-quality mode). */
+    private fun onRefresh(refreshMhz: Int) = runOnUiThread {
+        refreshHz = refreshMhz / 1000f
+        selectDisplayMode()
+        applyFrameRate()
+        reportRefreshIfMatched()
+    }
+
+    private fun onPreset(preset: Int) = runOnUiThread {
+        applyingHostPreset = true
+        qualityToggle.isChecked = preset == 1
+        applyingHostPreset = false
+    }
+
+    private fun currentDisplay() =
+        (if (Build.VERSION.SDK_INT >= 30) display else null) ?: @Suppress("DEPRECATION") windowManager.defaultDisplay
+
+    /** Confirms the switch to the host once the panel actually runs at the requested rate. */
+    private fun reportRefreshIfMatched() {
+        val actual = currentDisplay().refreshRate
+        if (refreshHz > 0f && abs(actual - refreshHz) < 1f) bridge.reportRefresh((actual * 1000f).toInt())
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == currentDisplay().displayId) reportRefreshIfMatched()
+        }
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
     }
 
     private fun onStatus(status: String) = runOnUiThread {
@@ -326,8 +370,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     /** Switch the panel to the refresh rate the host asked for (e.g. 90 Hz on the MovinkPad). */
     private fun selectDisplayMode() {
         if (refreshHz <= 0f) return
-        @Suppress("DEPRECATION")
-        val display = (if (Build.VERSION.SDK_INT >= 30) display else null) ?: windowManager.defaultDisplay
+        val display = currentDisplay()
         val cur = display.mode
         val best = display.supportedModes
             .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
@@ -347,6 +390,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_WIFI_ASSIST = "wifi_assist"
         private const val KEY_PALM = "ignore_touch_with_pen"
         private const val KEY_LOW_LATENCY = "low_latency"
+        private const val KEY_QUALITY = "prefer_quality"
         private const val HOLD_TO_END_MS = 1500L
     }
 }

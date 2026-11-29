@@ -22,6 +22,14 @@
 #define INKW_BYE_REPLACED 5
 #endif
 
+// Proposed to the host thread; guarded until the shared header has them.
+#ifndef INKW_SET_REFRESH
+#define INKW_SET_REFRESH 0x0009
+#endif
+#ifndef INKW_PREFERENCES
+#define INKW_PREFERENCES 0x000A
+#endif
+
 namespace inkwire {
 
 static inline uint64_t now_us() { return now_ns() / 1000; }
@@ -40,6 +48,7 @@ Session::Session(VkContext *ctx, DeviceInfo info, SessionCallbacks cb)
     : ctx_(ctx), info_(std::move(info)), cb_(std::move(cb)) {
     pyrowave_ = PyroWaveStage::create(ctx_);
     wake_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    preset_ = info_.preset;
 }
 
 Session::~Session() {
@@ -68,6 +77,27 @@ void Session::set_end_reason(const std::string &r, int kind) {
         end_reason_ = r;
         end_kind_ = kind;
     }
+}
+
+void Session::report_refresh(uint32_t mhz) {
+    actual_refresh_mhz_ = mhz;
+    inkw_stats s{0, 0, 0, mhz};
+    send(INKW_STATS, &s, sizeof(s));
+}
+
+void Session::set_preset(uint8_t preset) {
+    preset_ = preset;
+    uint8_t p[4] = {preset, 0, 0, 0};
+    send(INKW_PREFERENCES, p, sizeof(p));
+}
+
+void Session::handle_set_refresh(const uint8_t *p, uint32_t len) {
+    if (len < 4) return;
+    uint32_t mhz;
+    std::memcpy(&mhz, p, 4);
+    MV_LOGI("SET_REFRESH %u mHz", mhz);
+    refresh_mhz_ = mhz;
+    if (cb_.on_refresh) cb_.on_refresh(mhz);
 }
 
 int Session::end_kind() const {
@@ -138,7 +168,9 @@ bool Session::handshake() {
     put_string(hello, info_.app_version);
     put_string(hello, info_.wifi_addrs);  // v0.1 trailing field (§4.1)
     MV_LOGI("HELLO_DEVICE %ux%u codecs=0x%x input=0x%x", h.panel_width, h.panel_height, h.codecs, h.input_caps);
-    return writer_->send(INKW_HELLO_DEVICE, hello.data(), uint32_t(hello.size()));
+    if (!writer_->send(INKW_HELLO_DEVICE, hello.data(), uint32_t(hello.size()))) return false;
+    uint8_t pref[4] = {preset_.load(), 0, 0, 0};
+    return writer_->send(INKW_PREFERENCES, pref, sizeof(pref));
 }
 
 bool Session::handle_configure(const uint8_t *p, uint32_t len) {
@@ -269,6 +301,8 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
             updates++;  // stale frame: skip
         } else if (h.type == INKW_FRAME_END) {
             break;
+        } else if (h.type == INKW_SET_REFRESH) {
+            handle_set_refresh(p, h.length);
         } else if (h.type == INKW_PING && h.length >= sizeof(inkw_ping)) {
             inkw_ping ping;
             std::memcpy(&ping, p, sizeof(ping));
@@ -311,7 +345,7 @@ void Session::maybe_send_stats() {
     if (!stats_t0_) stats_t0_ = t;
     if (t - stats_t0_ < 1000000000ull) return;
     inkw_stats s{stats_frames_, stats_frames_ ? uint32_t(stats_decode_sum_ / stats_frames_) : 0, stats_decode_max_,
-                 refresh_mhz_};
+                 actual_refresh_mhz_ ? actual_refresh_mhz_.load() : refresh_mhz_};
     writer_->send(INKW_STATS, &s, sizeof(s));
     stats_t0_ = t;
     stats_frames_ = 0;
@@ -388,6 +422,16 @@ void Session::run_primary(int fd) {
             break;
         case INKW_FRAME_BEGIN:
             if (!read_frame(reader, p, h.length, h.flags)) goto done;
+            break;
+        case INKW_SET_REFRESH:
+            handle_set_refresh(p, h.length);
+            break;
+        case INKW_PREFERENCES:
+            // Bidirectional: the last change from either side wins.
+            if (h.length >= 1) {
+                preset_ = p[0];
+                if (cb_.on_preset) cb_.on_preset(p[0]);
+            }
             break;
         case INKW_AUX_OFFER:
             if (info_.wifi_assist) start_aux(p, h.length);

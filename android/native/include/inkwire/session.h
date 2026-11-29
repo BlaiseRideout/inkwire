@@ -32,6 +32,8 @@ struct DeviceInfo {
     int idle_timeout_ms = 3000;
     // "ip:port,..." where the host can reach us over Wi-Fi (empty if disabled).
     std::string wifi_addrs;
+    // 0 = prefer responsiveness, 1 = prefer quality (drop refresh before going lossy).
+    uint8_t preset = 0;
 };
 
 struct SessionCallbacks {
@@ -39,6 +41,10 @@ struct SessionCallbacks {
     std::function<void(uint32_t w, uint32_t h, uint32_t refresh_mhz)> on_configure;
     // Human-readable status for the UI ("connected to <host>", "disconnected").
     std::function<void(const std::string &)> on_status;
+    // SET_REFRESH: the host wants a different panel refresh rate (live, no reset).
+    std::function<void(uint32_t refresh_mhz)> on_refresh;
+    // PREFERENCES from the host (tray toggle): keep the tablet menu in sync.
+    std::function<void(uint8_t preset)> on_preset;
     // The session is over. kind is an EndKind; message is for the UI.
     std::function<void(int kind, const std::string &message)> on_ended;
 };
@@ -82,6 +88,11 @@ public:
     // Sends an input or device message (payload in wire layout) on the primary link.
     bool send(uint16_t type, const void *payload, uint32_t len);
     bool connected() const { return writer_ != nullptr; }
+    // The panel is now running at mhz (after SET_REFRESH or any mode change):
+    // reported to the host in STATS right away and in later STATS.
+    void report_refresh(uint32_t mhz);
+    // User changed the quality/responsiveness preset on the tablet.
+    void set_preset(uint8_t preset);
 
     // Test hooks.
     Compositor *compositor() { return compositor_.get(); }
@@ -140,6 +151,9 @@ private:
     std::mutex fds_mu_;
     std::vector<std::thread *> aux_threads_;
 
+    std::atomic<uint32_t> actual_refresh_mhz_{0};
+    std::atomic<uint8_t> preset_{0};
+    void handle_set_refresh(const uint8_t *p, uint32_t len);
     std::atomic<uint64_t> frames_presented_{0}, refines_applied_{0}, refines_dropped_{0};
     // STATS accumulation
     uint64_t stats_t0_ = 0;
