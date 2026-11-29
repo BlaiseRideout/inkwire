@@ -22,6 +22,7 @@
 #endif
 
 #include "inkwire/log.h"
+#include "inkwire/pyrowave_stage.h"
 #include "inkwire/session.h"
 #include "inkwire/stream_io.h"
 #include "inkwire/targets.h"
@@ -582,8 +583,34 @@ static void test_pyrowave(VkContext &ctx) {
 }
 #endif
 
+// PYROWAVE tile mask (§5.4): only set tiles are written, clipped to the rect.
+static void test_pyrowave_mask() {
+    // Rect 32,64 160x64 on a 64 px grid: columns 0..2 (x 32..192), row 1 => 3 bits.
+    inkw_pyrowave pw{32, 64, 160, 64, 1, {0, 0, 0}, 1};
+    std::vector<uint8_t> d = {3, 0, 0, 0, 0xAA, 0xBB, 0xCC};  // one 3-byte packet
+    auto none = pyrowave_regions(pw, d.data(), d.size(), 64);
+    CHECK(none.size() == 1 && none[0].w == 160 && none[0].h == 64);  // no mask: whole rect
+    d.push_back(0b101);  // columns 0 and 2
+    auto r = pyrowave_regions(pw, d.data(), d.size(), 64);
+    CHECK(r.size() == 2);
+    CHECK(r[0].x == 0 && r[0].w == 32 && r[0].y == 0 && r[0].h == 64);   // canvas 32..64, clipped
+    CHECK(r[1].x == 96 && r[1].w == 64 && r[1].y == 0 && r[1].h == 64);  // canvas 128..192
+    d.back() = 0b111;  // all set: one merged run
+    auto all = pyrowave_regions(pw, d.data(), d.size(), 64);
+    CHECK(all.size() == 1 && all[0].x == 0 && all[0].w == 160);
+    // Two rows: 0,0 128x128, tiles 2x2, mask 0b1001 (top-left, bottom-right).
+    inkw_pyrowave pw2{0, 0, 128, 128, 1, {0, 0, 0}, 0};
+    std::vector<uint8_t> m = {0b1001};
+    auto r2 = pyrowave_regions(pw2, m.data(), m.size(), 64);
+    CHECK(r2.size() == 2);
+    CHECK(r2[0].x == 0 && r2[0].y == 0 && r2[0].w == 64 && r2[0].h == 64);
+    CHECK(r2[1].x == 64 && r2[1].y == 64 && r2[1].w == 64 && r2[1].h == 64);
+    std::printf("pyrowave mask ok\n");
+}
+
 int main() {
     test_tile_codec();
+    test_pyrowave_mask();
     VkContext ctx;
     if (!ctx.init({}, false)) {
         std::fprintf(stderr, "no Vulkan device; set VK_ICD_FILENAMES to lavapipe\n");

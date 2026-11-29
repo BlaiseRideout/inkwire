@@ -13,10 +13,14 @@ layout(set = 0, binding = 3, rgba8) uniform writeonly image2D canvas;
 layout(push_constant) uniform Push {
     ivec2 offset;  // rect origin in the canvas
     ivec2 size;    // rect size == decoded image size
+    ivec2 region_origin;  // part of the rect to write (masked tiles, §5.4)
+    ivec2 region_size;
 } pc;
 
 void main() {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, pc.region_size))) return;
+    ivec2 p = pc.region_origin + g;
     if (any(greaterThanEqual(p, pc.size))) return;
     vec2 uv = (vec2(p) + 0.5) / vec2(pc.size);
     float y = texelFetch(plane_y, p, 0).r;

@@ -251,6 +251,52 @@ bool Session::commit(Compositor::Slot *slot, uint64_t *present_ns) {
     return true;
 }
 
+// The parts of a PYROWAVE rect to write (§5.4): the tiles set in the trailing
+// mask, clipped to the rect, merged into horizontal runs per tile row. Without
+// a mask the whole rect is written.
+std::vector<PyroWaveStage::Region> pyrowave_regions(const inkw_pyrowave &pw, const uint8_t *data, size_t len,
+                                                    uint32_t tile) {
+    std::vector<PyroWaveStage::Region> out;
+    size_t off = 0;
+    for (uint32_t i = 0; i < pw.num_packets; i++) {
+        uint32_t sz;
+        if (off + 4 > len) return out;  // malformed: write nothing
+        std::memcpy(&sz, data + off, 4);
+        off += 4 + size_t(sz);
+        if (off > len) return out;
+    }
+    if (!tile) tile = 64;
+    const uint32_t c0 = pw.x / tile, c1 = (pw.x + pw.w + tile - 1) / tile;
+    const uint32_t r0 = pw.y / tile, r1 = (pw.y + pw.h + tile - 1) / tile;
+    const uint32_t cols = c1 - c0, rows = r1 - r0;
+    const size_t mask_bytes = (size_t(cols) * rows + 7) / 8;
+    if (len - off < mask_bytes || mask_bytes == 0) {
+        out.push_back({0, 0, pw.w, pw.h});  // no mask
+        return out;
+    }
+    const uint8_t *mask = data + off;
+    auto bit = [&](uint32_t c, uint32_t r) {
+        size_t n = size_t(r) * cols + c;
+        return (mask[n / 8] >> (n % 8)) & 1;
+    };
+    for (uint32_t r = 0; r < rows; r++) {
+        uint32_t ty0 = std::max((r0 + r) * tile, uint32_t(pw.y));
+        uint32_t ty1 = std::min((r0 + r + 1) * tile, uint32_t(pw.y + pw.h));
+        for (uint32_t c = 0; c < cols;) {
+            if (!bit(c, r)) {
+                c++;
+                continue;
+            }
+            uint32_t start = c;
+            while (c < cols && bit(c, r)) c++;
+            uint32_t tx0 = std::max((c0 + start) * tile, uint32_t(pw.x));
+            uint32_t tx1 = std::min((c0 + c) * tile, uint32_t(pw.x + pw.w));
+            out.push_back({tx0 - pw.x, ty0 - pw.y, tx1 - tx0, ty1 - ty0});
+        }
+    }
+    return out;
+}
+
 static bool in_bounds(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t W, uint32_t H) {
     return w && h && x + w <= W && y + h <= H;
 }
@@ -296,12 +342,15 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
             inkw_pyrowave pw;
             std::memcpy(&pw, p, sizeof(pw));
             if (pyrowave_ && in_bounds(pw.x, pw.y, pw.w, pw.h, width_, height_)) {
+                auto regions = pyrowave_regions(pw, p + sizeof(pw), h.length - sizeof(pw), tile_size_);
                 if (!pyrowave_->decode(slot, *compositor_, pw.x, pw.y, pw.w, pw.h, pw.chroma, pw.num_packets,
-                                       p + sizeof(pw), h.length - sizeof(pw)))
+                                       p + sizeof(pw), h.length - sizeof(pw), regions))
                     MV_LOGW("PyroWave decode failed %ux%u", pw.w, pw.h);
-                rects.insert(rects.end(), {pw.x, pw.y, pw.w, pw.h});
+                for (auto &r : regions) {
+                    rects.insert(rects.end(), {pw.x + r.x, pw.y + r.y, r.w, r.h});
+                    win_.pw_px += uint64_t(r.w) * r.h;
+                }
                 win_.pw_bytes += h.length;
-                win_.pw_px += uint64_t(pw.w) * pw.h;
             }
             updates++;
         } else if (h.type == INKW_TILE || h.type == INKW_PYROWAVE) {
