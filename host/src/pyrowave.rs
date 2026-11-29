@@ -363,10 +363,11 @@ pub fn rgb_to_planes(src: &[u8], src_stride: usize, planes: &mut Planes) {
 
 /// YCbCr planes → RGB888 packed (`dst_stride` bytes per row).
 pub fn planes_to_rgb(planes: &Planes, dst: &mut [u8], dst_stride: usize) {
+    use rayon::prelude::*;
     let w = planes.width;
     let full = planes.chroma == CHROMA_444;
     let cw = if full { w } else { w / 2 };
-    for row in 0..planes.height {
+    dst.par_chunks_mut(dst_stride).take(planes.height).enumerate().for_each(|(row, out)| {
         let crow = if full { row } else { row / 2 };
         for x in 0..w {
             let cx = if full { x } else { x / 2 };
@@ -376,12 +377,11 @@ pub fn planes_to_rgb(planes: &Planes, dst: &mut [u8], dst_stride: usize) {
             let r = y + 1.5748 * cr;
             let g = y - 0.187324 * cb - 0.468124 * cr;
             let b = y + 1.8556 * cb;
-            let o = row * dst_stride + x * 3;
-            dst[o] = q(r);
-            dst[o + 1] = q(g);
-            dst[o + 2] = q(b);
+            out[x * 3] = q(r);
+            out[x * 3 + 1] = q(g);
+            out[x * 3 + 2] = q(b);
         }
-    }
+    });
 }
 
 #[inline]

@@ -77,6 +77,8 @@ struct ExtSessionState {
     height: u32,
     shm_formats: Vec<wl_shm::Format>,
     done: bool,
+    /// The next constraint event starts a new batch (the last one ended with `done`).
+    batch_ended: bool,
     stopped: bool,
 }
 
@@ -345,7 +347,8 @@ impl Capturer {
         if let Some(reason) = self.state.frame.failed.take() {
             if self.state.frame.constraints_changed {
                 debug!("buffer constraints changed; reallocating");
-                self.state.ext_session.done = false;
+                // The new batch may already have arrived (with its `done`);
+                // the roundtrip collects it otherwise.
                 self.queue.roundtrip(&mut self.state)?;
                 self.wait_ext_constraints()?;
                 return Ok(Step::Retry);
@@ -446,14 +449,28 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
     fn event(state: &mut Self, _: &ExtImageCopyCaptureSessionV1, event: ext_image_copy_capture_session_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         use ext_image_copy_capture_session_v1::Event;
         let s = &mut state.ext_session;
+        // Constraint events come in batches ended by `done`, in any order
+        // (Hyprland sends shm_format before buffer_size), so a batch is reset
+        // by its first event, not by buffer_size.
+        let constraint = matches!(
+            event,
+            Event::BufferSize { .. } | Event::ShmFormat { .. } | Event::DmabufDevice { .. } | Event::DmabufFormat { .. }
+        );
+        if constraint && s.batch_ended {
+            s.shm_formats.clear();
+            s.batch_ended = false;
+            s.done = false;
+        }
         match event {
             Event::BufferSize { width, height } => {
                 s.width = width;
                 s.height = height;
-                s.shm_formats.clear();
             }
             Event::ShmFormat { format: WEnum::Value(f) } => s.shm_formats.push(f),
-            Event::Done => s.done = true,
+            Event::Done => {
+                s.done = true;
+                s.batch_ended = true;
+            }
             Event::Stopped => s.stopped = true,
             _ => {}
         }
