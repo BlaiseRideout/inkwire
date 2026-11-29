@@ -77,9 +77,13 @@ struct Args {
     /// Max frames sent but not yet shown by the tablet.
     #[arg(long, default_value_t = 2)]
     max_in_flight: u32,
-    /// Pass raw multitouch to apps instead of recognising gestures.
+    /// Turn touch gestures into shortcuts and pointer actions on the host
+    /// (for apps that don't handle touchscreens). By default touch is passed
+    /// through as a multitouch touchscreen, so apps like Clip Studio Paint
+    /// handle gestures with their own bindings. The options below apply
+    /// only with this flag.
     #[arg(long)]
-    raw_touch: bool,
+    touch_gestures: bool,
     /// Shortcut for a two-finger tap.
     #[arg(long, default_value = "ctrl+z")]
     undo: String,
@@ -159,7 +163,7 @@ fn main() -> Result<()> {
         chroma444: !a.chroma420,
         no_input: a.no_input,
         max_in_flight: a.max_in_flight.max(1),
-        gestures: !a.raw_touch,
+        gestures: a.touch_gestures,
         gesture_cfg: inkwire_host::gestures::Config {
             undo: parse_combo(&a.undo).map_err(anyhow::Error::msg)?,
             redo: parse_combo(&a.redo).map_err(anyhow::Error::msg)?,

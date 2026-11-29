@@ -66,7 +66,7 @@ Plug in the tablet with USB debugging enabled, open the Inkwire app, then:
 
 ```sh
 inkwire-host                         # adb over USB, tablet's native size and refresh
-inkwire-host --pan space --redo ctrl+y   # Clip Studio Paint style gestures
+inkwire-host --touch-gestures --pan space   # host-side gestures for apps without touch support
 inkwire-host --via tcp --addr 192.168.1.50   # Wi-Fi
 inkwire-host --help
 ```
@@ -81,6 +81,16 @@ its **position** comes from your own rule if you have one (e.g.
 workspaces (`hl.workspace_rule({ workspace = "9", monitor = "INKWIRE-1" })`).
 Rules the host sets are applied again after every config reload. The pen, touch and
 pointer devices are mapped to it automatically.
+
+### Touch
+
+Touch is passed through as a real multitouch touchscreen ("Inkwire Touch") on
+the tablet's monitor, separate from the pen, so apps such as Clip Studio Paint
+handle taps, pinch and pan with their own gesture bindings. While the pen is in
+range, touches are cancelled as palms and ignored. For apps that don't read
+touch input, `--touch-gestures` turns gestures into shortcuts and pointer actions
+on the host instead (2-finger tap undo, 3-finger tap redo, pinch zoom, 1-finger
+pan; see `--undo`, `--redo`, `--pan`).
 
 ## USB: accessory mode or adb
 

@@ -904,10 +904,17 @@ fn reader_loop(
                 let p = Pen::decode(&m.payload)?;
                 let t_dev = p.time_us;
                 let in_range = p.buttons & proto::pen::IN_RANGE != 0;
-                if in_range && !pen_in_range
-                    && let Some(g) = gestures.as_mut() {
+                // Palm rejection: the pen coming near the screen cancels any
+                // touches (as palms) and touch is ignored until it leaves.
+                if in_range && !pen_in_range {
+                    if let Some(g) = gestures.as_mut() {
                         perform(inj, g.pen_in_range());
+                    } else if let Some(i) = inj.lock().unwrap().as_mut()
+                        && let Err(e) = i.cancel_touches()
+                    {
+                        warn!("touch cancel: {e:#}");
                     }
+                }
                 pen_in_range = in_range;
                 if let Some(i) = inj.lock().unwrap().as_mut()
                     && let Err(e) = i.pen(&p) {
@@ -924,7 +931,8 @@ fn reader_loop(
                         let actions = g.feed(&t);
                         perform(inj, actions);
                     }
-                } else if let Some(i) = inj.lock().unwrap().as_mut()
+                } else if !pen_in_range
+                    && let Some(i) = inj.lock().unwrap().as_mut()
                     && let Err(e) = i.touch(&t) {
                         warn!("touch inject: {e:#}");
                     }
