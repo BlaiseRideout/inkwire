@@ -13,6 +13,8 @@ use crate::pyrowave::{self, EncoderCache, Planes};
 use rayon::prelude::*;
 
 pub enum Update {
+    /// Move `src` on the device by (dx, dy) (lossless; e.g. canvas panning).
+    Copy { src: Rect, dx: i32, dy: i32 },
     Tile { hdr: TileHeader, data: Vec<u8> },
     /// `mask`: one bit per stream tile the rect overlaps, row-major, LSB
     /// first; the device writes only the tiles whose bit is set.
@@ -23,6 +25,7 @@ impl Update {
     pub fn wire_len(&self) -> usize {
         match self {
             Update::Tile { data, .. } => 8 + TileHeader::LEN + data.len(),
+            Update::Copy { .. } => 8 + 12,
             Update::Pyro { packets, mask, .. } => 8 + 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len(),
         }
     }
@@ -34,6 +37,8 @@ pub struct EncodeStats {
     pub lossless_bytes: usize,
     pub pyro_bytes: usize,
     pub refine_bytes: usize,
+    /// Pixels moved with COPY (pan/scroll detection).
+    pub copied_px: usize,
     pub encode_us: u64,
 }
 
@@ -63,6 +68,12 @@ const MAX_CLUSTERS: usize = 4;
 /// Merge two clusters when their joint bounding box wastes at most this
 /// fraction more area than the two boxes alone.
 const MERGE_WASTE: f64 = 0.5;
+/// Look for a pan/scroll only when at least this many tiles are damaged.
+const COPY_MIN_TILES: usize = 24;
+/// Largest shift searched, pixels, each axis.
+const COPY_RANGE: i32 = 256;
+/// Length of a probe row segment, pixels.
+const PROBE: usize = 64;
 /// Lossy tiles must be unchanged for this many frames before refinement.
 const REFINE_AFTER_FRAMES: u32 = 2;
 
@@ -121,6 +132,23 @@ impl Encoder {
                         candidate[(r * self.cols + c) as usize] = true;
                     }
                 }
+            }
+        }
+
+        // 1b. Large change -> look for a pan/scroll: if a big part of it is the
+        // previous picture shifted, move that on the device with COPY (and in
+        // the shadow), so only what's left differs below.
+        let mut copy = None;
+        if !full {
+            let n = candidate.iter().filter(|c| **c).count();
+            if n >= COPY_MIN_TILES
+                && let Some(r) = self.tile_bbox(&candidate)
+                && let Some((dx, dy)) = self.find_shift(frame, r)
+                && let Some(src) = self.verify_shift(frame, r, dx, dy)
+            {
+                self.apply_copy(src, dx, dy);
+                stats.copied_px = (src.w * src.h) as usize;
+                copy = Some(Update::Copy { src, dx, dy });
             }
         }
 
@@ -238,7 +266,7 @@ impl Encoder {
             }
         }
         stats.lossless_bytes = cost.iter().sum();
-        let mut updates: Vec<Update> = per.into_iter().flatten().collect();
+        let mut updates: Vec<Update> = copy.into_iter().chain(per.into_iter().flatten()).collect();
 
         // 5. Refinement of settled lossy tiles with what's left of the budget.
         let used: usize = updates.iter().map(|u| u.wire_len()).sum();
@@ -420,6 +448,157 @@ impl Encoder {
         (label, boxes)
     }
 
+    /// Pixel bounding box of `tiles`.
+    fn tile_bbox(&self, tiles: &[bool]) -> Option<Rect> {
+        let (mut c0, mut r0, mut c1, mut r1) = (u32::MAX, u32::MAX, 0, 0);
+        for (i, _) in tiles.iter().enumerate().filter(|(_, t)| **t) {
+            let (c, r) = (i as u32 % self.cols, i as u32 / self.cols);
+            (c0, r0, c1, r1) = (c0.min(c), r0.min(r), c1.max(c + 1), r1.max(r + 1));
+        }
+        (c0 != u32::MAX).then(|| {
+            let t = self.tile;
+            let (x, y) = (c0 * t, r0 * t);
+            Rect { x, y, w: (c1 * t).min(self.width) - x, h: (r1 * t).min(self.height) - y }
+        })
+    }
+
+    /// RGB of `w` pixels of the new frame's row `y` from `x`.
+    fn frame_rgb(frame: &Frame, x: u32, y: u32, w: usize, out: &mut [u8]) {
+        let src = &frame.data[y as usize * frame.stride as usize + x as usize * 4..][..w * 4];
+        to_rgb(src, &mut out[..w * 3], frame.format);
+    }
+
+    /// Guess a shift (dx, dy) of the content in `r`: new(x, y) = old(x - dx, y - dy).
+    /// Takes a few row segments of the new frame and looks for them in the
+    /// shadow (the device's picture) within COPY_RANGE; the shift most of
+    /// them agree on wins.
+    fn find_shift(&self, frame: &Frame, r: Rect) -> Option<(i32, i32)> {
+        if (r.w as usize) < PROBE * 2 || r.h < 8 {
+            return None;
+        }
+        let (w, h) = (self.width as i32, self.height as i32);
+        let stride = self.width as usize * 3;
+        let shadow = &self.shadow;
+        let probes: Vec<(u32, u32)> = [(1u32, 4u32, 1u32, 2u32), (2, 4, 1, 3), (3, 4, 2, 3), (1, 3, 1, 4), (2, 3, 3, 4)]
+            .iter()
+            .map(|&(a, b, c, d)| (r.x + (r.w - PROBE as u32) * c / d, r.y + r.h * a / b))
+            .collect();
+        let found: Vec<Option<(i32, i32)>> = probes
+            .par_iter()
+            .map(|&(px, py)| {
+                let mut seg = [0u8; PROBE * 3];
+                Self::frame_rgb(frame, px, py, PROBE, &mut seg);
+                // A flat segment matches everywhere: useless.
+                if seg.chunks(3).all(|p| p == &seg[..3]) {
+                    return None;
+                }
+                let mut best: Option<(i32, i32)> = None;
+                let mut best_d = i32::MAX;
+                for oy in (py as i32 - COPY_RANGE).max(0)..(py as i32 + COPY_RANGE + 1).min(h) {
+                    let row = &shadow[oy as usize * stride..][..stride];
+                    let x0 = (px as i32 - COPY_RANGE).max(0);
+                    let x1 = (px as i32 + COPY_RANGE).min(w - PROBE as i32);
+                    let head = u64::from_le_bytes(seg[..8].try_into().unwrap());
+                    for ox in x0..=x1 {
+                        let o = ox as usize * 3;
+                        if u64::from_le_bytes(row[o..o + 8].try_into().unwrap()) == head && row[o..o + PROBE * 3] == seg[..] {
+                            let (dx, dy) = (px as i32 - ox, py as i32 - oy);
+                            let d = dx.abs() + dy.abs();
+                            if d < best_d {
+                                best_d = d;
+                                best = Some((dx, dy));
+                            }
+                        }
+                    }
+                }
+                best
+            })
+            .collect();
+        let mut votes: Vec<((i32, i32), usize)> = vec![];
+        for s in found.into_iter().flatten() {
+            match votes.iter_mut().find(|(v, _)| *v == s) {
+                Some((_, n)) => *n += 1,
+                None => votes.push((s, 1)),
+            }
+        }
+        votes.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        match votes.first() {
+            Some(&(s, n)) if n >= 2 && s != (0, 0) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Check a shift tile by tile: the destination is the part of `r` the
+    /// shifted content still covers. Returns the source rect to copy if at
+    /// least half the destination's whole tiles match the shifted shadow exactly.
+    fn verify_shift(&self, frame: &Frame, r: Rect, dx: i32, dy: i32) -> Option<Rect> {
+        let (rx0, ry0, rx1, ry1) = (r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32);
+        // Destination = r intersected with (r + d).
+        let (x0, y0) = (rx0.max(rx0 + dx), ry0.max(ry0 + dy));
+        let (x1, y1) = (rx1.min(rx1 + dx), ry1.min(ry1 + dy));
+        if x1 - x0 < PROBE as i32 || y1 - y0 < 16 {
+            return None;
+        }
+        let t = self.tile as i32;
+        let stride = self.width as usize * 3;
+        let shadow = &self.shadow;
+        let (tc0, tc1) = ((x0 + t - 1) / t, x1 / t);
+        let (tr0, tr1) = ((y0 + t - 1) / t, y1 / t);
+        if tc1 <= tc0 || tr1 <= tr0 {
+            return None;
+        }
+        let span = ((tc1 - tc0) * t) as usize;
+        let (matched, total) = (tr0..tr1)
+            .into_par_iter()
+            .map(|tr| {
+                let mut line = vec![0u8; span * 3];
+                let mut ok = vec![true; (tc1 - tc0) as usize];
+                for y in tr * t..(tr + 1) * t {
+                    Self::frame_rgb(frame, (tc0 * t) as u32, y as u32, span, &mut line);
+                    let old = &shadow[(y - dy) as usize * stride + ((tc0 * t - dx) as usize) * 3..][..line.len()];
+                    let tb = t as usize * 3;
+                    for (k, good) in ok.iter_mut().enumerate().filter(|(_, o)| **o) {
+                        *good = line[k * tb..(k + 1) * tb] == old[k * tb..(k + 1) * tb];
+                    }
+                }
+                (ok.iter().filter(|o| **o).count(), ok.len())
+            })
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        (matched * 2 >= total).then(|| Rect { x: (x0 - dx) as u32, y: (y0 - dy) as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
+    }
+
+    /// Apply a COPY to the shadow and move the lossy marks with it.
+    fn apply_copy(&mut self, src: Rect, dx: i32, dy: i32) {
+        let stride = self.width as usize * 3;
+        let row = src.w as usize * 3;
+        let tmp: Vec<u8> = (src.y..src.y + src.h)
+            .flat_map(|y| self.shadow[y as usize * stride + src.x as usize * 3..][..row].iter().copied())
+            .collect();
+        let (x, y) = ((src.x as i32 + dx) as usize, (src.y as i32 + dy) as usize);
+        for (i, chunk) in tmp.chunks(row).enumerate() {
+            self.shadow[(y + i) * stride + x * 3..][..row].copy_from_slice(chunk);
+        }
+        // A destination tile is lossy if any source pixel landing in it was.
+        let t = self.tile as i32;
+        let cols = self.cols as i32;
+        let old = self.lossy.clone();
+        let (dx0, dy0) = (x as i32, y as i32);
+        let (dx1, dy1) = (dx0 + src.w as i32, dy0 + src.h as i32);
+        for tr in dy0 / t..(dy1 + t - 1) / t {
+            for tc in dx0 / t..(dx1 + t - 1) / t {
+                let (sx0, sy0) = ((tc * t).max(dx0) - dx, (tr * t).max(dy0) - dy);
+                let (sx1, sy1) = (((tc + 1) * t).min(dx1) - dx, ((tr + 1) * t).min(dy1) - dy);
+                let mut l = false;
+                for sr in sy0 / t..(sy1 + t - 1) / t {
+                    for sc in sx0 / t..(sx1 + t - 1) / t {
+                        l |= old[(sr * cols + sc) as usize];
+                    }
+                }
+                self.lossy[(tr * cols + tc) as usize] = l;
+            }
+        }
+    }
+
     /// A cluster's tile box in pixels, grown to multiples of 128 px (or the
     /// full dimension) so few distinct encoder sizes are used.
     fn snap_box(&self, b: [u32; 4]) -> Rect {
@@ -531,6 +710,76 @@ mod tests {
         assert_eq!(m, vec![0b1001]);
     }
 
+    /// Apply updates like a device would (lossless tiles and COPY only).
+    fn apply(fb: &mut [u8], w: u32, u: &[Update]) {
+        let stride = w as usize * 3;
+        for u in u {
+            match u {
+                Update::Tile { hdr, data } => {
+                    let raw = lz4_flex::block::decompress(data, hdr.raw_len as usize).unwrap();
+                    for (i, row) in raw.chunks(hdr.w as usize * 3).enumerate() {
+                        fb[(hdr.y as usize + i) * stride + hdr.x as usize * 3..][..row.len()].copy_from_slice(row);
+                    }
+                }
+                Update::Copy { src, dx, dy } => {
+                    let row = src.w as usize * 3;
+                    let tmp: Vec<u8> = (src.y..src.y + src.h).flat_map(|y| fb[y as usize * stride + src.x as usize * 3..][..row].to_vec()).collect();
+                    let (x, y) = ((src.x as i32 + dx) as usize, (src.y as i32 + dy) as usize);
+                    for (i, r) in tmp.chunks(row).enumerate() {
+                        fb[(y + i) * stride + x * 3..][..row].copy_from_slice(r);
+                    }
+                }
+                Update::Pyro { .. } => panic!("unexpected lossy update"),
+            }
+        }
+    }
+
+    fn noise(x: u32, y: u32) -> u8 {
+        (x.wrapping_mul(2654435761).wrapping_add(y.wrapping_mul(40503)) >> 13) as u8
+    }
+
+    #[test]
+    fn pan_is_sent_as_copy_and_stays_exact() {
+        let (w, h) = (1024u32, 768u32);
+        // A "canvas" (x 128..896, y 64..704) of detailed content in a static UI.
+        let canvas = Rect { x: 128, y: 64, w: 768, h: 640 };
+        let draw = |ox: i32, oy: i32| {
+            let mut img = vec![40u8; (w * h * 4) as usize];
+            for y in canvas.y..canvas.y + canvas.h {
+                for x in canvas.x..canvas.x + canvas.w {
+                    let (cx, cy) = ((x as i32 - ox) as u32, (y as i32 - oy) as u32);
+                    let o = ((y * w + x) * 4) as usize;
+                    img[o..o + 3].copy_from_slice(&[noise(cx, cy), noise(cy, cx), noise(cx ^ cy, cx)]);
+                }
+            }
+            img
+        };
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        let mut fb = vec![0u8; (w * h * 3) as usize];
+        let a = draw(0, 0);
+        let (u, _, _) = enc.encode(&frame(&a, w, h, vec![]), usize::MAX);
+        apply(&mut fb, w, &u);
+        // Pan the canvas by (37, -21).
+        let b = draw(37, -21);
+        let (u, _, st) = enc.encode(&frame(&b, w, h, vec![canvas]), usize::MAX);
+        match &u[0] {
+            Update::Copy { dx, dy, .. } => assert_eq!((*dx, *dy), (37, -21)),
+            _ => panic!("expected a COPY first"),
+        }
+        assert!(st.copied_px > 400 * 400, "copied {}", st.copied_px);
+        apply(&mut fb, w, &u);
+        // The device's picture equals the new frame, and far fewer bytes went out.
+        for y in 0..h {
+            for x in 0..w {
+                let (o4, o3) = (((y * w + x) * 4) as usize, ((y * w + x) * 3) as usize);
+                assert_eq!(&fb[o3..o3 + 3], &[b[o4 + 2], b[o4 + 1], b[o4]], "pixel {x},{y}");
+            }
+        }
+        assert_eq!(enc.shadow(), &fb[..]);
+        let sent: usize = u.iter().map(|u| u.wire_len()).sum();
+        assert!(sent < (canvas.w * canvas.h) as usize, "sent {sent}");
+    }
+
     #[test]
     fn snap_rules() {
         assert_eq!(snap(64, 128, 2200), (64, 128));
@@ -587,5 +836,26 @@ mod tests {
         assert_eq!(u.len(), 1); // one run of 2 tiles
         assert_eq!(enc.lossy_tiles(), 0);
         assert!(enc.idle_refinement(usize::MAX).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn shift_search_cost_on_random_frames() {
+        let (w, h) = (2200u32, 1440u32);
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        let mut seed = 1u32;
+        let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 24) as u8 };
+        let a: Vec<u8> = (0..w * h * 4).map(|_| rnd()).collect();
+        let f = |d: &[u8]| Frame { width: w, height: h, stride: w * 4, format: PixelFormat::Bgrx, data: d.to_vec().leak(), damage: vec![Rect { x: 0, y: 0, w, h }], time_us: 0 };
+        enc.encode(&f(&a), usize::MAX);
+        let b: Vec<u8> = (0..w * h * 4).map(|_| rnd()).collect();
+        let fb = f(&b);
+        let t = std::time::Instant::now();
+        let r = enc.find_shift(&fb, Rect { x: 0, y: 0, w, h });
+        eprintln!("find_shift on unrelated frames: {:?} in {:?}", r, t.elapsed());
     }
 }

@@ -241,6 +241,20 @@ fn main() -> Result<()> {
                 send(msg::PONG, &b.0)?;
             }
             msg::FILL => {}
+            msg::COPY => {
+                let mut c = Cur::new(&m.payload);
+                let (sx, sy, w, h) = (c.u16()? as usize, c.u16()? as usize, c.u16()? as usize, c.u16()? as usize);
+                let (dx, dy) = (c.u16()? as i16 as isize, c.u16()? as i16 as isize);
+                let (tx, ty) = (sx as isize + dx, sy as isize + dy);
+                if tx < 0 || ty < 0 || tx as usize + w > fw as usize || ty as usize + h > fh as usize || sx + w > fw as usize || sy + h > fh as usize {
+                    bail!("COPY out of bounds");
+                }
+                let stride = fw as usize * 3;
+                let tmp: Vec<u8> = (sy..sy + h).flat_map(|y| fb[y * stride + sx * 3..][..w * 3].to_vec()).collect();
+                for (i, row) in tmp.chunks(w * 3).enumerate() {
+                    fb[(ty as usize + i) * stride + tx as usize * 3..][..w * 3].copy_from_slice(row);
+                }
+            }
             msg::SET_REFRESH => {
                 let hz = Cur::new(&m.payload).u32()?;
                 // Informational: the panel keeps its mode.

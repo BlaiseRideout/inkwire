@@ -564,6 +564,7 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         acc.bytes += bytes;
         acc.encode_us += st.encode_us;
         acc.pyro += (st.pyro_bytes > 0) as u64;
+        acc.copies += (st.copied_px > 0) as u64;
         acc.send_us += proto::now_us() - capture_us - st.encode_us;
         acc.queued_us += proto::now_us() - capture_us;
         debug!("frame {frame_id}: {} updates, {} B, tiles {} pyro {} refine {} enc {}us", updates.len(), bytes, st.changed_tiles, st.pyro_bytes, st.refine_bytes, st.encode_us);
@@ -729,6 +730,8 @@ struct Acc {
     /// Capture to last byte queued.
     queued_us: u64,
     pyro: u64,
+    /// Frames that moved content with COPY (pan/scroll).
+    copies: u64,
 }
 
 struct ReportCtx {
@@ -796,10 +799,11 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
             dev.as_ref().map(|d| format!(", tablet decode {:.1} ms", ms(d.mean_decode_us as u64))).unwrap_or_default()
         ),
         format!(
-            "Compression: {} of {} frames PyroWave ({:.0}%), {} tiles waiting for lossless",
+            "Compression: {} of {} frames PyroWave ({:.0}%), {} panned/scrolled losslessly, {} tiles waiting for lossless",
             acc.pyro,
             acc.frames,
             acc.pyro as f64 * 100.0 / n as f64,
+            acc.copies,
             cx.lossy
         ),
         format!("Bitrate: {:.1} Mbit/s", tx_bps / 1e6),
@@ -839,6 +843,11 @@ fn write_frame(w: &Writer, frame_id: u32, config_id: u32, capture_us: u64, full:
                 w.write_all(&h.0)?;
                 w.write_all(data)?;
                 bytes += data.len() as u64;
+            }
+            Update::Copy { src, dx, dy } => {
+                let mut b = Buf::with_capacity(12);
+                b.u16(src.x as u16).u16(src.y as u16).u16(src.w as u16).u16(src.h as u16).u16(*dx as i16 as u16).u16(*dy as i16 as u16);
+                proto::write_msg(&mut *w, msg::COPY, 0, &b.0)?;
             }
             Update::Pyro { rect, chroma, packets, mask } => {
                 let len = 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len();

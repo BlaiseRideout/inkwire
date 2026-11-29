@@ -29,6 +29,7 @@ pub mod msg {
     pub const FRAME_END: u16 = 0x0013;
     pub const FRAME_ACK: u16 = 0x0014;
     pub const FILL: u16 = 0x0015;
+    pub const COPY: u16 = 0x0016;
     pub const TOUCH: u16 = 0x0020;
     pub const PEN: u16 = 0x0021;
     pub const KEY: u16 = 0x0022;
