@@ -1,0 +1,17 @@
+# Granite (MIT) supplies volk, the Vulkan headers and, when PyroWave is
+# enabled, the Vulkan backend PyroWave is written against. Pinned to the commit
+# PyroWave's checkout_granite.sh uses. Only granite's volk/vulkan-headers
+# submodules are needed for a normal build.
+set(GRANITE_DIR "${INKWIRE_THIRD_PARTY}/granite")
+set(GRANITE_VULKAN_SHADER_MANAGER_RUNTIME_COMPILER OFF CACHE BOOL "" FORCE)
+set(GRANITE_SHADER_COMPILER_OPTIMIZE OFF CACHE BOOL "" FORCE)
+set(GRANITE_POSITION_INDEPENDENT ON CACHE BOOL "" FORCE)
+set(GRANITE_SHIPPING ON CACHE BOOL "" FORCE)
+set(GRANITE_VULKAN_SPIRV_CROSS OFF CACHE BOOL "" FORCE)
+set(GRANITE_VULKAN_SYSTEM_HANDLES OFF CACHE BOOL "" FORCE)
+set(GRANITE_RENDERER OFF CACHE BOOL "" FORCE)
+set(GRANITE_VULKAN_FOSSILIZE OFF CACHE BOOL "" FORCE)
+set(GRANITE_FFMPEG OFF CACHE BOOL "" FORCE)
+set(GRANITE_FFMPEG_VULKAN OFF CACHE BOOL "" FORCE)
+set(GRANITE_PLATFORM "null" CACHE STRING "" FORCE)
+add_subdirectory("${GRANITE_DIR}" "${CMAKE_BINARY_DIR}/granite" EXCLUDE_FROM_ALL)

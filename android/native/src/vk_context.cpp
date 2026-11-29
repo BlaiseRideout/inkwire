@@ -13,10 +13,13 @@ static bool has_ext(const std::vector<VkExtensionProperties> &v, const char *nam
 }
 
 bool VkContext::init(const std::vector<const char *> &instance_exts, bool want_swapchain) {
-    uint32_t loader_version = VK_API_VERSION_1_0;
-    auto enum_ver = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
-        vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"));
-    if (enum_ver) enum_ver(&loader_version);
+    // volk loads libvulkan at runtime; the same volk instance is shared with
+    // Granite/PyroWave so both see one set of function pointers.
+    if (volkGetInstanceVersion() == 0 && volkInitialize() != VK_SUCCESS) {
+        MV_LOGE("Vulkan loader not found");
+        return false;
+    }
+    uint32_t loader_version = volkGetInstanceVersion();
     uint32_t want_api = loader_version >= VK_API_VERSION_1_3 ? VK_API_VERSION_1_3
                         : loader_version >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1
                                                               : VK_API_VERSION_1_0;
@@ -33,6 +36,7 @@ bool VkContext::init(const std::vector<const char *> &instance_exts, bool want_s
         MV_LOGE("vkCreateInstance failed");
         return false;
     }
+    volkLoadInstance(instance);
 
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(instance, &n, nullptr);
@@ -128,6 +132,7 @@ bool VkContext::init(const std::vector<const char *> &instance_exts, bool want_s
         MV_LOGE("vkCreateDevice failed");
         return false;
     }
+    volkLoadDevice(device);
     vkGetDeviceQueue(device, queue_family, 0, &queue);
     MV_LOGI("Vulkan device ready, PyroWave capable: %d", pyrowave_capable);
     return true;

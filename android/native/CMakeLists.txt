@@ -13,7 +13,7 @@ option(INKWIRE_WITH_PYROWAVE "Build PyroWave GPU decode (needs third_party/pyrow
 option(INKWIRE_BUILD_TESTS "Build Linux tests" OFF)
 set(INKWIRE_THIRD_PARTY "${CMAKE_CURRENT_LIST_DIR}/../third_party" CACHE PATH "Vendored sources (git submodules)")
 
-find_package(Vulkan REQUIRED)
+include(cmake/granite.cmake)
 
 # --- zstd and lz4 from vendored sources (F-Droid: no prebuilts) -------------
 set(LZ4_DIR "${INKWIRE_THIRD_PARTY}/lz4/lib")
@@ -66,9 +66,9 @@ add_library(inkwire_core STATIC
   src/session.cpp
   src/pyrowave_stage.cpp
 )
-target_include_directories(inkwire_core PUBLIC include "${CMAKE_CURRENT_LIST_DIR}/../../protocol")
+target_include_directories(inkwire_core PUBLIC include shaders "${CMAKE_CURRENT_LIST_DIR}/../../protocol")
 target_compile_definitions(inkwire_core PRIVATE ${INKWIRE_CODEC_DEFS})
-target_link_libraries(inkwire_core PUBLIC Vulkan::Vulkan ${INKWIRE_CODEC_LIBS})
+target_link_libraries(inkwire_core PUBLIC granite-volk granite-volk-headers ${INKWIRE_CODEC_LIBS})
 if(NOT ANDROID)
   find_package(Threads REQUIRED)
   target_link_libraries(inkwire_core PUBLIC Threads::Threads)
@@ -77,6 +77,9 @@ target_compile_options(inkwire_core PRIVATE -Wall -Wextra -Wno-missing-field-ini
 
 if(INKWIRE_WITH_PYROWAVE)
   include(cmake/pyrowave.cmake)
+  target_link_libraries(inkwire_core PUBLIC inkwire_pyrowave_c)
+  target_compile_definitions(inkwire_core PRIVATE INKWIRE_WITH_PYROWAVE=1)
+  target_sources(inkwire_core PRIVATE src/pyrowave_stage_impl.cpp)
 endif()
 
 if(INKWIRE_BUILD_TESTS)
@@ -91,5 +94,8 @@ if(INKWIRE_BUILD_TESTS)
     target_link_libraries(inkwire_tests PRIVATE inkwire_zstd_compress inkwire_zstd)
   endif()
   target_compile_definitions(inkwire_tests PRIVATE ${INKWIRE_CODEC_DEFS})
+  if(INKWIRE_WITH_PYROWAVE)
+    target_compile_definitions(inkwire_tests PRIVATE INKWIRE_WITH_PYROWAVE=1)
+  endif()
   add_test(NAME inkwire_tests COMMAND inkwire_tests)
 endif()

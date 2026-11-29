@@ -4,6 +4,9 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -21,6 +24,9 @@
 #include "inkwire/targets.h"
 #include "inkwire/tile_codec.h"
 #include "inkwire_proto.h"
+#if INKWIRE_WITH_PYROWAVE
+#include "pyrowave.h"
+#endif
 
 using namespace inkwire;
 
@@ -299,6 +305,112 @@ static void test_session(VkContext &ctx) {
     close(av[1]);
 }
 
+#if INKWIRE_WITH_PYROWAVE
+// Encodes a synthetic image with PyroWave (separate device, CPU input path),
+// sends it as a PYROWAVE update and checks the decoded canvas is close.
+static void test_pyrowave(VkContext &ctx) {
+    const uint32_t W = 256, H = 128, RW = 128, RH = 64, RX = 64, RY = 32;
+    pyrowave_device enc_dev;
+    CHECK(pyrowave_create_default_device(&enc_dev) == PYROWAVE_SUCCESS);
+    pyrowave_encoder enc;
+    pyrowave_encoder_create_info eci{enc_dev, int(RW), int(RH), PYROWAVE_CHROMA_SUBSAMPLING_444};
+    CHECK(pyrowave_encoder_create(&eci, &enc) == PYROWAVE_SUCCESS);
+
+    // Smooth RGB test pattern -> BT.709 full-range YCbCr 4:4:4 planes.
+    std::vector<uint8_t> rgb(size_t(RW) * RH * 3), planes[3];
+    for (auto &p : planes) p.resize(size_t(RW) * RH);
+    for (uint32_t y = 0; y < RH; y++)
+        for (uint32_t x = 0; x < RW; x++) {
+            size_t i = size_t(y) * RW + x;
+            float r = x / float(RW - 1), g = y / float(RH - 1), b = 0.5f + 0.4f * ((x + y) % 32 < 16 ? 1 : -1) * 0.2f;
+            rgb[i * 3] = uint8_t(r * 255 + 0.5f);
+            rgb[i * 3 + 1] = uint8_t(g * 255 + 0.5f);
+            rgb[i * 3 + 2] = uint8_t(b * 255 + 0.5f);
+            float Y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            float Cb = (b - Y) / 1.8556f + 0.5f, Cr = (r - Y) / 1.5748f + 0.5f;
+            planes[0][i] = uint8_t(Y * 255 + 0.5f);
+            planes[1][i] = uint8_t(Cb * 255 + 0.5f);
+            planes[2][i] = uint8_t(Cr * 255 + 0.5f);
+        }
+    pyrowave_cpu_buffer cb{};
+    for (int i = 0; i < 3; i++) {
+        cb.data[i] = planes[i].data();
+        cb.row_stride_in_bytes[i] = RW;
+        cb.plane_size_in_bytes[i] = planes[i].size();
+    }
+    cb.width = int(RW);
+    cb.height = int(RH);
+    cb.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV444P;
+    pyrowave_rate_control rc{size_t(RW) * RH * 2};  // generous: near-lossless
+    CHECK(pyrowave_encoder_encode_cpu(enc, &cb, &rc) == PYROWAVE_SUCCESS);
+    size_t npk = 0;
+    const size_t boundary = 64 * 1024;
+    CHECK(pyrowave_encoder_compute_num_packets(enc, boundary, &npk) == PYROWAVE_SUCCESS);
+    std::vector<pyrowave_packet> pk(npk);
+    std::vector<uint8_t> bits(npk * boundary);
+    size_t out = 0;
+    CHECK(pyrowave_encoder_packetize(enc, pk.data(), boundary, &out, bits.data(), bits.size()) == PYROWAVE_SUCCESS);
+
+    inkw_pyrowave pw{uint16_t(RX), uint16_t(RY), uint16_t(RW), uint16_t(RH), 1, {0, 0, 0}, uint32_t(out)};
+    std::vector<uint8_t> msg(sizeof(pw));
+    std::memcpy(msg.data(), &pw, sizeof(pw));
+    for (size_t i = 0; i < out; i++) {
+        uint32_t sz = uint32_t(pk[i].size);
+        const uint8_t *b = reinterpret_cast<const uint8_t *>(&sz);
+        msg.insert(msg.end(), b, b + 4);
+        msg.insert(msg.end(), bits.begin() + pk[i].offset, bits.begin() + pk[i].offset + pk[i].size);
+    }
+    pyrowave_encoder_destroy(enc);
+    pyrowave_device_destroy(enc_dev);
+
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    DeviceInfo info;
+    info.panel_width = W;
+    info.panel_height = H;
+    info.refresh_mhz = {90000};
+    Session session(&ctx, info, {});
+    std::thread client([&] { session.run_primary(sv[0]); });
+    FakeHost host(sv[1]);
+    std::vector<uint8_t> p;
+    CHECK(host.expect(INKW_HELLO_DEVICE, p));
+    inkw_hello_device hd;
+    std::memcpy(&hd, p.data(), sizeof(hd));
+    CHECK(hd.codecs & INKW_CODEC_PYROWAVE_444);
+    host.hello_and_configure(1, W, H);
+    CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+    // Send the same rect in 3 frames to exercise decoder reuse across frames.
+    for (uint32_t f = 1; f <= 3; f++) {
+        inkw_frame_begin fb{f, 1, 0, 1};
+        host.w.send(INKW_FRAME_BEGIN, &fb, sizeof(fb));
+        host.w.send(INKW_PYROWAVE, msg.data(), uint32_t(msg.size()));
+        inkw_frame_end fe{f, uint32_t(msg.size())};
+        host.w.send(INKW_FRAME_END, &fe, sizeof(fe));
+        CHECK(host.expect(INKW_FRAME_ACK, p));
+    }
+    std::vector<uint8_t> canvas;
+    CHECK(session.compositor()->read_canvas(canvas));
+    double err = 0;
+    int maxerr = 0;
+    for (uint32_t y = 0; y < RH; y++)
+        for (uint32_t x = 0; x < RW; x++)
+            for (int c = 0; c < 3; c++) {
+                int d = std::abs(int(px(canvas, W, RX + x, RY + y)[c]) - int(rgb[(size_t(y) * RW + x) * 3 + c]));
+                err += d;
+                maxerr = std::max(maxerr, d);
+            }
+    err /= double(RW) * RH * 3;
+    std::fprintf(stderr, "PyroWave round trip: mean abs err %.3f, max %d (%zu packets, %zu bytes)\n", err, maxerr,
+                 out, msg.size());
+    CHECK(err < 2.0);
+    CHECK(px(canvas, W, 10, 10)[0] == 0);  // outside the rect untouched
+    ::shutdown(sv[1], SHUT_RDWR);
+    client.join();
+    close(sv[0]);
+    close(sv[1]);
+}
+#endif
+
 int main() {
     test_tile_codec();
     VkContext ctx;
@@ -307,6 +419,12 @@ int main() {
         return 2;
     }
     test_session(ctx);
+#if INKWIRE_WITH_PYROWAVE
+    // PyroWave's own C test crashes on lavapipe (software Vulkan), so the
+    // round trip only runs where a real GPU is available: INKWIRE_TEST_PYROWAVE=1.
+    if (std::getenv("INKWIRE_TEST_PYROWAVE")) test_pyrowave(ctx);
+    else std::fprintf(stderr, "skipping PyroWave round trip (set INKWIRE_TEST_PYROWAVE=1 on a real GPU)\n");
+#endif
     ctx.destroy();
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
