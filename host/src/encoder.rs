@@ -342,15 +342,13 @@ fn snap(a: u32, b: u32, max: u32) -> (u32, u32) {
 fn to_rgb(src: &[u8], dst: &mut [u8], fmt: PixelFormat) {
     match fmt {
         PixelFormat::Bgrx => {
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
+            for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0) {
+                *d = [s[2], s[1], s[0]];
             }
         }
         PixelFormat::Rgbx => {
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-                d.copy_from_slice(&s[..3]);
+            for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0) {
+                *d = [s[0], s[1], s[2]];
             }
         }
     }
