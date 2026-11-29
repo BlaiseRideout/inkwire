@@ -436,7 +436,7 @@ inside the stream. The host sends at most one per frame, before that frame's
 
 The host uses it for panning and scrolling: when a large damaged area is
 the previous picture shifted by whole pixels (found by matching row segments
-within ±256 px and then checking tile by tile for exact equality), it sends
+within ±256 px and then checking tile by tile for exact equality; at least 80% must match), it sends
 one `COPY` and then only the tiles that still differ (the newly exposed strip,
 anything that changed meanwhile). This is lossless and costs 20 bytes
 instead of the area's pixels. Lossy pixels move with it and are refined

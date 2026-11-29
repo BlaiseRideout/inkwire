@@ -117,7 +117,13 @@ pub struct Capturer {
     shm: wl_shm::WlShm,
     output: wl_output::WlOutput,
     backend: Backend,
-    buffer: Option<ShmBuffer>,
+    /// Two buffers: the compositor fills one while the caller reads the
+    /// other, so the next capture overlaps encoding of the current one.
+    buffers: Vec<ShmBuffer>,
+    /// Buffer the pending/next capture goes into.
+    fill: usize,
+    /// Buffer holding the frame last returned by `take_frame`.
+    shown: usize,
     first: bool,
     pending_ext: Option<ExtImageCopyCaptureFrameV1>,
     pending_wlr: Option<(ZwlrScreencopyFrameV1, bool)>,
@@ -194,7 +200,9 @@ impl Capturer {
             shm,
             output,
             backend,
-            buffer: None,
+            buffers: vec![],
+            fill: 0,
+            shown: 0,
             first: true,
             pending_ext: None,
             pending_wlr: None,
@@ -221,25 +229,30 @@ impl Capturer {
     }
 
     fn alloc_buffer(&mut self, width: u32, height: u32, stride: u32, format: wl_shm::Format) -> Result<()> {
-        if let Some(b) = &self.buffer {
-            if (b.width, b.height, b.stride, b.format) == (width, height, stride, format) {
-                return Ok(());
-            }
+        if let Some(b) = self.buffers.first()
+            && (b.width, b.height, b.stride, b.format) == (width, height, stride, format)
+        {
+            return Ok(());
+        }
+        for b in self.buffers.drain(..) {
             b.buffer.destroy();
         }
         let size = (stride * height) as usize;
-        let fd = unsafe { libc::memfd_create(c"inkwire-capture".as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
-            bail!("memfd_create failed: {}", std::io::Error::last_os_error());
+        for _ in 0..2 {
+            let fd = unsafe { libc::memfd_create(c"inkwire-capture".as_ptr(), libc::MFD_CLOEXEC) };
+            if fd < 0 {
+                bail!("memfd_create failed: {}", std::io::Error::last_os_error());
+            }
+            let file = unsafe { File::from_raw_fd(fd) };
+            file.set_len(size as u64)?;
+            let map = unsafe { MmapMut::map_mut(&file)? };
+            let pool = self.shm.create_pool(file.as_fd(), size as i32, &self.qh, ());
+            let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, &self.qh, ());
+            pool.destroy();
+            self.buffers.push(ShmBuffer { buffer, map, width, height, stride, format });
         }
-        let file = unsafe { File::from_raw_fd(fd) };
-        file.set_len(size as u64)?;
-        let map = unsafe { MmapMut::map_mut(&file)? };
-        let pool = self.shm.create_pool(file.as_fd(), size as i32, &self.qh, ());
-        let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, &self.qh, ());
-        pool.destroy();
-        info!("capture buffer {width}x{height} stride {stride} {format:?}");
-        self.buffer = Some(ShmBuffer { buffer, map, width, height, stride, format });
+        info!("capture buffers 2x {width}x{height} stride {stride} {format:?}");
+        (self.fill, self.shown) = (0, 0);
         self.first = true;
         Ok(())
     }
@@ -273,8 +286,15 @@ impl Capturer {
 
     pub fn take_frame(&mut self) -> Frame<'_> {
         let time_us = crate::proto::now_us();
-        let b = self.buffer.as_ref().unwrap();
         let mut damage = std::mem::take(&mut self.state.frame.damage);
+        // Start capturing the next frame into the other buffer right away, so
+        // it overlaps the caller's work on this one.
+        if let Backend::Ext { .. } = self.backend
+            && let Err(e) = self.request_ext()
+        {
+            debug!("early capture request failed: {e:#}");
+        }
+        let b = &self.buffers[self.shown];
         if self.first || damage.is_empty() {
             damage = vec![Rect { x: 0, y: 0, w: b.width, h: b.height }];
         }
@@ -325,21 +345,28 @@ impl Capturer {
         }
     }
 
-    fn capture_ext(&mut self, deadline: Instant) -> Result<Step> {
-        if self.pending_ext.is_none() {
-            self.state.frame = FrameState::default();
-            let Backend::Ext { session, .. } = &self.backend else { unreachable!() };
-            let b = self.buffer.as_ref().unwrap();
-            let frame = session.create_frame(&self.qh, ());
-            frame.attach_buffer(&b.buffer);
-            // We never write to the buffer, so after the first capture only what
-            // the compositor reports as changed needs to be copied into it.
-            if self.first {
-                frame.damage_buffer(0, 0, b.width as i32, b.height as i32);
-            }
-            frame.capture();
-            self.pending_ext = Some(frame);
+    /// Ask for the next frame into the fill buffer (no-op if one is pending).
+    fn request_ext(&mut self) -> Result<()> {
+        if self.pending_ext.is_some() {
+            return Ok(());
         }
+        self.state.frame = FrameState::default();
+        let Backend::Ext { session, .. } = &self.backend else { unreachable!() };
+        let b = &self.buffers[self.fill];
+        let frame = session.create_frame(&self.qh, ());
+        frame.attach_buffer(&b.buffer);
+        // The two buffers alternate, so each one is a frame behind: have the
+        // compositor copy all of it. The reported damage still describes what
+        // changed since the previous frame, which is what the encoder needs.
+        frame.damage_buffer(0, 0, b.width as i32, b.height as i32);
+        frame.capture();
+        self.pending_ext = Some(frame);
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    fn capture_ext(&mut self, deadline: Instant) -> Result<Step> {
+        self.request_ext()?;
         if !self.dispatch_until(deadline, |s| s.frame.ready || s.frame.failed.is_some())? {
             return Ok(Step::Pending);
         }
@@ -355,6 +382,8 @@ impl Capturer {
             }
             bail!("capture failed: {reason}");
         }
+        self.shown = self.fill;
+        self.fill ^= 1;
         Ok(Step::Ready)
     }
 
@@ -375,7 +404,7 @@ impl Capturer {
             }
             let (format, w, h, stride) = self.state.frame.wlr_buffer.ok_or_else(|| anyhow!("no shm buffer offered by screencopy"))?;
             self.alloc_buffer(w, h, stride, format)?;
-            let b = self.buffer.as_ref().unwrap();
+            let b = &self.buffers[self.fill];
             let p = self.pending_wlr.as_mut().unwrap();
             // copy_with_damage waits until the output is damaged before copying.
             if self.first {
@@ -392,6 +421,8 @@ impl Capturer {
         if let Some(reason) = self.state.frame.failed.take() {
             bail!("screencopy failed: {reason}");
         }
+        self.shown = self.fill;
+        self.fill ^= 1;
         Ok(Step::Ready)
     }
 }
