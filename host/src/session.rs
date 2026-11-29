@@ -876,6 +876,9 @@ fn reader_loop(
             }
         }
     };
+    // Pen on the screen, and touch contacts to ignore until they lift.
+    let mut pen_down = false;
+    let mut stale_touch = std::collections::HashSet::<u16>::new();
     loop {
         let m = match proto::read_msg(r) {
             Ok(m) => m,
@@ -913,6 +916,19 @@ fn reader_loop(
             msg::PEN => {
                 let p = Pen::decode(&m.payload)?;
                 let t_dev = p.time_us;
+                // Touch is off while the pen is on the screen (not while it
+                // hovers), and back on the moment it lifts.
+                let touching = p.buttons & proto::pen::TOUCHING != 0;
+                if touching && !pen_down {
+                    if let Some(g) = gestures.as_mut() {
+                        perform(inj, g.cancel_all());
+                    } else if let Some(i) = inj.lock().unwrap().as_mut()
+                        && let Err(e) = i.cancel_touches()
+                    {
+                        warn!("touch cancel: {e:#}");
+                    }
+                }
+                pen_down = touching;
                 if let Some(i) = inj.lock().unwrap().as_mut()
                     && let Err(e) = i.pen(&p) {
                         warn!("pen inject: {e:#}");
@@ -920,12 +936,23 @@ fn reader_loop(
                 input_latency(shared, t_dev);
             }
             msg::TOUCH => {
-                let t = Touch::decode(&m.payload)?;
+                let mut t = Touch::decode(&m.payload)?;
                 let t_dev = t.time_us;
-                // Palm rejection is the tablet's: it classifies each contact by
-                // size and shape and sends palms as cancelled (or not at all).
-                // Pen proximity is deliberately not used, so touch keeps working
-                // between strokes (draw, pan/zoom, draw).
+                // Contacts that were down while the pen was on the screen stay
+                // ignored until they lift; new ones after the pen lifts count.
+                t.contacts.retain(|c| {
+                    let stale = pen_down || stale_touch.contains(&c.id);
+                    if stale {
+                        if c.state == proto::TOUCH_DOWN {
+                            stale_touch.insert(c.id);
+                        } else {
+                            stale_touch.remove(&c.id);
+                        }
+                    }
+                    !stale
+                });
+                // Palms are the tablet's job: it classifies each contact by size
+                // and shape and sends palms as cancelled (or not at all).
                 if let Some(g) = gestures.as_mut() {
                     let actions = g.feed(&t);
                     perform(inj, actions);

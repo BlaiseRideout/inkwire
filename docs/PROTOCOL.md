@@ -501,7 +501,13 @@ was ever sent is simply not sent (or sent only with `state = 2`, which the
 host ignores for an id it hasn't seen). A contact judged a palm after it was
 sent as down is sent once with `state = 2`; the host lifts it as a palm
 (`MT_TOOL_PALM`, so no click or gesture) and ignores that id until it is
-reused by a new down. The host does not filter touch by pen proximity.
+reused by a new down.
+
+Separately, the host turns touch off while the pen is **touching** the
+screen (`PEN` bit1), not while it hovers: on pen-down it lifts active
+touches as palms and ignores contacts that are down during the stroke until
+each lifts. Touch is back the moment the pen lifts, with no holdoff, so new
+contacts after the stroke work right away.
 
 ### 7.2 `PEN`
 

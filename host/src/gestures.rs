@@ -86,6 +86,17 @@ impl Recognizer {
         }
     }
 
+    /// The pen touched the screen: drop any touch gesture in progress.
+    pub fn cancel_all(&mut self) -> Vec<Action> {
+        let mut out = vec![];
+        if self.phase == Phase::Pan {
+            out.push(Action::PanEnd);
+        }
+        self.touches.clear();
+        self.phase = Phase::Idle;
+        out
+    }
+
     pub fn feed(&mut self, t: &Touch) -> Vec<Action> {
         let mut out = vec![];
         let mut lifted_any = false;

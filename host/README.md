@@ -88,8 +88,10 @@ Touch is passed through as a real multitouch touchscreen ("Inkwire Touch") on
 the tablet's monitor, separate from the pen, so apps such as Clip Studio Paint
 handle taps, pinch and pan with their own gesture bindings. Palm rejection
 happens on the tablet, from each contact's size and shape: palms are dropped
-or cancelled there (a cancelled touch is lifted as a palm, so no click), and
-fingers keep working while the pen is near. For apps that don't read
+or cancelled there (a cancelled touch is lifted as a palm, so no click). On
+top of that, touch is off while the pen is on the screen (not while it
+hovers) and back the moment it lifts, so draw, pan/zoom, draw flows without a
+wait. For apps that don't read
 touch input, `--touch-gestures` turns gestures into shortcuts and pointer actions
 on the host instead (2-finger tap undo, 3-finger tap redo, pinch zoom, 1-finger
 pan; see `--undo`, `--redo`, `--pan`).

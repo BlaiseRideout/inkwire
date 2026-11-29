@@ -290,6 +290,20 @@ impl Injector {
 }
 
 impl Injector {
+    /// Cancel every active touch as a palm (no click, no gesture): used when
+    /// the pen touches the screen.
+    pub fn cancel_touches(&mut self) -> Result<()> {
+        let ids: Vec<u16> = self.slots.keys().copied().collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let t = Touch {
+            time_us: 0,
+            contacts: ids.into_iter().map(|id| proto::TouchContact { id, state: proto::TOUCH_CANCELLED, ..Default::default() }).collect(),
+        };
+        self.touch(&t)
+    }
+
     /// Lift the pen, all touches and any held buttons (link lost mid-stroke).
     pub fn release_all(&mut self) {
         let _ = self.pen(&Pen::default());
