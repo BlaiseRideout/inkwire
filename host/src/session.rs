@@ -815,8 +815,8 @@ fn write_frame(w: &Writer, frame_id: u32, config_id: u32, capture_us: u64, full:
                 w.write_all(data)?;
                 bytes += data.len() as u64;
             }
-            Update::Pyro { rect, chroma, packets } => {
-                let len = 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>();
+            Update::Pyro { rect, chroma, packets, mask } => {
+                let len = 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len();
                 let mut h = Buf::with_capacity(16);
                 h.u16(rect.x as u16).u16(rect.y as u16).u16(rect.w as u16).u16(rect.h as u16).u8(*chroma).bytes(&[0; 3]).u32(packets.len() as u32);
                 w.write_all(&proto::header(msg::PYROWAVE, 0, len))?;
@@ -826,6 +826,7 @@ fn write_frame(w: &Writer, frame_id: u32, config_id: u32, capture_us: u64, full:
                     w.write_all(p)?;
                     bytes += p.len() as u64;
                 }
+                w.write_all(mask)?;
             }
         }
     }
