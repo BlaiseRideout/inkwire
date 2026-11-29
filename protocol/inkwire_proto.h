@@ -41,6 +41,7 @@ enum inkw_msg_type {
     INKW_FRAME_END = 0x0013,
     INKW_FRAME_ACK = 0x0014,
     INKW_FILL = 0x0015,
+    INKW_COPY = 0x0016,
     INKW_TOUCH = 0x0020,
     INKW_PEN = 0x0021,
     INKW_KEY = 0x0022,
@@ -238,6 +239,13 @@ struct inkw_pyrowave {
     /* Then num_packets x (uint32_t size, bytes), then the tile mask:
      * one bit per CONFIGURE tile the rect overlaps, row-major, LSB first,
      * ceil(n/8) bytes. Write only tiles whose bit is set. */
+};
+
+/* COPY: move the device's own pixels (memmove semantics), applied in order
+ * inside a frame. Used for lossless panning/scrolling. */
+struct inkw_copy {
+    uint16_t src_x, src_y, w, h;
+    int16_t dx, dy;
 };
 
 struct inkw_frame_end {

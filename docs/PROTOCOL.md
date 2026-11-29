@@ -129,6 +129,7 @@ Every message is an 8-byte header followed by `length` payload bytes.
 | 0x0013 | `FRAME_END` | H→D |
 | 0x0014 | `FRAME_ACK` | D→H |
 | 0x0015 | `FILL` | H→D |
+| 0x0016 | `COPY` | H→D |
 | 0x0020 | `TOUCH` | D→H |
 | 0x0021 | `PEN` | D→H |
 | 0x0022 | `KEY` | D→H |
@@ -413,6 +414,33 @@ frame sizes, and sizes PyroWave frames to fit
 
 Payload is ignored. The host may use it to probe throughput at session start
 (e.g. 4 MiB in 256 KiB messages, followed by a `PING`). Devices just discard it.
+
+### 5.9 `COPY` (H→D) — move pixels the device already has
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | `src_x` |
+| 2 | u16 | `src_y` |
+| 4 | u16 | `w` |
+| 6 | u16 | `h` |
+| 8 | i16 | `dx` |
+| 10 | i16 | `dy` |
+
+Inside a frame (between `FRAME_BEGIN` and `FRAME_END`), and applied in
+order with the other updates: copy the `w`×`h` rectangle at
+(`src_x`, `src_y`) of the device's current picture to
+(`src_x + dx`, `src_y + dy`). Source and destination may overlap, so copy as
+if through a temporary buffer (memmove semantics). Both rectangles lie
+inside the stream. The host sends at most one per frame, before that frame's
+`TILE`/`PYROWAVE` updates.
+
+The host uses it for panning and scrolling: when a large damaged area is
+the previous picture shifted by whole pixels (found by matching row segments
+within ±256 px and then checking tile by tile for exact equality), it sends
+one `COPY` and then only the tiles that still differ (the newly exposed strip,
+anything that changed meanwhile). This is lossless and costs 20 bytes
+instead of the area's pixels. Lossy pixels move with it and are refined
+later like any other lossy tile.
 
 ## 6. Clock sync and stats
 
