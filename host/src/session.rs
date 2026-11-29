@@ -396,8 +396,10 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
     let mut rc = crate::rate::RateCtl::new(&dev.refresh_mhz, refresh_mhz, Instant::now());
     let mut target_mhz = refresh_mhz;
     let mut cur_mhz = refresh_mhz;
-    // Pace at the lower of the old and new rate until the tablet confirms a switch.
-    let mut pace_mhz = refresh_mhz;
+    // The tablet's refresh options and its panel's actual rate (from STATS).
+    // The tablet never changes its panel for us: we follow it.
+    let mut modes = dev.refresh_mhz.clone();
+    let mut last_panel = 0u32;
     let mut last_frame = Instant::now();
     let end = loop {
         if shared.closed.load(Ordering::SeqCst) {
@@ -434,11 +436,22 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
             stats_t = Instant::now();
         }
         // ---- refresh: tablet mode changes, preset changes, prefer-quality steps
-        if let Some(modes) = shared.display_modes.lock().unwrap().take() {
+        if let Some(m) = shared.display_modes.lock().unwrap().take() {
+            modes = m;
             let t = target_refresh(&modes, max_mhz);
             info!("tablet refresh setting changed: now {:.2} Hz (modes {modes:?})", t as f64 / 1000.0);
             rc = crate::rate::RateCtl::new(&modes, t, Instant::now());
             target_mhz = t;
+        }
+        let panel = shared.device_refresh_mhz.load(Ordering::SeqCst);
+        if panel != 0 && panel != last_panel {
+            last_panel = panel;
+            let t = if panel <= max_mhz.saturating_add(500) { panel } else { target_refresh(&modes, max_mhz) };
+            if t.abs_diff(target_mhz) >= 500 {
+                info!("tablet panel now runs at {:.2} Hz; following it", panel as f64 / 1000.0);
+                rc = crate::rate::RateCtl::new(&modes, t, Instant::now());
+                target_mhz = t;
+            }
         }
         let peer = shared.peer_preset.swap(u32::MAX, Ordering::SeqCst);
         if peer != u32::MAX {
@@ -460,10 +473,7 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
             why = "tablet's refresh setting";
         }
         if let Some(new) = want {
-            switch_refresh(&writer, d, &mut cur_mhz, &mut pace_mhz, new, why);
-        }
-        if pace_mhz != cur_mhz && shared.device_refresh_mhz.load(Ordering::SeqCst).abs_diff(cur_mhz) < 500 {
-            pace_mhz = cur_mhz;
+            switch_refresh(&writer, d, &mut cur_mhz, new, why);
         }
         let bps = shared.link_bps.load(Ordering::SeqCst);
         budget = budget_at(bps, cur_mhz);
@@ -485,10 +495,10 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         if shared.want_full.swap(false, Ordering::SeqCst) {
             d.enc.force_full = true;
         }
-        // Pacing below the compositor's rate (only while a switch is pending,
-        // or if the virtual monitor's mode couldn't be changed).
-        let interval = Duration::from_micros(1_000_000_000 / pace_mhz.max(1) as u64);
-        if pace_mhz < refresh_mhz.max(target_mhz) && last_frame.elapsed() < interval.mul_f64(0.9) {
+        // Pacing below the compositor's rate, in case the virtual monitor's
+        // mode couldn't be changed (e.g. prefer quality at 60 into a 90 Hz panel).
+        let interval = Duration::from_micros(1_000_000_000 / cur_mhz.max(1) as u64);
+        if cur_mhz < refresh_mhz.max(target_mhz) && last_frame.elapsed() < interval.mul_f64(0.9) {
             std::thread::sleep(interval.mul_f64(0.9) - last_frame.elapsed());
         }
         if !d.cap.next_frame_timeout(Duration::from_millis(100))? {
@@ -523,7 +533,7 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         let over = !full && (st.pyro_bytes > 0 || bytes as usize > budget);
         let bps = shared.link_bps.load(Ordering::SeqCst);
         if let Some(new) = rc.frame(Instant::now(), prefer_quality, over, bytes as usize, |m| budget_at(bps, m)) {
-            switch_refresh(&writer, d, &mut cur_mhz, &mut pace_mhz, new, "prefer quality: lossless doesn't fit");
+            switch_refresh(&writer, d, &mut cur_mhz, new, "prefer quality: lossless doesn't fit");
         }
         acc.frames += 1;
         acc.bytes += bytes;
@@ -556,7 +566,9 @@ fn target_refresh(modes: &[u32], max_mhz: u32) -> u32 {
     }
 }
 
-fn switch_refresh(writer: &Writer, d: &mut Desk, cur: &mut u32, pace: &mut u32, new: u32, why: &str) {
+/// Change the rate we stream at. SET_REFRESH only tells the tablet (which
+/// keeps its panel mode); the virtual monitor follows so we capture at it.
+fn switch_refresh(writer: &Writer, d: &mut Desk, cur: &mut u32, new: u32, why: &str) {
     if new == *cur {
         return;
     }
@@ -565,7 +577,6 @@ fn switch_refresh(writer: &Writer, d: &mut Desk, cur: &mut u32, pace: &mut u32, 
     if let Err(e) = d.vout.set_refresh(new) {
         warn!("could not change the virtual monitor's refresh: {e:#}");
     }
-    *pace = (*cur).min(new);
     *cur = new;
 }
 

@@ -4,6 +4,7 @@
 //!   inkwire-sim --size 2200x1440 --dump /tmp/fb.png
 //!   inkwire-host --via tcp --addr 127.0.0.1
 
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use inkwire_host::proto::{self, Buf, Configure, Cur, FrameAck, HelloDevice, Pen, TileHeader, codec, input_caps, msg, now_us};
@@ -49,6 +50,9 @@ struct Args {
     prefer_quality: bool,
 }
 
+
+/// The simulated panel's actual refresh, reported in STATS.
+static PANEL_MHZ: AtomicU32 = AtomicU32::new(0);
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let a = Args::parse();
@@ -123,6 +127,9 @@ fn main() -> Result<()> {
                             b.u32(*r);
                         }
                         send(msg::DISPLAY_MODES, &b.0);
+                        // The panel switches with the user's setting; report its actual rate.
+                        PANEL_MHZ.store(first, SeqCst);
+                        send(msg::STATS, &proto::DeviceStats { refresh_mhz: first, ..Default::default() }.encode());
                     }
                     "quality" => send(msg::PREFERENCES, &proto::encode_preferences(proto::preset::QUALITY)),
                     "responsive" => send(msg::PREFERENCES, &proto::encode_preferences(proto::preset::RESPONSIVENESS)),
@@ -181,7 +188,7 @@ fn main() -> Result<()> {
     let mut lat_sum = 0u64;
     let mut cur_capture = 0u64;
     let mut pen_started = false;
-    let mut cur_refresh = (a.refresh * 1000.0) as u32;
+    PANEL_MHZ.store((a.refresh * 1000.0) as u32, SeqCst);
 
     loop {
         let m = match proto::read_msg(&mut r) {
@@ -213,6 +220,8 @@ fn main() -> Result<()> {
                 let mut b = Buf::default();
                 b.u32(cfg.config_id).u32(0);
                 send(msg::CONFIGURE_ACK, &b.0)?;
+                // Report the panel's actual rate right away (the host follows it).
+                send(msg::STATS, &proto::DeviceStats { refresh_mhz: PANEL_MHZ.load(SeqCst), ..Default::default() }.encode())?;
                 if a.pen_test && !pen_started {
                     pen_started = true;
                     let w2 = w.clone();
@@ -231,10 +240,8 @@ fn main() -> Result<()> {
             msg::FILL => {}
             msg::SET_REFRESH => {
                 let hz = Cur::new(&m.payload).u32()?;
-                info!("host: set refresh {:.2} Hz", hz as f64 / 1000.0);
-                // Pretend the panel switched; confirm with STATS.
-                cur_refresh = hz;
-                send(msg::STATS, &proto::DeviceStats { refresh_mhz: hz, ..Default::default() }.encode())?;
+                // Informational: the panel keeps its mode.
+                info!("host streams at {:.2} Hz (panel stays at {:.2} Hz)", hz as f64 / 1000.0, PANEL_MHZ.load(SeqCst) as f64 / 1000.0);
             }
             msg::HOST_STATS => {
                 let h = proto::HostStats::decode(&m.payload)?;
@@ -301,7 +308,7 @@ fn main() -> Result<()> {
                     }
                     let st = proto::DeviceStats {
                         frames: frames as u32,
-                        refresh_mhz: cur_refresh,
+                        refresh_mhz: PANEL_MHZ.load(SeqCst),
                         frames_presented: frames as u32,
                         latency_mean_us: (lat_sum / frames.max(1)) as u32,
                         primary_rx_kbps: (bytes as f64 * 8.0 / s / 1000.0) as u32,

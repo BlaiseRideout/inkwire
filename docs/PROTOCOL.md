@@ -239,12 +239,19 @@ size, 2 = unsupported codec, 3 = other).
 
 ### 4.6 `SET_REFRESH` (H→D)
 
-`u32 refresh_mhz`, one of the rates from `HELLO_DEVICE`. A live refresh
-change that, unlike `CONFIGURE`, keeps the framebuffer valid. The device
-switches the panel mode (`preferredDisplayModeId` + `Surface.setFrameRate`)
-and sends `STATS` with the new `refresh_mhz` once the panel has actually
-switched. Until that `STATS` arrives the host paces frames at the lower of
-the old and new rates.
+`u32 refresh_mhz`: the rate the host now streams at, one of the rates from
+`HELLO_DEVICE` / `DISPLAY_MODES`. **Informational only.** Unlike `CONFIGURE`
+it keeps the framebuffer valid, and the device never changes its panel mode
+in response: the tablet's display setting is the user's, and the host adapts
+to it, not the other way round. The device may log it or show it in its
+stats. The host does not wait for any reply; it simply sends frames at the
+new rate (e.g. 60 Hz into a 90 Hz panel under prefer quality), and the
+device presents each frame on the next vsync.
+
+The host's rate follows the tablet: `HELLO_DEVICE.refresh[0]`, then each
+`DISPLAY_MODES`, then any change in `STATS.refresh_mhz` (the panel's actual
+rate), capped by the host's `--refresh` limit and lowered by prefer quality
+(§4.7).
 
 ### 4.7 `PREFERENCES` (both)
 
@@ -257,7 +264,8 @@ the old and new rates.
   frame doesn't fit the per-frame budget, compress it (PyroWave) and refine
   to lossless later (§5).
 - **Prefer quality**: when lossless frames don't fit at the current refresh,
-  first step down (`SET_REFRESH`) to the next lower rate the panel offers,
+  first stream at the next lower rate the panel offers (announced with
+  `SET_REFRESH`; the panel itself stays at its rate),
   never below 60 Hz (or the panel's lowest rate, if that is above 60 Hz).
   Only at that floor does the host compress. It steps back up when frames
   would fit at the higher rate again.
@@ -413,7 +421,7 @@ Device timestamps in input events and acks are converted with it.
 | 0 | u32 | frames presented since last STATS |
 | 4 | u32 | mean decode time, µs |
 | 8 | u32 | max decode time, µs |
-| 12 | u32 | display refresh actually in use, millihertz |
+| 12 | u32 | `refresh_mhz` — the panel's actual refresh, millihertz. Sent in a `STATS` right after `CONFIGURE` and again whenever the panel rate changes (e.g. the user changes the display setting), besides the periodic ones |
 | 16 | u32 | `frames_presented` |
 | 20 | u32 | `latency_mean_us` — capture to present, using `HOST_STATS.clock_offset_us` (0 until the first `HOST_STATS`) |
 | 24 | u32 | `latency_max_us` |
