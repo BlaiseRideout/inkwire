@@ -19,8 +19,9 @@ import kotlin.math.tan
  * Turns Android MotionEvents into PEN / TOUCH / KEY messages (PROTOCOL.md §7).
  *
  * - Every historical (batched) sample is sent as its own message with its own timestamp.
- * - Pen and fingers are separate message types, so the host can tell a pen stroke from
- *   gestures (it recognises taps, pinch and pan from the raw TOUCH stream).
+ * - Pen and fingers are separate message types. Fingers go out as raw multitouch and the
+ *   host replays them as a touchscreen, so the app (e.g. Clip Studio Paint) maps gestures
+ *   itself. The tablet never turns gestures into shortcuts.
  * - Pen side switches are sent as live state bits on every PEN sample, so the host sees
  *   press and release edges (hold-to-erase).
  * - Palm rejection: Android's FLAG_CANCELED becomes state 2, and optionally all touch is
