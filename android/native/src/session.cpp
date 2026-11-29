@@ -353,7 +353,19 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
                 win_.pw_bytes += h.length;
             }
             updates++;
-        } else if (h.type == INKW_TILE || h.type == INKW_PYROWAVE) {
+        } else if (h.type == INKW_COPY && slot && h.length >= sizeof(inkw_copy)) {
+            // Lossless pan/scroll (§5.9): move our own pixels before this frame's updates.
+            inkw_copy cp;
+            std::memcpy(&cp, p, sizeof(cp));
+            int64_t dx0 = int64_t(cp.src_x) + cp.dx, dy0 = int64_t(cp.src_y) + cp.dy;
+            if (in_bounds(cp.src_x, cp.src_y, cp.w, cp.h, width_, height_) && dx0 >= 0 && dy0 >= 0 &&
+                in_bounds(uint32_t(dx0), uint32_t(dy0), cp.w, cp.h, width_, height_)) {
+                compositor_->record_copy(slot, cp.src_x, cp.src_y, cp.w, cp.h, cp.dx, cp.dy);
+                rects.insert(rects.end(), {uint32_t(dx0), uint32_t(dy0), cp.w, cp.h});
+            } else {
+                MV_LOGW("COPY out of bounds %u,%u %ux%u by %d,%d", cp.src_x, cp.src_y, cp.w, cp.h, cp.dx, cp.dy);
+            }
+        } else if (h.type == INKW_TILE || h.type == INKW_PYROWAVE || h.type == INKW_COPY) {
             updates++;  // stale frame: skip
         } else if (h.type == INKW_FRAME_END) {
             break;
@@ -377,10 +389,12 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     uint64_t received_us = now_us();
     win_.frames_rx++;
     if (!slot) return true;  // stale frame dropped
-    // Apply pending refinements first (their cells are checked against state
-    // before this frame), then mark this frame's cells.
-    drain_refines(slot);
+    // Mark this frame's cells first, then apply pending refinements: a refine
+    // whose cells this frame changed (tiles, PyroWave or a COPY destination) is
+    // older than the new content and is dropped. Refine uploads run after the
+    // frame's own writes, so applying it would overwrite the new pixels.
     for (size_t i = 0; i + 3 < rects.size(); i += 4) mark_cells(rects[i], rects[i + 1], rects[i + 2], rects[i + 3], fb.frame_id);
+    drain_refines(slot);
     uint64_t decoded_us = now_us();
     uint64_t present_ns = 0;
     commit(slot, &present_ns);

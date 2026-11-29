@@ -72,6 +72,7 @@ void Compositor::destroy() {
     if (pool_) vkDestroyCommandPool(ctx_->device, pool_, nullptr);
     pool_ = VK_NULL_HANDLE;
     canvas_.destroy(*ctx_);
+    scratch_.destroy(*ctx_);
     ctx_ = nullptr;
 }
 
@@ -153,6 +154,56 @@ uint8_t *Compositor::Slot::alloc_rgbx(uint32_t x, uint32_t y, uint32_t w, uint32
     copies.push_back(c);
     used = off + bytes;
     return static_cast<uint8_t *>(staging.mapped) + off;
+}
+
+void Compositor::record_copy(Slot *s, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, int32_t dx, int32_t dy) {
+    if (!s || !w || !h) return;
+    VkCommandBuffer cmd = s->cmd;
+    if (scratch_.width != canvas_.width || scratch_.height != canvas_.height) {
+        scratch_.destroy(*ctx_);
+        if (!scratch_.create(*ctx_, canvas_.width, canvas_.height, kCanvasFormat,
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, false)) {
+            MV_LOGE("COPY: scratch image allocation failed");
+            return;
+        }
+        scratch_ready_ = false;
+    }
+    if (!scratch_ready_) {
+        VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = scratch_.image;
+        ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &ib);
+        scratch_ready_ = true;
+    }
+    // Canvas rect -> scratch (0,0), then scratch -> canvas at the destination.
+    // vkCmdCopyImage forbids overlapping regions in one image, hence the bounce.
+    VkImageCopy c{};
+    c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.dstSubresource = c.srcSubresource;
+    c.srcOffset = {int32_t(sx), int32_t(sy), 0};
+    c.dstOffset = {0, 0, 0};
+    c.extent = {w, h, 1};
+    vkCmdCopyImage(cmd, canvas_.image, VK_IMAGE_LAYOUT_GENERAL, scratch_.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr,
+                         0, nullptr);
+    c.srcOffset = {0, 0, 0};
+    c.dstOffset = {int32_t(sx) + dx, int32_t(sy) + dy, 0};
+    vkCmdCopyImage(cmd, scratch_.image, VK_IMAGE_LAYOUT_GENERAL, canvas_.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    // Later updates in this frame (PyroWave compute writes, tile uploads) land on top.
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+                       VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
+                         0, nullptr);
 }
 
 void Compositor::canvas_write_barrier(VkCommandBuffer cmd) {
