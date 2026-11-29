@@ -1,0 +1,253 @@
+/* Inkwire wire protocol v0.1 — constants and fixed-size structs.
+ * Normative description: docs/PROTOCOL.md. All fields little-endian, packed.
+ * Variable-length parts (strings, arrays, payload data) follow the structs
+ * as described in the doc. Readers must ignore trailing bytes they don't know.
+ */
+#ifndef INKWIRE_PROTO_H
+#define INKWIRE_PROTO_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define INKW_MAGIC "INKW"
+#define INKW_PROTO_MAJOR 0
+#define INKW_PROTO_MINOR 1
+#define INKW_DEFAULT_PORT 47820
+#define INKW_MAX_PAYLOAD (32u * 1024u * 1024u)
+
+#define INKW_AOA_MANUFACTURER "Inkwire"
+#define INKW_AOA_MODEL "InkwireDesktop"
+#define INKW_AOA_VERSION "0.1"
+
+enum inkw_msg_type {
+    INKW_HELLO_DEVICE = 0x0001,
+    INKW_HELLO_HOST = 0x0002,
+    INKW_CONFIGURE = 0x0003,
+    INKW_CONFIGURE_ACK = 0x0004,
+    INKW_PING = 0x0005,
+    INKW_PONG = 0x0006,
+    INKW_BYE = 0x0007,
+    INKW_STATS = 0x0008,
+    INKW_FRAME_BEGIN = 0x0010,
+    INKW_TILE = 0x0011,
+    INKW_PYROWAVE = 0x0012,
+    INKW_FRAME_END = 0x0013,
+    INKW_FRAME_ACK = 0x0014,
+    INKW_FILL = 0x0015,
+    INKW_TOUCH = 0x0020,
+    INKW_PEN = 0x0021,
+    INKW_KEY = 0x0022,
+    INKW_DEVICE_EVENT = 0x0023,
+    INKW_AUX_OFFER = 0x0030,
+    INKW_AUX_HELLO = 0x0031,
+    INKW_REFINE = 0x0032,
+};
+
+enum inkw_codec_bits {
+    INKW_CODEC_TILE_RAW = 1u << 0,
+    INKW_CODEC_TILE_LZ4 = 1u << 1,
+    INKW_CODEC_TILE_ZSTD = 1u << 2,
+    INKW_CODEC_PYROWAVE_420 = 1u << 3,
+    INKW_CODEC_PYROWAVE_444 = 1u << 4,
+};
+
+enum inkw_input_caps {
+    INKW_INPUT_TOUCH = 1u << 0,
+    INKW_INPUT_PEN = 1u << 1,
+    INKW_INPUT_PEN_PRESSURE = 1u << 2,
+    INKW_INPUT_PEN_TILT = 1u << 3,
+    INKW_INPUT_PEN_HOVER = 1u << 4,
+    INKW_INPUT_PEN_ERASER = 1u << 5,
+    INKW_INPUT_PEN_BUTTONS = 1u << 6,
+    INKW_INPUT_KEYBOARD = 1u << 7,
+};
+
+enum inkw_tile_encoding { INKW_ENC_RAW = 0, INKW_ENC_LZ4 = 1, INKW_ENC_ZSTD = 2 };
+enum inkw_tile_format { INKW_FMT_RGB888 = 0 };
+enum inkw_frame_flags { INKW_FRAME_FULL = 1u << 0 };
+
+enum inkw_pen_tool { INKW_PEN_TOOL_NONE = 0, INKW_PEN_TOOL_PEN = 1, INKW_PEN_TOOL_ERASER = 2 };
+enum inkw_pen_buttons {
+    INKW_PEN_IN_RANGE = 1u << 0,
+    INKW_PEN_TOUCHING = 1u << 1,
+    INKW_PEN_BUTTON1 = 1u << 2,
+    INKW_PEN_BUTTON2 = 1u << 3,
+    INKW_PEN_BUTTON3 = 1u << 4,
+};
+enum inkw_touch_state { INKW_TOUCH_LIFTED = 0, INKW_TOUCH_DOWN = 1, INKW_TOUCH_CANCELLED = 2 };
+enum inkw_device_event { INKW_DEV_BACKGROUND = 1, INKW_DEV_FOREGROUND = 2, INKW_DEV_ROTATED = 3 };
+enum inkw_bye_reason { INKW_BYE_NORMAL = 0, INKW_BYE_USER = 1, INKW_BYE_VERSION = 2, INKW_BYE_ERROR = 3 };
+
+#pragma pack(push, 1)
+
+struct inkw_header {
+    uint16_t type;
+    uint16_t flags;
+    uint32_t length;
+};
+
+/* Followed by uint32_t refresh_mhz[num_refresh], string name, string app_version. */
+struct inkw_hello_device {
+    char magic[4];
+    uint16_t proto_major;
+    uint16_t proto_minor;
+    uint32_t panel_width;
+    uint32_t panel_height;
+    uint32_t physical_width_um;
+    uint32_t physical_height_um;
+    uint32_t codecs;
+    uint32_t input_caps;
+    uint16_t max_touch_points;
+    uint16_t pen_max_tilt_deg;
+    uint32_t max_rx_kbps;
+    uint8_t num_refresh;
+    uint8_t reserved[3];
+};
+
+/* Followed by string host_name, string host_version. */
+struct inkw_hello_host {
+    char magic[4];
+    uint16_t proto_major;
+    uint16_t proto_minor;
+};
+
+struct inkw_configure {
+    uint32_t config_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_mhz;
+    uint32_t codecs;
+    uint16_t tile_size;
+    uint8_t color;
+    uint8_t scale_mode;
+    uint32_t link_budget_kbps;
+};
+
+struct inkw_configure_ack {
+    uint32_t config_id;
+    uint32_t status;
+};
+
+struct inkw_ping {
+    uint32_t seq;
+    uint32_t reserved;
+    uint64_t host_us;
+};
+
+struct inkw_pong {
+    uint32_t seq;
+    uint32_t reserved;
+    uint64_t host_us;
+    uint64_t device_us;
+};
+
+struct inkw_stats {
+    uint32_t frames;
+    uint32_t mean_decode_us;
+    uint32_t max_decode_us;
+    uint32_t refresh_mhz;
+};
+
+struct inkw_frame_begin {
+    uint32_t frame_id;
+    uint32_t config_id;
+    uint64_t capture_us;
+    uint32_t num_updates;
+};
+
+/* Followed by compressed data. */
+struct inkw_tile {
+    uint16_t x, y, w, h;
+    uint8_t encoding;
+    uint8_t format;
+    uint16_t reserved;
+    uint32_t raw_len;
+};
+
+/* Followed by num_packets x (uint32_t size, size bytes) PyroWave packets. */
+struct inkw_pyrowave {
+    uint16_t x, y, w, h;
+    uint8_t chroma; /* 0 = 4:2:0, 1 = 4:4:4 */
+    uint8_t reserved[3];
+    uint32_t num_packets;
+};
+
+struct inkw_frame_end {
+    uint32_t frame_id;
+    uint32_t bytes;
+};
+
+struct inkw_frame_ack {
+    uint32_t frame_id;
+    uint32_t reserved;
+    uint64_t received_us;
+    uint64_t decoded_us;
+    uint64_t presented_us;
+};
+
+struct inkw_touch_contact {
+    uint16_t id;
+    uint8_t state;
+    uint8_t reserved;
+    float x, y;
+    float pressure;
+    float major;
+};
+
+/* Followed by struct inkw_touch_contact[count]. */
+struct inkw_touch {
+    uint64_t time_us;
+    uint8_t count;
+    uint8_t reserved[3];
+};
+
+struct inkw_pen {
+    uint64_t time_us;
+    uint8_t tool;
+    uint8_t buttons;
+    uint16_t reserved;
+    float x, y;
+    float pressure;
+    float tilt_x_deg;
+    float tilt_y_deg;
+    float distance;
+    float rotation_deg;
+};
+
+struct inkw_key {
+    uint64_t time_us;
+    uint32_t code;
+    uint8_t pressed;
+};
+
+struct inkw_device_event_msg {
+    uint32_t kind;
+};
+
+/* Followed by string addresses. */
+struct inkw_aux_offer {
+    uint16_t port;
+    uint16_t reserved;
+    uint8_t token[16];
+};
+
+struct inkw_aux_hello {
+    uint8_t token[16];
+};
+
+/* Followed by struct inkw_tile + data. */
+struct inkw_refine {
+    uint32_t base_frame_id;
+    uint32_t config_id;
+};
+
+#pragma pack(pop)
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* INKWIRE_PROTO_H */

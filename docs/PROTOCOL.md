@@ -1,0 +1,430 @@
+# Inkwire wire protocol
+
+Version **0.1** (draft, unstable until 1.0). Owner: desktop host. The Android
+app and the desktop host must both implement exactly what is written here; if
+code and this document disagree, fix one of them in the same change.
+
+The C header [`protocol/inkwire_proto.h`](../protocol/inkwire_proto.h) mirrors
+the constants and fixed-size structs below. The Rust host uses
+`host/src/proto.rs`.
+
+## 1. Roles and transport
+
+- **Host**: the Linux desktop. Captures a virtual output, encodes it, injects input.
+- **Device**: the Android tablet. Decodes and shows frames, sends touch/pen/key input.
+
+The protocol runs over **one reliable, ordered, full-duplex byte stream**.
+Bindings, in order of preference:
+
+| Binding | How the stream is made | Notes |
+|---|---|---|
+| `aoa` | Host puts the device into Android Open Accessory mode (manufacturer `Inkwire`, model `InkwireDesktop`, version `0.1`). The stream is the accessory's bulk IN/OUT endpoint pair. | No adb, no TCP overhead. Fastest on USB 2.0. |
+| `adb` | Device app listens on TCP `127.0.0.1:47820`. Host runs `adb forward tcp:47820 tcp:47820` and connects to `127.0.0.1:47820`. | Default during development. |
+| `tcp` | Device listens on TCP `0.0.0.0:47820` when the user enables Wi-Fi connections, and advertises mDNS/DNS-SD service `_inkwire._tcp` (TXT `v=0.1`, `name=<device name>`). Host connects to it. | Wi-Fi-only mode: the full protocol (video + input) runs over it when USB is absent. |
+
+**Link selection.** The host prefers USB (`aoa`, then `adb`) as the primary
+stream. If no USB device is present it uses `tcp` as the primary (Wi-Fi
+only). When the primary is USB and the device is also reachable over Wi-Fi,
+the host opens the Wi-Fi link as an auxiliary stream (§8) to add bandwidth.
+If the primary drops mid-session the host may reconnect over the other link;
+this is a new session (full handshake, `FULL` frame).
+
+Exactly one session per stream. Either side closing the stream ends the
+session; the device returns to its "waiting for host" screen.
+
+On TCP bindings both sides set `TCP_NODELAY`.
+
+## 2. Encoding rules
+
+- All integers are **little-endian**. `f32` is IEEE-754 binary32, little-endian.
+- No implicit padding: structs are packed exactly as listed, offsets given.
+- **Forward compatibility**: a reader must ignore bytes after the fields it
+  knows (payloads may grow in minor versions), and must skip messages whose
+  `type` it does not know, using `length`.
+- Strings are `u16 byte_len` + UTF-8 bytes, no terminator.
+- Timestamps are **microseconds** on the sender's `CLOCK_MONOTONIC`
+  (Android: `SystemClock.uptimeNanos()/1000` is *not* monotonic across deep
+  sleep; use `System.nanoTime()/1000` or `MotionEvent.getEventTimeNanos()/1000`,
+  both `CLOCK_MONOTONIC`). Clocks are aligned with PING/PONG (§6).
+
+## 3. Message framing
+
+Every message is an 8-byte header followed by `length` payload bytes.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | `type` |
+| 2 | u16 | `flags` (per-type; 0 if unused) |
+| 4 | u32 | `length` — payload bytes, max 32 MiB |
+
+### Message types
+
+| Type | Name | Direction |
+|---|---|---|
+| 0x0001 | `HELLO_DEVICE` | D→H |
+| 0x0002 | `HELLO_HOST` | H→D |
+| 0x0003 | `CONFIGURE` | H→D |
+| 0x0004 | `CONFIGURE_ACK` | D→H |
+| 0x0005 | `PING` | H→D |
+| 0x0006 | `PONG` | D→H |
+| 0x0007 | `BYE` | both |
+| 0x0008 | `STATS` | D→H |
+| 0x0010 | `FRAME_BEGIN` | H→D |
+| 0x0011 | `TILE` | H→D |
+| 0x0012 | `PYROWAVE` | H→D |
+| 0x0013 | `FRAME_END` | H→D |
+| 0x0014 | `FRAME_ACK` | D→H |
+| 0x0015 | `FILL` | H→D |
+| 0x0020 | `TOUCH` | D→H |
+| 0x0021 | `PEN` | D→H |
+| 0x0022 | `KEY` | D→H |
+| 0x0023 | `DEVICE_EVENT` | D→H |
+| 0x0030 | `AUX_OFFER` | H→D (primary) |
+| 0x0031 | `AUX_HELLO` | D→H (aux) |
+| 0x0032 | `REFINE` | H→D (aux) |
+
+## 4. Handshake
+
+```
+Device                         Host
+  |  <---- stream opens ---->   |
+  |-- HELLO_DEVICE ------------>|
+  |<----------- HELLO_HOST -----|
+  |<------------ CONFIGURE -----|
+  |-- CONFIGURE_ACK ----------->|
+  |<-- PING / frames ...        |
+```
+
+The device sends `HELLO_DEVICE` as soon as the stream opens. The host
+replies with `HELLO_HOST`, then `CONFIGURE`. Major-version mismatch: the
+side that notices sends `BYE` (reason 2) and closes.
+
+### 4.1 `HELLO_DEVICE` (D→H)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u8[4] | magic `"INKW"` |
+| 4 | u16 | `proto_major` = 0 |
+| 6 | u16 | `proto_minor` = 1 |
+| 8 | u32 | `panel_width` — physical pixels, in the orientation the app will display (landscape for the MovinkPad 11) |
+| 12 | u32 | `panel_height` |
+| 16 | u32 | `physical_width_um` — active area width in micrometres (0 = unknown) |
+| 20 | u32 | `physical_height_um` |
+| 24 | u32 | `codecs` — bitmask, §4.4 |
+| 28 | u32 | `input_caps` — bitmask, §4.5 |
+| 32 | u16 | `max_touch_points` |
+| 34 | u16 | `pen_max_tilt_deg` (0 = no tilt) |
+| 36 | u32 | `max_rx_kbps` — device's estimate of what it can receive (0 = unknown) |
+| 40 | u8 | `num_refresh` (N ≤ 16) |
+| 41 | u8[3] | reserved, 0 |
+| 44 | u32[N] | refresh rates supported by the panel, **millihertz** (e.g. 90000) |
+| 44+4N | string | device name, e.g. `"Wacom MovinkPad 11"` |
+| … | string | app version |
+
+### 4.2 `HELLO_HOST` (H→D)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u8[4] | magic `"INKW"` |
+| 4 | u16 | `proto_major` |
+| 6 | u16 | `proto_minor` |
+| 8 | string | host name |
+| … | string | host version |
+
+### 4.3 `CONFIGURE` (H→D)
+
+May be sent again at any time (e.g. the user changes refresh rate). The device
+must finish/discard the current frame, apply it, reply `CONFIGURE_ACK`, and
+treat its framebuffer as undefined until the next frame with
+`FRAME_BEGIN.flags & FULL`.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u32 | `config_id` — increments every CONFIGURE |
+| 4 | u32 | `width` — stream width in pixels |
+| 8 | u32 | `height` |
+| 12 | u32 | `refresh_mhz` — target refresh, millihertz |
+| 16 | u32 | `codecs` — subset of the device's mask the host may use |
+| 20 | u16 | `tile_size` — damage grid, pixels (64) |
+| 22 | u8 | `color` — 0 = sRGB full range, 8-bit |
+| 23 | u8 | `scale_mode` — 0 = stream equals panel, 1 = scale to fit (letterbox) |
+| 24 | u32 | `link_budget_kbps` — what the host plans to send at most |
+
+If `width`×`height` differ from the panel, the device scales (mode 1) with
+linear filtering and keeps aspect ratio.
+
+`CONFIGURE_ACK` (D→H): `u32 config_id`, `u32 status` (0 = OK, 1 = unsupported
+size, 2 = unsupported codec, 3 = other).
+
+### 4.4 Codec bits
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 0 | `TILE_RAW` | `TILE` with encoding 0 (uncompressed) |
+| 1 | `TILE_LZ4` | `TILE` with encoding 1 (LZ4 block format) |
+| 2 | `TILE_ZSTD` | `TILE` with encoding 2 (zstd frame) |
+| 3 | `PYROWAVE_420` | `PYROWAVE` with 4:2:0 chroma |
+| 4 | `PYROWAVE_444` | `PYROWAVE` with 4:4:4 chroma |
+
+`TILE_RAW` and `TILE_LZ4` are mandatory for devices.
+
+### 4.5 Input capability bits
+
+| Bit | Name |
+|---|---|
+| 0 | `TOUCH` |
+| 1 | `PEN` |
+| 2 | `PEN_PRESSURE` |
+| 3 | `PEN_TILT` |
+| 4 | `PEN_HOVER` |
+| 5 | `PEN_ERASER` — distinct eraser tool (Android `TOOL_TYPE_ERASER`) |
+| 6 | `PEN_BUTTONS` — barrel button(s) |
+| 7 | `KEYBOARD` |
+
+## 5. Video
+
+### 5.1 Model
+
+The device keeps a **persistent framebuffer** of `width`×`height` RGB pixels.
+Each frame is a set of rectangle updates applied to it, then the whole
+framebuffer is presented. A frame is:
+
+```
+FRAME_BEGIN, (TILE | PYROWAVE)*, FRAME_END
+```
+
+Updates inside a frame never overlap, so they may be decoded in parallel and
+in any order. The device presents at `FRAME_END` (or at the next vsync after
+it). Frames are never interleaved.
+
+Pixels sent as `PYROWAVE` are **lossy**; the host later re-sends the same
+area as lossless `TILE`s once it stops changing ("refinement"). The device
+doesn't need to track this.
+
+### 5.2 `FRAME_BEGIN` (H→D)
+
+`flags` bit 0 `FULL`: this frame covers the whole framebuffer.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u32 | `frame_id` — increments by 1 per frame, wraps |
+| 4 | u32 | `config_id` the frame was encoded for (drop frames for an old config) |
+| 8 | u64 | `capture_us` — host clock, when the compositor finished the frame |
+| 16 | u32 | `num_updates` — number of TILE + PYROWAVE messages that follow |
+
+### 5.3 `TILE` (H→D) — lossless rectangle
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | `x` |
+| 2 | u16 | `y` |
+| 4 | u16 | `w` |
+| 6 | u16 | `h` |
+| 8 | u8 | `encoding` — 0 raw, 1 LZ4, 2 zstd |
+| 9 | u8 | `format` — 0 = `RGB888` (bytes R,G,B), rows tightly packed, top to bottom |
+| 10 | u16 | reserved, 0 |
+| 12 | u32 | `raw_len` — decompressed size, must equal `w*h*3` |
+| 16 | … | data (`length - 16` bytes) |
+
+LZ4 is the plain LZ4 **block** format (no frame header), as produced by
+`LZ4_compress_default` / `lz4_flex::compress`. The host usually sends
+`tile_size`-aligned rectangles, but any rectangle inside the framebuffer is
+valid.
+
+### 5.4 `PYROWAVE` (H→D) — lossy rectangle
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | `x` |
+| 2 | u16 | `y` |
+| 4 | u16 | `w` — even |
+| 6 | u16 | `h` — even |
+| 8 | u8 | `chroma` — 0 = 4:2:0, 1 = 4:4:4 |
+| 9 | u8[3] | reserved |
+| 12 | u32 | `num_packets` |
+| 16 | … | `num_packets` × (`u32 size` + `size` bytes): the packets of one PyroWave frame for a `w`×`h` image, as produced by `pyrowave_encoder_packetize` |
+
+The device feeds each packet to `pyrowave_decoder_push_packet` in order, then
+decodes once `pyrowave_decoder_decode_is_ready(dec, false)` is true (it will
+be after the last packet, since the stream is reliable). A decoder is created
+per distinct `w`×`h`×`chroma`; the device should cache a few. The host keeps
+the set of rectangle sizes small: widths and heights are multiples of 128 (or
+the full stream size), and it keeps **one encoder per (w, h, chroma)**,
+because each decoder tracks its encoder's sequence counter and drops frames
+that look older.
+
+A device that cannot run PyroWave (it needs Vulkan 1.3 with
+`subgroupSizeControl`) clears both PyroWave bits in `HELLO_DEVICE`; the host
+then sends lossless tiles only and lets the frame rate drop on large motion.
+
+Colour: BT.709 matrix, full range, sRGB transfer (also signalled in the
+PyroWave sequence header). The device decodes to RGB and writes the rectangle.
+
+### 5.5 `FRAME_END` (H→D)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u32 | `frame_id` |
+| 4 | u32 | `bytes` — total payload bytes of this frame's updates (for stats) |
+
+### 5.6 `FRAME_ACK` (D→H)
+
+Sent for every frame, right after it is presented.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u32 | `frame_id` |
+| 4 | u32 | reserved |
+| 8 | u64 | `received_us` — device clock, when `FRAME_END` was read |
+| 16 | u64 | `decoded_us` — when all updates were applied |
+| 24 | u64 | `presented_us` — when the buffer was handed to the display (`eglSwapBuffers`/`vkQueuePresent` return; or Choreographer frame time) |
+
+### 5.7 Flow control
+
+The host keeps **at most 2 frames unacknowledged**. When the limit is
+reached it does not encode; damage keeps accumulating and goes into the next
+frame. This bounds queueing latency to about one frame time when the link
+is the bottleneck, and the effective frame rate drops instead of latency
+growing.
+
+The host estimates link throughput from `FRAME_ACK.received_us` deltas and
+frame sizes, and sizes PyroWave frames to fit
+`throughput / refresh` bytes (minus margin for lossless tiles).
+
+### 5.8 `FILL` (H→D)
+
+Payload is ignored. The host may use it to probe throughput at session start
+(e.g. 4 MiB in 256 KiB messages, followed by a `PING`). Devices just discard it.
+
+## 6. Clock sync and stats
+
+`PING` (H→D): `u32 seq`, `u32 reserved`, `u64 host_us`.
+`PONG` (D→H): `u32 seq`, `u32 reserved`, `u64 host_us` (echoed), `u64 device_us` (when PING was read).
+
+The host sends PING once a second, keeps the sample with the smallest round
+trip from the last 16, and computes `offset = device_us - (host_send + rtt/2)`.
+Device timestamps in input events and acks are converted with it.
+
+`STATS` (D→H), optional, about once a second:
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u32 | frames presented since last STATS |
+| 4 | u32 | mean decode time, µs |
+| 8 | u32 | max decode time, µs |
+| 12 | u32 | display refresh actually in use, millihertz |
+
+`BYE` (both): `u32 reason` (0 normal, 1 user quit, 2 version mismatch, 3 error), then a string message.
+
+## 7. Input (D→H)
+
+All coordinates are **stream pixel coordinates** as `f32` (subpixel
+precision), already mapped through any letterboxing, origin top-left. Points
+outside the stream are clamped by the host.
+
+Devices should send every historical sample from Android's batched
+`MotionEvent`s (`getHistorical*`) as its own message, with its own
+timestamp, and call `View.requestUnbufferedDispatch()` so events are not
+vsync-batched.
+
+### 7.1 `TOUCH`
+
+The full state of all touch contacts at one instant. A contact that lifted
+appears once with `state = 0` and is then dropped.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u64 | `time_us` — device clock |
+| 8 | u8 | `count` (≤ 16) |
+| 9 | u8[3] | reserved |
+| 12 | contact[count] | 20 bytes each: |
+
+Contact:
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | `id` — Android pointer id, stable while down |
+| 2 | u8 | `state` — 1 down/moving, 0 lifted, 2 cancelled (palm rejected: host must lift without a click; Android `FLAG_CANCELED`) |
+| 3 | u8 | reserved |
+| 4 | f32 | `x` |
+| 8 | f32 | `y` |
+| 12 | f32 | `pressure` 0..1 (1 if unknown) |
+| 16 | f32 | `major` — contact major axis, pixels (0 if unknown) |
+
+### 7.2 `PEN`
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u64 | `time_us` |
+| 8 | u8 | `tool` — 0 none/out of range, 1 pen, 2 eraser |
+| 9 | u8 | `buttons` — bit0 `IN_RANGE` (hovering or touching), bit1 `TOUCHING`, bit2 barrel button 1 (primary), bit3 barrel button 2, bit4 barrel button 3 |
+| 10 | u16 | reserved |
+| 12 | f32 | `x` |
+| 16 | f32 | `y` |
+| 20 | f32 | `pressure` 0..1 (0 while hovering) |
+| 24 | f32 | `tilt_x_deg` −90..90, positive = pen top toward +x |
+| 28 | f32 | `tilt_y_deg` −90..90, positive = pen top toward +y |
+| 32 | f32 | `distance` hover distance 0..1, −1 unknown |
+| 36 | f32 | `rotation_deg` barrel rotation 0..360, −1 unknown |
+
+Converting Android's `AXIS_TILT` (θ, angle from perpendicular) and
+`AXIS_ORIENTATION` (φ, radians, 0 = pen top pointing "up" the screen,
+positive clockwise; verify the sign on the real device) to tilt_x/tilt_y:
+`tilt_x = atan(tan θ · sin φ)`, `tilt_y = −atan(tan θ · cos φ)` (degrees).
+The pen leaving range is a `PEN` message with `tool = 0` and `buttons = 0`.
+
+### 7.3 `KEY`
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u64 | `time_us` |
+| 8 | u32 | `code` — **Linux evdev keycode** (`KEY_*`); the device maps Android keycodes |
+| 12 | u8 | `pressed` 1/0 |
+
+### 7.4 `DEVICE_EVENT`
+
+`u32 kind`: 1 = app went to background (host stops sending frames until 2),
+2 = app in foreground (host sends a `FULL` frame), 3 = display rotated (host
+should re-negotiate; reserved for later).
+
+## 8. Auxiliary link (optional, Wi-Fi)
+
+The primary stream (USB) carries everything latency-sensitive. A second,
+optional **aux** stream (TCP over Wi-Fi) carries only lossless refinement
+of areas previously sent lossy, adding bandwidth without adding jitter to
+input or fresh frames.
+
+1. Host sends `AUX_OFFER` on the primary stream: `u16 port`, `u16 reserved`,
+   `u8[16] token` (random), then a string with the host's IP addresses
+   (comma-separated). Only sent if both sides enabled Wi-Fi assist.
+2. Device connects to one address on `port` and sends `AUX_HELLO`:
+   `u8[16] token`. A wrong token closes the connection.
+3. Host sends `REFINE` messages on the aux stream. Nothing else uses it;
+   the device sends nothing more on it. The host splits refinement between
+   both links in proportion to their measured spare throughput, so the
+   whole screen returns to lossless as fast as the combined links allow.
+
+`REFINE` payload: `u32 base_frame_id`, `u32 config_id`, then the same 16-byte
+header + data as `TILE` (§5.3).
+
+The device tracks, per `tile_size` grid cell, the `frame_id` of the last
+update from the primary stream that touched it. It applies a `REFINE` only
+if `config_id` matches and **every** cell the rectangle touches was last
+updated at or before `base_frame_id`; otherwise it drops it (the area changed
+since). Applied refinements become visible at the next present; the device
+may present on its own if no frame arrives within one refresh interval.
+Comparison of frame ids uses wrapping (serial-number) arithmetic.
+
+If the aux stream drops, the host falls back to refining over the primary.
+
+## 9. Bandwidth notes (non-normative)
+
+| Device | Panel | Raw RGB @ refresh | Link |
+|---|---|---|---|
+| MovinkPad 11 | 2200×1440 @ 90 | 6.8 Gbit/s | USB 2.0, ~280–320 Mbit/s usable |
+| MovinkPad Pro 14 | 2880×1800 @ 120 (check) | 14.9 Gbit/s | check |
+| Galaxy Tab S11 Ultra | 2960×1848 @ 120 | 15.8 Gbit/s | USB 3.2 Gen 1, ~3 Gbit/s usable |
+
+Raw never fits, which is why the host sends damage only, lossless where it
+fits and PyroWave where it doesn't. At ~35 MB/s and 90 Hz the per-frame
+budget is ~390 KB (~1 bit per pixel for a full MovinkPad frame).
