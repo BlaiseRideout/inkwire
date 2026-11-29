@@ -100,6 +100,25 @@ pointer devices are mapped to it automatically.
 - **Ending on purpose** (tray, the tablet's end gesture, or Ctrl+C) removes the
   monitor right away.
 
+## Refresh, quality and stats
+
+- The host streams at the tablet's **native refresh** (its current display
+  setting: 60 Hz on a MovinkPad set to 60, 120 on a 120 Hz tablet) and follows
+  changes live. `--refresh HZ` caps it.
+- **Prefer responsiveness** (default) keeps that refresh and compresses busy
+  frames with PyroWave, refining them to lossless once still. **Prefer quality**
+  first steps down to 60 Hz (never lower), and only compresses if lossless
+  can't hold 60 Hz either. It steps back up after a few calm seconds. Pick it in
+  the tray, on the tablet, or with `--prefer quality|responsiveness`; the last
+  choice is saved in `~/.config/inkwire/host.conf`.
+- Link speed is measured at connect and re-estimated from frame timing, so a
+  faster link (USB 3 over AOA, better Wi-Fi) raises the budget mid-session.
+  Note that `adb` forwarding itself tops out around 40 MB/s.
+- **Stats** (tray submenu, or `--stats` to log every second): frame rate,
+  capture-to-screen latency, encode time, PyroWave share, bitrate, link speed
+  and use, round trip, and pen/touch input latency. The tablet shows the same
+  in its overlay.
+
 ## Test without a tablet
 
 ```sh

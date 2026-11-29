@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use inkwire_host::proto::{self, Buf, Configure, Cur, FrameAck, HelloDevice, Pen, TileHeader, codec, input_caps, msg, now_us};
 use inkwire_host::pyrowave::{self, Planes};
-use log::{info, warn};
+use log::{debug, info, warn};
 use std::io::{BufReader, BufWriter, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,9 @@ struct Args {
     /// end = BYE 1 (user ended).
     #[arg(long, default_value = "")]
     script: String,
+    /// Send PREFERENCES "prefer quality" after HELLO_DEVICE.
+    #[arg(long)]
+    prefer_quality: bool,
 }
 
 fn main() -> Result<()> {
@@ -109,6 +112,20 @@ fn main() -> Result<()> {
                 match what.as_str() {
                     "sleep" => send(msg::DEVICE_EVENT, &1u32.to_le_bytes()),
                     "wake" => send(msg::DEVICE_EVENT, &2u32.to_le_bytes()),
+                    m if m.starts_with("modes") => {
+                        // e.g. "modes60" -> DISPLAY_MODES [60000, 90000]: the user switched the tablet to 60 Hz
+                        let first: u32 = m[5..].parse::<u32>().unwrap_or(60) * 1000;
+                        let mut modes = vec![first];
+                        modes.extend([90_000, 60_000].into_iter().filter(|r| *r != first));
+                        let mut b = Buf::default();
+                        b.u8(modes.len() as u8).bytes(&[0; 3]);
+                        for r in &modes {
+                            b.u32(*r);
+                        }
+                        send(msg::DISPLAY_MODES, &b.0);
+                    }
+                    "quality" => send(msg::PREFERENCES, &proto::encode_preferences(proto::preset::QUALITY)),
+                    "responsive" => send(msg::PREFERENCES, &proto::encode_preferences(proto::preset::RESPONSIVENESS)),
                     "mute" => muted.store(true, std::sync::atomic::Ordering::SeqCst),
                     "drop" => {
                         let _ = sock.shutdown(std::net::Shutdown::Both);
@@ -141,12 +158,21 @@ fn main() -> Result<()> {
         max_touch_points: 10,
         pen_max_tilt_deg: 60,
         max_rx_kbps: 0,
-        refresh_mhz: vec![60_000, (a.refresh * 1000.0) as u32],
+        // Native (current) rate first, then the others the panel supports.
+        refresh_mhz: {
+            let native = (a.refresh * 1000.0) as u32;
+            let mut v = vec![native];
+            v.extend([90_000, 60_000].into_iter().filter(|r| *r != native));
+            v
+        },
         name: "inkwire-sim".into(),
         app_version: env!("CARGO_PKG_VERSION").into(),
         wifi_addrs: vec![],
     };
     send(msg::HELLO_DEVICE, &hello.encode())?;
+    if a.prefer_quality {
+        send(msg::PREFERENCES, &proto::encode_preferences(proto::preset::QUALITY))?;
+    }
 
     let mut frames = 0u64;
     let mut bytes = 0u64;
@@ -155,6 +181,7 @@ fn main() -> Result<()> {
     let mut lat_sum = 0u64;
     let mut cur_capture = 0u64;
     let mut pen_started = false;
+    let mut cur_refresh = (a.refresh * 1000.0) as u32;
 
     loop {
         let m = match proto::read_msg(&mut r) {
@@ -202,6 +229,21 @@ fn main() -> Result<()> {
                 send(msg::PONG, &b.0)?;
             }
             msg::FILL => {}
+            msg::SET_REFRESH => {
+                let hz = Cur::new(&m.payload).u32()?;
+                info!("host: set refresh {:.2} Hz", hz as f64 / 1000.0);
+                // Pretend the panel switched; confirm with STATS.
+                cur_refresh = hz;
+                send(msg::STATS, &proto::DeviceStats { refresh_mhz: hz, ..Default::default() }.encode())?;
+            }
+            msg::HOST_STATS => {
+                let h = proto::HostStats::decode(&m.payload)?;
+                debug!("host stats: {h:?}");
+            }
+            msg::PREFERENCES => {
+                let p = m.payload.first().copied().unwrap_or(0);
+                info!("host: preset prefer {}", if p == proto::preset::QUALITY { "quality" } else { "responsiveness" });
+            }
             msg::FRAME_BEGIN => {
                 let mut c = Cur::new(&m.payload);
                 c.skip(8)?;
@@ -245,7 +287,7 @@ fn main() -> Result<()> {
                 lat_sum += t.saturating_sub(cur_capture); // same machine → same clock
                 send(msg::FRAME_ACK, &FrameAck { frame_id, received_us: t, decoded_us: t, presented_us: t }.encode())?;
                 frames += 1;
-                if stats_t.elapsed() >= Duration::from_secs(2) {
+                if stats_t.elapsed() >= Duration::from_secs(1) {
                     let s = stats_t.elapsed().as_secs_f64();
                     info!(
                         "{:.1} fps, {:.1} Mbit/s, capture→decoded {:.2} ms, pyro frames {}",
@@ -257,6 +299,15 @@ fn main() -> Result<()> {
                     if let Some(p) = &a.dump {
                         dump(p, &fb, fw, fh)?;
                     }
+                    let st = proto::DeviceStats {
+                        frames: frames as u32,
+                        refresh_mhz: cur_refresh,
+                        frames_presented: frames as u32,
+                        latency_mean_us: (lat_sum / frames.max(1)) as u32,
+                        primary_rx_kbps: (bytes as f64 * 8.0 / s / 1000.0) as u32,
+                        ..Default::default()
+                    };
+                    send(msg::STATS, &st.encode())?;
                     frames = 0;
                     bytes = 0;
                     pyro_frames = 0;

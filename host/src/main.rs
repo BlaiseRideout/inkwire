@@ -92,9 +92,25 @@ struct Args {
     /// Exit after the first session instead of reconnecting.
     #[arg(long)]
     once: bool,
+    /// When the link can't carry lossless frames at the tablet's refresh:
+    /// "responsiveness" keeps the refresh and compresses (PyroWave);
+    /// "quality" first steps the refresh down (not below 60 Hz). Default:
+    /// the last choice from the tray or tablet, else responsiveness.
+    #[arg(long, value_enum)]
+    prefer: Option<Prefer>,
+    /// Log debug stats (frame rate, latency, compression, bitrate, link use)
+    /// every second. They're always in the tray's Stats submenu.
+    #[arg(long)]
+    stats: bool,
     /// Turn launch at login on or off, then exit (also in the tray menu).
     #[arg(long, value_enum, value_name = "on|off")]
     autostart: Option<OnOff>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Prefer {
+    Quality,
+    Responsiveness,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -149,8 +165,15 @@ fn main() -> Result<()> {
             "space" => PanMode::Space,
             other => anyhow::bail!("--pan must be middle or space, not {other}"),
         },
+        stats_log: a.stats,
     };
     let ctl = Arc::new(Control::default());
+    let prefer_quality = match a.prefer {
+        Some(p) => matches!(p, Prefer::Quality),
+        None => inkwire_host::settings::prefer_quality().unwrap_or(false),
+    };
+    ctl.prefer_quality.store(prefer_quality, Ordering::SeqCst);
+    info!("prefer {}", if prefer_quality { "quality" } else { "responsiveness" });
     {
         let ctl = ctl.clone();
         inkwire_host::compositor::cleanup_on_signal(move || {

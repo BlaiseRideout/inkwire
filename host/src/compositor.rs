@@ -32,6 +32,7 @@ pub fn detect() -> Result<Kind> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct OutputSpec {
     pub width: u32,
     pub height: u32,
@@ -44,6 +45,7 @@ pub struct VirtualOutput {
     pub name: String,
     kind: Kind,
     created: bool,
+    spec: OutputSpec,
 }
 
 /// Output to remove if the process is killed (see `cleanup_on_signal`).
@@ -96,11 +98,28 @@ impl VirtualOutput {
             Kind::Sway => sway::create(spec, existing)?,
             Kind::Hyprland => hypr::create(spec, existing)?,
         };
-        let vo = VirtualOutput { name: out.0, kind, created: out.1 };
+        let vo = VirtualOutput { name: out.0, kind, created: out.1, spec: *spec };
         if vo.created {
             *CLEANUP.lock().unwrap() = Some((kind, vo.name.clone()));
         }
         Ok(vo)
+    }
+
+    /// Change the virtual monitor's refresh rate (same size), so apps render
+    /// at the rate we stream. Does nothing for an existing output we didn't create.
+    pub fn set_refresh(&mut self, refresh_mhz: u32) -> Result<()> {
+        if !self.created || self.spec.refresh_mhz == refresh_mhz {
+            return Ok(());
+        }
+        let (w, h) = (self.spec.width, self.spec.height);
+        let hz = refresh_mhz as f64 / 1000.0;
+        match self.kind {
+            Kind::Sway => sway::run(&format!("output {} mode {w}x{h}@{hz:.3}Hz", self.name))?,
+            Kind::Hyprland => hypr::set_refresh(&self.name, w, h, hz, self.spec.scale)?,
+        }
+        self.spec.refresh_mhz = refresh_mhz;
+        info!("virtual output {} now {hz:.2} Hz", self.name);
+        Ok(())
     }
 
     /// Map an input device to this output. `sway_id` is "vendor:product:Name_With_Underscores",
@@ -243,6 +262,11 @@ mod hypr {
         eval_or_keyword(&lua, &format!("monitor {legacy_rule}"))
     }
 
+    pub fn set_refresh(name: &str, w: u32, h: u32, hz: f64, scale: f64) -> Result<()> {
+        let mode = format!("{w}x{h}@{hz:.3}");
+        set_monitor(name, &mode, None, scale, &format!("{name},{mode},auto-right,{scale}"))
+    }
+
     pub fn set_device_output(dev: &str, output: &str) -> Result<()> {
         let lua = format!("hl.device({{ name = {}, output = {} }})", lua_str(dev), lua_str(output));
         eval_or_keyword(&lua, &format!("device[{dev}]:output {output}"))
@@ -255,10 +279,12 @@ mod hypr {
     static REAPPLY: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     fn remember(lua: &str) {
+        // One entry per target: a later rule for the same output or device
+        // (e.g. a new refresh rate) replaces the earlier one.
+        let key = |l: &str| l.split(',').next().unwrap_or(l).to_string();
         let mut v = REAPPLY.lock().unwrap();
-        if !v.iter().any(|l| l == lua) {
-            v.push(lua.to_string());
-        }
+        v.retain(|l| key(l) != key(lua));
+        v.push(lua.to_string());
         static WATCH: std::sync::Once = std::sync::Once::new();
         WATCH.call_once(|| {
             let _ = std::thread::Builder::new().name("inkwire-hypr-events".into()).spawn(watch_reloads);

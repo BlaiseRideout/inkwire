@@ -5,7 +5,7 @@
 
 use crate::session::Control;
 use ksni::blocking::TrayMethods;
-use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
+use ksni::menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,6 +15,8 @@ struct Tray {
     status: crate::session::Status,
     idle: bool,
     autostart: bool,
+    prefer_quality: bool,
+    stats: Vec<String>,
 }
 
 impl ksni::Tray for Tray {
@@ -47,6 +49,20 @@ impl ksni::Tray for Tray {
         if !self.status.detail.is_empty() && self.status.connected {
             items.push(StandardItem { label: self.status.detail.clone(), enabled: false, ..Default::default() }.into());
         }
+        if self.status.connected && !self.stats.is_empty() {
+            items.push(
+                SubMenu {
+                    label: "Stats".into(),
+                    submenu: self
+                        .stats
+                        .iter()
+                        .map(|l| StandardItem { label: l.clone(), enabled: false, ..Default::default() }.into())
+                        .collect(),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         items.push(MenuItem::Separator);
         if self.idle {
             items.push(
@@ -74,6 +90,21 @@ impl ksni::Tray for Tray {
                 .into(),
             );
         }
+        items.push(MenuItem::Separator);
+        items.push(
+            RadioGroup {
+                selected: self.prefer_quality as usize,
+                select: Box::new(|t: &mut Self, i| {
+                    t.prefer_quality = i == 1;
+                    t.ctl.set_prefer_quality(i == 1);
+                }),
+                options: vec![
+                    RadioItem { label: "Prefer responsiveness (keep refresh, compress when busy)".into(), ..Default::default() },
+                    RadioItem { label: "Prefer quality (drop to 60 Hz before compressing)".into(), ..Default::default() },
+                ],
+            }
+            .into(),
+        );
         items.push(MenuItem::Separator);
         items.push(
             CheckmarkItem {
@@ -131,7 +162,7 @@ impl Tray {
 pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
     // assume_sni_available: keep the item exported even if no tray host
     // (e.g. Waybar) is running yet, so it shows up when one starts.
-    let handle = Tray { ctl: ctl.clone(), status: Default::default(), idle: false, autostart: crate::autostart::is_enabled() }
+    let handle = Tray { ctl: ctl.clone(), status: Default::default(), idle: false, autostart: crate::autostart::is_enabled(), prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst), stats: Vec::new() }
         .assume_sni_available(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("starting tray icon: {e}"))?;
@@ -140,10 +171,14 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
             let status = ctl.status.lock().unwrap().clone();
             let idle = ctl.idle.load(Ordering::SeqCst);
             let autostart = crate::autostart::is_enabled();
+            let prefer_quality = ctl.prefer_quality.load(Ordering::SeqCst);
+            let stats = ctl.stats.lock().unwrap().clone();
             if handle.update(|t| {
                 t.status = status;
                 t.idle = idle;
                 t.autostart = autostart;
+                t.prefer_quality = prefer_quality;
+                t.stats = stats;
             })
             .is_none()
             {

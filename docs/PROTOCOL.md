@@ -119,6 +119,10 @@ Every message is an 8-byte header followed by `length` payload bytes.
 | 0x0006 | `PONG` | D→H |
 | 0x0007 | `BYE` | both |
 | 0x0008 | `STATS` | D→H |
+| 0x0009 | `SET_REFRESH` | H→D |
+| 0x000A | `PREFERENCES` | both |
+| 0x000B | `DISPLAY_MODES` | D→H |
+| 0x000C | `HOST_STATS` | H→D |
 | 0x0010 | `FRAME_BEGIN` | H→D |
 | 0x0011 | `TILE` | H→D |
 | 0x0012 | `PYROWAVE` | H→D |
@@ -167,7 +171,7 @@ side that notices sends `BYE` (reason 2) and closes.
 | 36 | u32 | `max_rx_kbps` — device's estimate of what it can receive (0 = unknown) |
 | 40 | u8 | `num_refresh` (N ≤ 16) |
 | 41 | u8[3] | reserved, 0 |
-| 44 | u32[N] | refresh rates supported by the panel, **millihertz** (e.g. 90000) |
+| 44 | u32[N] | refresh rates supported by the panel at its resolution, **millihertz** (e.g. 90000). **`[0]` is the native target**: the highest rate the tablet's display setting currently allows (a MovinkPad set to 60 Hz sends `[60000, 90000]`). The host streams at `[0]` unless the user caps it lower. |
 | 44+4N | string | device name, e.g. `"Wacom MovinkPad 11"` |
 | … | string | app version |
 | … | string | `wifi_addrs` — comma-separated `ip:port` the device listens on over Wi-Fi, empty if Wi-Fi connections are off (lets the host fall back to Wi-Fi after USB is unplugged) |
@@ -232,6 +236,51 @@ size, 2 = unsupported codec, 3 = other).
 | 5 | `PEN_ERASER` — distinct eraser tool (Android `TOOL_TYPE_ERASER`) |
 | 6 | `PEN_BUTTONS` — barrel button(s) |
 | 7 | `KEYBOARD` |
+
+### 4.6 `SET_REFRESH` (H→D)
+
+`u32 refresh_mhz`, one of the rates from `HELLO_DEVICE`. A live refresh
+change that, unlike `CONFIGURE`, keeps the framebuffer valid. The device
+switches the panel mode (`preferredDisplayModeId` + `Surface.setFrameRate`)
+and sends `STATS` with the new `refresh_mhz` once the panel has actually
+switched. Until that `STATS` arrives the host paces frames at the lower of
+the old and new rates.
+
+### 4.7 `PREFERENCES` (both)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u8 | `preset` — 0 = prefer responsiveness, 1 = prefer quality |
+| 1 | u8[3] | reserved, 0 |
+
+- **Prefer responsiveness** (default): stay at the highest refresh; when a
+  frame doesn't fit the per-frame budget, compress it (PyroWave) and refine
+  to lossless later (§5).
+- **Prefer quality**: when lossless frames don't fit at the current refresh,
+  first step down (`SET_REFRESH`) to the next lower rate the panel offers,
+  never below 60 Hz (or the panel's lowest rate, if that is above 60 Hz).
+  Only at that floor does the host compress. It steps back up when frames
+  would fit at the higher rate again.
+
+The device sends it right after `HELLO_DEVICE` and whenever the user changes
+it on the tablet; the host sends it after `CONFIGURE` and whenever the user
+changes it on the desktop. The most recent change from either side wins;
+neither side echoes a value it received.
+
+### 4.8 `DISPLAY_MODES` (D→H)
+
+`u8 num_refresh`, `u8[3]` reserved, `u32 refresh_mhz[num_refresh]`: the same
+list as in `HELLO_DEVICE`, `[0]` again the native target. Sent when the user
+changes the tablet's refresh setting mid-session. The host answers with
+`SET_REFRESH` to the new target (or, under prefer quality, the rate its
+step-down logic picks from the new list, still not below 60 Hz).
+
+### 4.9 Link throughput
+
+Nothing assumes a USB version. The host measures throughput with `FILL` at
+connect and keeps re-estimating it from `FRAME_ACK.received_us` of large
+frames, so a faster link (USB 3 via AOA, a better Wi-Fi channel) raises the
+per-frame budget mid-session. `max_rx_kbps` is a hint only.
 
 ## 5. Video
 
@@ -365,6 +414,36 @@ Device timestamps in input events and acks are converted with it.
 | 4 | u32 | mean decode time, µs |
 | 8 | u32 | max decode time, µs |
 | 12 | u32 | display refresh actually in use, millihertz |
+| 16 | u32 | `frames_presented` |
+| 20 | u32 | `latency_mean_us` — capture to present, using `HOST_STATS.clock_offset_us` (0 until the first `HOST_STATS`) |
+| 24 | u32 | `latency_max_us` |
+| 28 | u32 | `primary_rx_kbps` |
+| 32 | u32 | `aux_rx_kbps` |
+
+Each `STATS` covers the window since the previous one. Fields from offset 16
+were added later; a receiver treats missing trailing fields as 0 and ignores
+extra ones (this holds for `HOST_STATS` too).
+
+### 6.1 `HOST_STATS` (H→D)
+
+About once a second, for the tablet's debug overlay; window since the
+previous one. 56 bytes.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u32 | `primary_budget_kbps` — live link estimate × 0.85 |
+| 4 | u32 | `aux_budget_kbps` |
+| 8 | u32 | `rtt_us` — best PING round trip |
+| 12 | u32 | `frames_captured` |
+| 16 | i64 | `clock_offset_us` — device clock minus host clock |
+| 24 | u32 | `frames_sent` |
+| 28 | u32 | `frames_skipped` — captured with nothing to send |
+| 32 | u32 | `encode_mean_us` — capture to last byte queued |
+| 36 | u32 | `input_mean_us` — device input `time_us` to host injection |
+| 40 | u32 | `primary_tx_kbps` |
+| 44 | u32 | `aux_tx_kbps` |
+| 48 | u32 | `compressed_frames` — frames that used PyroWave |
+| 52 | u32 | `refresh_mhz` — rate the host is streaming at |
 
 `BYE` (both): `u32 reason`, then a string message. Reasons: 0 normal,
 1 user ended the session, 2 version mismatch, 3 error, 4 host suspending

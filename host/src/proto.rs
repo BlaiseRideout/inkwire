@@ -19,6 +19,10 @@ pub mod msg {
     pub const PONG: u16 = 0x0006;
     pub const BYE: u16 = 0x0007;
     pub const STATS: u16 = 0x0008;
+    pub const SET_REFRESH: u16 = 0x0009;
+    pub const PREFERENCES: u16 = 0x000A;
+    pub const DISPLAY_MODES: u16 = 0x000B;
+    pub const HOST_STATS: u16 = 0x000C;
     pub const FRAME_BEGIN: u16 = 0x0010;
     pub const TILE: u16 = 0x0011;
     pub const PYROWAVE: u16 = 0x0012;
@@ -283,6 +287,22 @@ pub fn encode_hello_host(name: &str, version: &str, session_id: &[u8; 16]) -> Ve
     b.0
 }
 
+/// `PREFERENCES.preset` (PROTOCOL.md 4.7).
+pub mod preset {
+    pub const RESPONSIVENESS: u8 = 0;
+    pub const QUALITY: u8 = 1;
+}
+/// Prefer quality never steps below this (or the panel's lowest rate, if higher).
+pub const QUALITY_MIN_REFRESH_MHZ: u32 = 60_000;
+
+pub fn encode_preferences(preset: u8) -> Vec<u8> {
+    vec![preset, 0, 0, 0]
+}
+
+pub fn encode_set_refresh(refresh_mhz: u32) -> Vec<u8> {
+    refresh_mhz.to_le_bytes().to_vec()
+}
+
 pub mod bye {
     pub const NORMAL: u32 = 0;
     pub const USER: u32 = 1;
@@ -352,6 +372,98 @@ pub struct FrameAck {
     pub received_us: u64,
     pub decoded_us: u64,
     pub presented_us: u64,
+}
+
+/// `HOST_STATS` (H→D, ~1/s; PROTOCOL.md 6.1). Window: since the previous one.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct HostStats {
+    pub primary_budget_kbps: u32,
+    pub aux_budget_kbps: u32,
+    pub rtt_us: u32,
+    pub frames_captured: u32,
+    /// Device clock minus host clock.
+    pub clock_offset_us: i64,
+    pub frames_sent: u32,
+    pub frames_skipped: u32,
+    /// Capture to last byte queued.
+    pub encode_mean_us: u32,
+    /// Device input `time_us` to host injection.
+    pub input_mean_us: u32,
+    pub primary_tx_kbps: u32,
+    pub aux_tx_kbps: u32,
+    pub compressed_frames: u32,
+    pub refresh_mhz: u32,
+}
+
+impl HostStats {
+    pub const LEN: usize = 56;
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Buf::default();
+        b.u32(self.primary_budget_kbps).u32(self.aux_budget_kbps).u32(self.rtt_us).u32(self.frames_captured);
+        b.u64(self.clock_offset_us as u64);
+        b.u32(self.frames_sent).u32(self.frames_skipped).u32(self.encode_mean_us).u32(self.input_mean_us);
+        b.u32(self.primary_tx_kbps).u32(self.aux_tx_kbps).u32(self.compressed_frames).u32(self.refresh_mhz);
+        b.0
+    }
+    pub fn decode(p: &[u8]) -> Result<Self> {
+        let mut c = Cur::new(p);
+        Ok(HostStats {
+            primary_budget_kbps: c.u32()?,
+            aux_budget_kbps: c.u32()?,
+            rtt_us: c.u32()?,
+            frames_captured: c.u32()?,
+            clock_offset_us: c.u64()? as i64,
+            frames_sent: c.u32()?,
+            frames_skipped: c.u32()?,
+            encode_mean_us: c.u32()?,
+            input_mean_us: c.u32()?,
+            primary_tx_kbps: c.u32()?,
+            aux_tx_kbps: c.u32()?,
+            compressed_frames: c.u32().unwrap_or(0),
+            refresh_mhz: c.u32().unwrap_or(0),
+        })
+    }
+}
+
+/// `STATS` (D→H, ~1/s). Fields after `refresh_mhz` were added later; older
+/// senders leave them out (decoded as 0).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DeviceStats {
+    pub frames: u32,
+    pub mean_decode_us: u32,
+    pub max_decode_us: u32,
+    pub refresh_mhz: u32,
+    pub frames_presented: u32,
+    /// Capture to present (needs HOST_STATS' clock offset; 0 until then).
+    pub latency_mean_us: u32,
+    pub latency_max_us: u32,
+    pub primary_rx_kbps: u32,
+    pub aux_rx_kbps: u32,
+}
+
+impl DeviceStats {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Buf::default();
+        b.u32(self.frames).u32(self.mean_decode_us).u32(self.max_decode_us).u32(self.refresh_mhz);
+        b.u32(self.frames_presented).u32(self.latency_mean_us).u32(self.latency_max_us).u32(self.primary_rx_kbps).u32(self.aux_rx_kbps);
+        b.0
+    }
+    pub fn decode(p: &[u8]) -> Result<Self> {
+        let mut c = Cur::new(p);
+        let mut opt = || c.u32().unwrap_or(0);
+        let (frames, mean_decode_us, max_decode_us, refresh_mhz) = (opt(), opt(), opt(), opt());
+        Ok(DeviceStats {
+            frames,
+            mean_decode_us,
+            max_decode_us,
+            refresh_mhz,
+            frames_presented: opt(),
+            latency_mean_us: opt(),
+            latency_max_us: opt(),
+            primary_rx_kbps: opt(),
+            aux_rx_kbps: opt(),
+        })
+    }
 }
 
 impl FrameAck {
@@ -546,6 +658,12 @@ mod tests {
         assert_eq!(FrameAck::default().encode().len(), 32);
         assert_eq!(Pen::default().encode().len(), 40);
         assert_eq!(Key::default().encode().len(), 13);
+        assert_eq!(HostStats::default().encode().len(), HostStats::LEN);
+        assert_eq!(DeviceStats::default().encode().len(), 36);
+        let h = HostStats { clock_offset_us: -1234, refresh_mhz: 90_000, ..Default::default() };
+        assert_eq!(HostStats::decode(&h.encode()).unwrap(), h);
+        // An old 16-byte STATS still decodes.
+        assert_eq!(DeviceStats::decode(&DeviceStats { refresh_mhz: 60_000, ..Default::default() }.encode()[..16]).unwrap().refresh_mhz, 60_000);
         let t = Touch { time_us: 1, contacts: vec![TouchContact::default(); 2] };
         assert_eq!(t.encode().len(), 12 + 40);
         let mut b = Buf::default();

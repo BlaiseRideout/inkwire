@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 const MARK: &str = "inkwire-autostart";
 
-fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
