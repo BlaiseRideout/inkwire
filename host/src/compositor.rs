@@ -1,0 +1,232 @@
+//! Compositor integration: create a headless output sized for the tablet,
+//! map the virtual input devices to it, and remove it on exit.
+//!
+//! - Sway: IPC via the `swayipc` crate (`create_output`, `output X unplug`).
+//! - Hyprland: its request socket directly (`output create headless NAME`,
+//!   `keyword monitor`, `keyword device[...]:output`, `output remove NAME`).
+//!   The `hyprland` crate's 0.3 API can't name outputs and pulls in tokio,
+//!   while the socket protocol is one line of text per request.
+
+use anyhow::{Context, Result, bail};
+use log::{info, warn};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Sway,
+    Hyprland,
+}
+
+pub fn detect() -> Result<Kind> {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        Ok(Kind::Hyprland)
+    } else if std::env::var_os("SWAYSOCK").is_some() {
+        Ok(Kind::Sway)
+    } else {
+        bail!("unsupported compositor: neither HYPRLAND_INSTANCE_SIGNATURE nor SWAYSOCK is set")
+    }
+}
+
+pub struct OutputSpec {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub scale: f64,
+    pub position: Option<(i32, i32)>,
+}
+
+pub struct VirtualOutput {
+    pub name: String,
+    kind: Kind,
+    created: bool,
+}
+
+/// Output to remove if the process is killed (see `cleanup_on_signal`).
+static CLEANUP: Mutex<Option<(Kind, String)>> = Mutex::new(None);
+
+/// Install a SIGINT/SIGTERM handler that removes the virtual output and exits.
+pub fn cleanup_on_signal() {
+    let _ = ctrlc::set_handler(|| {
+        if let Some((kind, name)) = CLEANUP.lock().unwrap().take() {
+            remove(kind, &name);
+        }
+        std::process::exit(130);
+    });
+}
+
+fn remove(kind: Kind, name: &str) {
+    let r = match kind {
+        Kind::Sway => sway::run(&format!("output {name} unplug")),
+        Kind::Hyprland => hypr::request(&format!("output remove {name}")).and_then(hypr::ok),
+    };
+    match r {
+        Ok(()) => info!("removed virtual output {name}"),
+        Err(e) => warn!("could not remove {name}: {e:#}"),
+    }
+}
+
+impl VirtualOutput {
+    pub fn create(kind: Kind, spec: &OutputSpec, existing: Option<&str>) -> Result<Self> {
+        let out = match kind {
+            Kind::Sway => sway::create(spec, existing)?,
+            Kind::Hyprland => hypr::create(spec, existing)?,
+        };
+        let vo = VirtualOutput { name: out.0, kind, created: out.1 };
+        if vo.created {
+            *CLEANUP.lock().unwrap() = Some((kind, vo.name.clone()));
+        }
+        Ok(vo)
+    }
+
+    /// Map an input device to this output. `sway_id` is "vendor:product:Name_With_Underscores",
+    /// `name` the device's evdev name.
+    pub fn map_input(&self, sway_id: &str, name: &str) -> Result<()> {
+        match self.kind {
+            Kind::Sway => sway::run(&format!("input {sway_id} map_to_output {}", self.name)),
+            Kind::Hyprland => {
+                let dev = name.to_lowercase().replace(' ', "-");
+                hypr::ok(hypr::request(&format!("keyword device[{dev}]:output {}", self.name))?)
+            }
+        }
+    }
+}
+
+impl Drop for VirtualOutput {
+    fn drop(&mut self) {
+        if self.created {
+            CLEANUP.lock().unwrap().take();
+            remove(self.kind, &self.name);
+        }
+    }
+}
+
+mod sway {
+    use super::*;
+    use swayipc::Connection;
+
+    pub fn run(cmd: &str) -> Result<()> {
+        let mut conn = Connection::new().context("connecting to Sway IPC")?;
+        log::debug!("swaymsg {cmd}");
+        for r in conn.run_command(cmd).with_context(|| format!("sway IPC: {cmd}"))? {
+            r.with_context(|| format!("sway rejected: {cmd}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn create(spec: &OutputSpec, existing: Option<&str>) -> Result<(String, bool)> {
+        let mut conn = Connection::new().context("connecting to Sway IPC (is SWAYSOCK set?)")?;
+        let before: Vec<String> = conn.get_outputs()?.into_iter().map(|o| o.name).collect();
+        let (name, created) = match existing {
+            Some(n) => (n.to_string(), false),
+            None => {
+                run("create_output")?;
+                let new = conn
+                    .get_outputs()?
+                    .into_iter()
+                    .find(|o| !before.contains(&o.name))
+                    .map(|o| o.name)
+                    .context("create_output succeeded but no new output appeared")?;
+                (new, true)
+            }
+        };
+        let (x, y) = match spec.position {
+            Some(p) => p,
+            None => (
+                conn.get_outputs()?.iter().filter(|o| o.active && o.name != name).map(|o| o.rect.x + o.rect.width).max().unwrap_or(0),
+                0,
+            ),
+        };
+        let hz = spec.refresh_mhz as f64 / 1000.0;
+        let r = (|| {
+            run(&format!("output {name} mode --custom {}x{}@{:.3}Hz", spec.width, spec.height, hz))?;
+            run(&format!("output {name} scale {} position {x} {y}", spec.scale))?;
+            run(&format!("output {name} enable"))?;
+            // swaymsg reports success even when an output commit fails: verify.
+            let o = conn.get_outputs()?.into_iter().find(|o| o.name == name).context("virtual output vanished")?;
+            match o.current_mode {
+                Some(m) if m.width == spec.width as i32 && m.height == spec.height as i32 => {
+                    info!("virtual output {name} {}x{}@{:.2}Hz at {x},{y} (scale {})", m.width, m.height, m.refresh as f64 / 1000.0, spec.scale);
+                    Ok(())
+                }
+                m => bail!("output {name} has mode {:?}, wanted {}x{}", m.map(|m| (m.width, m.height)), spec.width, spec.height),
+            }
+        })();
+        if let Err(e) = r {
+            if created {
+                let _ = run(&format!("output {name} unplug"));
+            }
+            return Err(e);
+        }
+        Ok((name, created))
+    }
+}
+
+mod hypr {
+    use super::*;
+
+    fn socket() -> Result<PathBuf> {
+        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").context("HYPRLAND_INSTANCE_SIGNATURE not set")?;
+        let rt = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+        let p = PathBuf::from(&rt).join("hypr").join(&sig).join(".socket.sock");
+        if p.exists() { Ok(p) } else { Ok(PathBuf::from("/tmp/hypr").join(sig).join(".socket.sock")) }
+    }
+
+    pub fn request(cmd: &str) -> Result<String> {
+        log::debug!("hyprctl {cmd}");
+        let mut s = UnixStream::connect(socket()?).context("connecting to Hyprland socket")?;
+        s.write_all(cmd.as_bytes())?;
+        let mut out = String::new();
+        s.read_to_string(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn ok(reply: String) -> Result<()> {
+        if reply.trim() == "ok" { Ok(()) } else { bail!("hyprland: {}", reply.trim()) }
+    }
+
+    pub fn monitors() -> Result<Vec<serde_json::Value>> {
+        let v: serde_json::Value = serde_json::from_str(&request("j/monitors all")?)?;
+        Ok(v.as_array().cloned().unwrap_or_default())
+    }
+
+    pub fn create(spec: &OutputSpec, existing: Option<&str>) -> Result<(String, bool)> {
+        let (name, created) = match existing {
+            Some(n) => (n.to_string(), false),
+            None => {
+                let name = "INKWIRE-1".to_string();
+                if monitors()?.iter().any(|m| m["name"] == name.as_str()) {
+                    warn!("{name} already exists (left over?); reusing it");
+                    (name, true)
+                } else {
+                    ok(request(&format!("output create headless {name}"))?)?;
+                    (name, true)
+                }
+            }
+        };
+        let pos = spec.position.map(|(x, y)| format!("{x}x{y}")).unwrap_or_else(|| "auto-right".into());
+        let hz = spec.refresh_mhz as f64 / 1000.0;
+        let rule = format!("{name},{}x{}@{:.3},{pos},{}", spec.width, spec.height, hz, spec.scale);
+        let r = ok(request(&format!("keyword monitor {rule}"))?).and_then(|_| {
+            // Monitor rules apply asynchronously; poll briefly.
+            for _ in 0..20 {
+                if let Some(m) = monitors()?.into_iter().find(|m| m["name"] == name.as_str())
+                    && m["width"] == spec.width && m["height"] == spec.height {
+                        info!("virtual output {name} {}x{}@{:.2}Hz ({pos}, scale {})", spec.width, spec.height, m["refreshRate"].as_f64().unwrap_or(0.0), spec.scale);
+                        return Ok(());
+                    }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            bail!("Hyprland did not apply monitor rule {rule}")
+        });
+        if let Err(e) = r {
+            if created {
+                let _ = request(&format!("output remove {name}"));
+            }
+            return Err(e);
+        }
+        Ok((name, created))
+    }
+}

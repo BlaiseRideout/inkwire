@@ -1,5 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
+use inkwire_host::gestures::parse_combo;
+use inkwire_host::input::PanMode;
 use inkwire_host::{session, transport};
 use log::{error, info};
 use std::time::Duration;
@@ -10,7 +12,7 @@ enum Via {
     Tcp,
 }
 
-/// Use an Android tablet as a display, pen tablet and touchscreen for Sway.
+/// Use an Android tablet as a display, pen tablet and touchscreen for Hyprland or Sway.
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Args {
@@ -65,6 +67,21 @@ struct Args {
     /// Max frames sent but not yet shown by the tablet.
     #[arg(long, default_value_t = 2)]
     max_in_flight: u32,
+    /// Pass raw multitouch to apps instead of recognising gestures.
+    #[arg(long)]
+    raw_touch: bool,
+    /// Shortcut for a two-finger tap.
+    #[arg(long, default_value = "ctrl+z")]
+    undo: String,
+    /// Shortcut for a three-finger tap (Clip Studio Paint uses ctrl+y).
+    #[arg(long, default_value = "ctrl+shift+z")]
+    redo: String,
+    /// How one-finger drags pan: "middle" (middle-button drag) or "space" (Space+drag, e.g. Clip Studio Paint).
+    #[arg(long, default_value = "middle")]
+    pan: String,
+    /// Don't click on a one-finger tap.
+    #[arg(long)]
+    no_tap_click: bool,
     /// Exit after the first session instead of reconnecting.
     #[arg(long)]
     once: bool,
@@ -83,6 +100,7 @@ fn parse_pos(s: &str) -> Result<(i32, i32), String> {
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let a = Args::parse();
+    inkwire_host::compositor::cleanup_on_signal();
     let opts = session::Options {
         size: a.size,
         max_refresh: a.refresh,
@@ -97,6 +115,18 @@ fn main() -> Result<()> {
         chroma444: !a.chroma420,
         no_input: a.no_input,
         max_in_flight: a.max_in_flight.max(1),
+        gestures: !a.raw_touch,
+        gesture_cfg: inkwire_host::gestures::Config {
+            undo: parse_combo(&a.undo).map_err(anyhow::Error::msg)?,
+            redo: parse_combo(&a.redo).map_err(anyhow::Error::msg)?,
+            one_finger_tap_clicks: !a.no_tap_click,
+            ..Default::default()
+        },
+        pan_mode: match a.pan.as_str() {
+            "middle" => PanMode::Middle,
+            "space" => PanMode::Space,
+            other => anyhow::bail!("--pan must be middle or space, not {other}"),
+        },
     };
     loop {
         let link = match a.via {

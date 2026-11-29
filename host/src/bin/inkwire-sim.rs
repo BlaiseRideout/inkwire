@@ -202,11 +202,10 @@ fn main() -> Result<()> {
                     lat_sum = 0;
                     stats_t = Instant::now();
                 }
-                if let Some(max) = a.frames {
-                    if frame_id as u64 >= max {
+                if let Some(max) = a.frames
+                    && frame_id as u64 >= max {
                         break;
                     }
-                }
             }
             msg::BYE => break,
             other => warn!("unexpected message 0x{other:04x}"),

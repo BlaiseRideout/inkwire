@@ -167,18 +167,20 @@ impl Encoder {
 
         // 4. Over budget → PyroWave for the changed area's bounding box.
         let area_frac = stats.changed_tiles as f64 / (self.cols * self.rows) as f64;
-        if lossless > budget && self.pyro.is_some() && area_frac >= PYRO_MIN_AREA_FRACTION {
-            if let Some(bbox) = self.bbox(&changed) {
+        if lossless > budget && self.pyro.is_some() && area_frac >= PYRO_MIN_AREA_FRACTION
+            && let Some(bbox) = self.bbox(&changed) {
                 match self.encode_pyro(bbox, budget.saturating_sub(4096).max(16 * 1024)) {
                     Ok(u) => {
                         stats.pyro_bytes = u.wire_len();
                         updates = vec![u];
                         self.mark(bbox, |enc, i| enc.lossy[i] = true);
                     }
-                    Err(e) => log::warn!("PyroWave encode failed, sending lossless: {e:#}"),
+                    Err(e) => {
+                        log::warn!("PyroWave encode failed; lossless only from now on: {e:#}");
+                        self.pyro = None;
+                    }
                 }
             }
-        }
         if stats.pyro_bytes == 0 {
             stats.lossless_bytes = lossless;
             for (i, ch) in changed.iter().enumerate() {

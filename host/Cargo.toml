@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = { version = "3.5.3", features = ["termination"] }
 env_logger = "0.11.12"
 evdev = "0.13"
 libc = "0.2.191"
@@ -15,6 +16,7 @@ lz4_flex = "0.14.2"
 memmap2 = "0.9.12"
 png = "0.18.1"
 rayon = "1.12.0"
+serde_json = "1.0.154"
 swayipc = "4.0.0"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }

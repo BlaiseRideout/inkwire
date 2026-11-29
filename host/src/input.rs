@@ -5,7 +5,7 @@
 use crate::proto::{self, Pen, Touch};
 use anyhow::{Context, Result};
 use evdev::{
-    AbsInfo, AbsoluteAxisCode as Abs, AttributeSet, BusType, EventType, InputEvent, InputId, KeyCode, PropType, UinputAbsSetup,
+    AbsInfo, AbsoluteAxisCode as Abs, AttributeSet, RelativeAxisCode as Rel, BusType, EventType, InputEvent, InputId, KeyCode, PropType, UinputAbsSetup,
     uinput::VirtualDevice,
 };
 use std::collections::HashMap;
@@ -17,6 +17,17 @@ pub const PRODUCT_KEYS: u16 = 0x494d;
 pub const PEN_NAME: &str = "Inkwire Pen";
 pub const TOUCH_NAME: &str = "Inkwire Touch";
 pub const KEYS_NAME: &str = "Inkwire Keys";
+pub const PRODUCT_POINTER: u16 = 0x494e;
+pub const POINTER_NAME: &str = "Inkwire Pointer";
+
+/// How a one-finger drag pans the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanMode {
+    /// Hold the middle mouse button (Krita, GIMP, Inkscape, browsers).
+    Middle,
+    /// Hold Space and the left button (Clip Studio Paint, Photoshop-style apps).
+    Space,
+}
 
 /// Sub-pixel units per stream pixel on the X/Y axes.
 const SUB: f32 = 16.0;
@@ -61,6 +72,10 @@ pub struct Injector {
     pen: VirtualDevice,
     touch: VirtualDevice,
     keys: VirtualDevice,
+    pointer: VirtualDevice,
+    pub pan_mode: PanMode,
+    panning: bool,
+    wheel_rem: i32,
     geo: Geometry,
     pen_tool: u8,
     pen_buttons: u8,
@@ -127,7 +142,26 @@ impl Injector {
             .with_keys(&all_keys)?
             .build()?;
 
-        Ok(Injector { pen, touch, keys, geo, pen_tool: 0, pen_buttons: 0, slots: HashMap::new(), next_tracking_id: 1 })
+        let mut ptr_keys = AttributeSet::<KeyCode>::new();
+        for k in [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE] {
+            ptr_keys.insert(k);
+        }
+        let mut rel = AttributeSet::<Rel>::new();
+        for r in [Rel::REL_WHEEL, Rel::REL_HWHEEL, Rel::REL_WHEEL_HI_RES, Rel::REL_HWHEEL_HI_RES] {
+            rel.insert(r);
+        }
+        // Absolute pointer (like a VM "tablet" mouse): udev classifies it as a mouse
+        // with absolute motion, which compositors map to an output.
+        let pointer = VirtualDevice::builder()?
+            .name(POINTER_NAME)
+            .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_POINTER, 1))
+            .with_keys(&ptr_keys)?
+            .with_relative_axes(&rel)?
+            .with_absolute_axis(&abs(Abs::ABS_X, 0, xmax, rx))?
+            .with_absolute_axis(&abs(Abs::ABS_Y, 0, ymax, ry))?
+            .build()?;
+
+        Ok(Injector { pen, touch, keys, pointer, pan_mode: PanMode::Middle, panning: false, wheel_rem: 0, geo, pen_tool: 0, pen_buttons: 0, slots: HashMap::new(), next_tracking_id: 1 })
     }
 
     fn xy(&self, x: f32, y: f32) -> (i32, i32) {
@@ -250,6 +284,80 @@ impl Injector {
     pub fn key(&mut self, code: u32, pressed: bool) -> Result<()> {
         if (1..=248).contains(&code) {
             self.keys.emit(&[ev_key(KeyCode(code as u16), pressed)])?;
+        }
+        Ok(())
+    }
+}
+
+impl Injector {
+    fn move_to(&mut self, x: f32, y: f32) -> Result<()> {
+        let (x, y) = self.xy(x, y);
+        self.pointer.emit(&[ev_abs(Abs::ABS_X, x), ev_abs(Abs::ABS_Y, y)])?;
+        Ok(())
+    }
+
+    fn keys_down(&mut self, keys: &[u16], down: bool) -> Result<()> {
+        let evs: Vec<_> = if down {
+            keys.iter().map(|k| ev_key(KeyCode(*k), true)).collect()
+        } else {
+            keys.iter().rev().map(|k| ev_key(KeyCode(*k), false)).collect()
+        };
+        self.keys.emit(&evs)?;
+        Ok(())
+    }
+
+    /// Perform a recognised touch gesture.
+    pub fn gesture(&mut self, a: &crate::gestures::Action) -> Result<()> {
+        use crate::gestures::Action;
+        match *a {
+            Action::Click { x, y } => {
+                self.move_to(x, y)?;
+                self.pointer.emit(&[ev_key(KeyCode::BTN_LEFT, true)])?;
+                self.pointer.emit(&[ev_key(KeyCode::BTN_LEFT, false)])?;
+            }
+            Action::Combo(ref keys) => {
+                let keys = keys.clone();
+                self.keys_down(&keys, true)?;
+                self.keys_down(&keys, false)?;
+            }
+            Action::PanStart { x, y } => {
+                self.move_to(x, y)?;
+                match self.pan_mode {
+                    PanMode::Middle => self.pointer.emit(&[ev_key(KeyCode::BTN_MIDDLE, true)])?,
+                    PanMode::Space => {
+                        self.keys_down(&[KeyCode::KEY_SPACE.code()], true)?;
+                        self.pointer.emit(&[ev_key(KeyCode::BTN_LEFT, true)])?;
+                    }
+                }
+                self.panning = true;
+            }
+            Action::PanMove { x, y } => self.move_to(x, y)?,
+            Action::PanEnd => {
+                if self.panning {
+                    match self.pan_mode {
+                        PanMode::Middle => self.pointer.emit(&[ev_key(KeyCode::BTN_MIDDLE, false)])?,
+                        PanMode::Space => {
+                            self.pointer.emit(&[ev_key(KeyCode::BTN_LEFT, false)])?;
+                            self.keys_down(&[KeyCode::KEY_SPACE.code()], false)?;
+                        }
+                    }
+                    self.panning = false;
+                }
+            }
+            Action::Zoom { x, y, hi_res } => {
+                self.move_to(x, y)?;
+                self.keys_down(&[KeyCode::KEY_LEFTCTRL.code()], true)?;
+                // Legacy REL_WHEEL clicks for apps that ignore hi-res scrolling.
+                self.wheel_rem += hi_res;
+                let notches = self.wheel_rem / 120;
+                self.wheel_rem -= notches * 120;
+                let mut evs = vec![ev(EventType::RELATIVE, Rel::REL_WHEEL_HI_RES.0, hi_res)];
+                if notches != 0 {
+                    evs.push(ev(EventType::RELATIVE, Rel::REL_WHEEL.0, notches));
+                }
+                self.pointer.emit(&evs)?;
+                self.keys_down(&[KeyCode::KEY_LEFTCTRL.code()], false)?;
+            }
         }
         Ok(())
     }

@@ -5,7 +5,7 @@ use crate::encoder::{Encoder, Update};
 use crate::input::{self, Geometry, Injector};
 use crate::proto::{self, Buf, Configure, FrameAck, HelloDevice, Key, Pen, Touch, TileHeader, codec, msg};
 use crate::pyrowave;
-use crate::sway::VirtualOutput;
+use crate::compositor::{self, OutputSpec, VirtualOutput};
 use crate::transport::Link;
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
@@ -32,6 +32,10 @@ pub struct Options {
     pub chroma444: bool,
     pub no_input: bool,
     pub max_in_flight: u32,
+    /// Recognise gestures (true) or pass raw multitouch through (false).
+    pub gestures: bool,
+    pub gesture_cfg: crate::gestures::Config,
+    pub pan_mode: input::PanMode,
 }
 
 type Writer = Arc<Mutex<BufWriter<Box<dyn Write + Send>>>>;
@@ -142,7 +146,10 @@ pub fn run(link: Link, opts: &Options) -> Result<()> {
         None
     } else {
         match Injector::new(geo) {
-            Ok(i) => Some(i),
+            Ok(mut i) => {
+                i.pan_mode = opts.pan_mode;
+                Some(i)
+            }
             Err(e) => {
                 warn!("input injection disabled: {e:#}");
                 None
@@ -151,8 +158,9 @@ pub fn run(link: Link, opts: &Options) -> Result<()> {
     };
     let have_input = injector.is_some();
     let reader_shared = shared.clone();
+    let recognizer = opts.gestures.then(|| crate::gestures::Recognizer::new(opts.gesture_cfg.clone()));
     let reader_thread = std::thread::Builder::new().name("inkwire-rx".into()).spawn(move || {
-        let r = reader_loop(&mut reader, &reader_shared, injector);
+        let r = reader_loop(&mut reader, &reader_shared, injector, recognizer);
         reader_shared.closed.store(true, Ordering::SeqCst);
         reader_shared.ack_cv.notify_all();
         reader_shared.pong_cv.notify_all();
@@ -184,10 +192,12 @@ pub fn run(link: Link, opts: &Options) -> Result<()> {
     send(&writer, msg::CONFIGURE, 0, &cfg.encode())?;
 
     // ---- virtual output + capture
-    let vout = VirtualOutput::create(width, height, refresh_mhz, opts.scale, opts.position, opts.output.as_deref())?;
+    let kind = compositor::detect()?;
+    let spec = OutputSpec { width, height, refresh_mhz, scale: opts.scale, position: opts.position };
+    let vout = VirtualOutput::create(kind, &spec, opts.output.as_deref())?;
     if have_input {
-        for (p, n) in [(input::PRODUCT_PEN, input::PEN_NAME), (input::PRODUCT_TOUCH, input::TOUCH_NAME)] {
-            if let Err(e) = vout.map_input(&input::sway_identifier(p, n)) {
+        for (p, n) in [(input::PRODUCT_PEN, input::PEN_NAME), (input::PRODUCT_TOUCH, input::TOUCH_NAME), (input::PRODUCT_POINTER, input::POINTER_NAME)] {
+            if let Err(e) = vout.map_input(&input::sway_identifier(p, n), n) {
                 warn!("could not map {n} to {}: {e:#}", vout.name);
             }
         }
@@ -356,7 +366,22 @@ fn probe_throughput(w: &Writer, shared: &Shared) -> Result<f64> {
     Ok(TOTAL as f64 * 8.0 / dt)
 }
 
-fn reader_loop(r: &mut Box<dyn std::io::Read + Send>, shared: &Shared, mut inj: Option<Injector>) -> Result<()> {
+fn reader_loop(
+    r: &mut Box<dyn std::io::Read + Send>,
+    shared: &Shared,
+    mut inj: Option<Injector>,
+    mut gestures: Option<crate::gestures::Recognizer>,
+) -> Result<()> {
+    let mut pen_in_range = false;
+    let perform = |inj: &mut Option<Injector>, actions: Vec<crate::gestures::Action>| {
+        if let Some(i) = inj.as_mut() {
+            for a in &actions {
+                if let Err(e) = i.gesture(a) {
+                    warn!("gesture inject: {e:#}");
+                }
+            }
+        }
+    };
     loop {
         let m = match proto::read_msg(r) {
             Ok(m) => m,
@@ -375,19 +400,29 @@ fn reader_loop(r: &mut Box<dyn std::io::Read + Send>, shared: &Shared, mut inj: 
             }
             msg::PEN => {
                 let p = Pen::decode(&m.payload)?;
-                if let Some(i) = inj.as_mut() {
-                    if let Err(e) = i.pen(&p) {
+                let in_range = p.buttons & proto::pen::IN_RANGE != 0;
+                if in_range && !pen_in_range
+                    && let Some(g) = gestures.as_mut() {
+                        perform(&mut inj, g.pen_in_range());
+                    }
+                pen_in_range = in_range;
+                if let Some(i) = inj.as_mut()
+                    && let Err(e) = i.pen(&p) {
                         warn!("pen inject: {e:#}");
                     }
-                }
             }
             msg::TOUCH => {
                 let t = Touch::decode(&m.payload)?;
-                if let Some(i) = inj.as_mut() {
-                    if let Err(e) = i.touch(&t) {
+                if let Some(g) = gestures.as_mut() {
+                    // Palm rejection: no touch gestures while the pen is near the screen.
+                    if !pen_in_range {
+                        let actions = g.feed(&t);
+                        perform(&mut inj, actions);
+                    }
+                } else if let Some(i) = inj.as_mut()
+                    && let Err(e) = i.touch(&t) {
                         warn!("touch inject: {e:#}");
                     }
-                }
             }
             msg::KEY => {
                 let k = Key::decode(&m.payload)?;

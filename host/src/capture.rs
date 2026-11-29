@@ -362,11 +362,10 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 
 impl Dispatch<wl_output::WlOutput, ()> for State {
     fn event(state: &mut Self, proxy: &wl_output::WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_output::Event::Name { name } = event {
-            if let Some(o) = state.outputs.iter_mut().find(|o| &o.output == proxy) {
+        if let wl_output::Event::Name { name } = event
+            && let Some(o) = state.outputs.iter_mut().find(|o| &o.output == proxy) {
                 o.name = Some(name);
             }
-        }
     }
 }
 
