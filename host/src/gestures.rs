@@ -86,18 +86,6 @@ impl Recognizer {
         }
     }
 
-    /// The pen came into range: drop any touch gesture in progress.
-    pub fn pen_in_range(&mut self) -> Vec<Action> {
-        let mut out = vec![];
-        if self.phase == Phase::Pan {
-            out.push(Action::PanEnd);
-        }
-        if !self.touches.is_empty() {
-            self.phase = Phase::Swallow;
-        }
-        out
-    }
-
     pub fn feed(&mut self, t: &Touch) -> Vec<Action> {
         let mut out = vec![];
         let mut lifted_any = false;
@@ -108,11 +96,14 @@ impl Recognizer {
                     e.1 = (c.x, c.y);
                 }
                 TOUCH_CANCELLED => {
-                    self.touches.remove(&c.id);
-                    if self.phase == Phase::Pan {
-                        out.push(Action::PanEnd);
+                    // A contact the tablet rejected as a palm. One we never saw
+                    // down (rejected from the start) is ignored.
+                    if self.touches.remove(&c.id).is_some() {
+                        if self.phase == Phase::Pan {
+                            out.push(Action::PanEnd);
+                        }
+                        self.phase = Phase::Swallow;
                     }
-                    self.phase = Phase::Swallow;
                 }
                 _ => {
                     self.touches.remove(&c.id);

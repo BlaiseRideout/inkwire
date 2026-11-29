@@ -493,6 +493,16 @@ Contact:
 | 12 | f32 | `pressure` 0..1 (1 if unknown) |
 | 16 | f32 | `major` — contact major axis, pixels (0 if unknown) |
 
+**Palm rejection is the device's job**, per contact, from its size and shape
+(`TOOL_TYPE_PALM`, touch major/minor, `FLAG_CANCELED`), not from pen
+proximity, so fingers keep working between strokes and a palm left on the
+screen after the pen lifts stays rejected. A contact judged a palm before it
+was ever sent is simply not sent (or sent only with `state = 2`, which the
+host ignores for an id it hasn't seen). A contact judged a palm after it was
+sent as down is sent once with `state = 2`; the host lifts it as a palm
+(`MT_TOOL_PALM`, so no click or gesture) and ignores that id until it is
+reused by a new down. The host does not filter touch by pen proximity.
+
 ### 7.2 `PEN`
 
 | Off | Type | Field |

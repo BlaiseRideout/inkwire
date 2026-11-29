@@ -867,7 +867,6 @@ fn reader_loop(
     inj: &Mutex<Option<Injector>>,
     mut gestures: Option<crate::gestures::Recognizer>,
 ) -> Result<()> {
-    let mut pen_in_range = false;
     let perform = |inj: &Mutex<Option<Injector>>, actions: Vec<crate::gestures::Action>| {
         if let Some(i) = inj.lock().unwrap().as_mut() {
             for a in &actions {
@@ -914,19 +913,6 @@ fn reader_loop(
             msg::PEN => {
                 let p = Pen::decode(&m.payload)?;
                 let t_dev = p.time_us;
-                let in_range = p.buttons & proto::pen::IN_RANGE != 0;
-                // Palm rejection: the pen coming near the screen cancels any
-                // touches (as palms) and touch is ignored until it leaves.
-                if in_range && !pen_in_range {
-                    if let Some(g) = gestures.as_mut() {
-                        perform(inj, g.pen_in_range());
-                    } else if let Some(i) = inj.lock().unwrap().as_mut()
-                        && let Err(e) = i.cancel_touches()
-                    {
-                        warn!("touch cancel: {e:#}");
-                    }
-                }
-                pen_in_range = in_range;
                 if let Some(i) = inj.lock().unwrap().as_mut()
                     && let Err(e) = i.pen(&p) {
                         warn!("pen inject: {e:#}");
@@ -936,14 +922,14 @@ fn reader_loop(
             msg::TOUCH => {
                 let t = Touch::decode(&m.payload)?;
                 let t_dev = t.time_us;
+                // Palm rejection is the tablet's: it classifies each contact by
+                // size and shape and sends palms as cancelled (or not at all).
+                // Pen proximity is deliberately not used, so touch keeps working
+                // between strokes (draw, pan/zoom, draw).
                 if let Some(g) = gestures.as_mut() {
-                    // Palm rejection: no touch gestures while the pen is near the screen.
-                    if !pen_in_range {
-                        let actions = g.feed(&t);
-                        perform(inj, actions);
-                    }
-                } else if !pen_in_range
-                    && let Some(i) = inj.lock().unwrap().as_mut()
+                    let actions = g.feed(&t);
+                    perform(inj, actions);
+                } else if let Some(i) = inj.lock().unwrap().as_mut()
                     && let Err(e) = i.touch(&t) {
                         warn!("touch inject: {e:#}");
                     }
