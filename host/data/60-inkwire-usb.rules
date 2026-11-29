@@ -1,0 +1,11 @@
+# Inkwire: let the logged-in user (seat-local "uaccess", like a webcam) switch
+# an Android tablet into USB accessory mode and stream to it there.
+# Installed by `install.sh --usb`.
+
+# Android Open Accessory mode (Google 18d1:2d00-2d05)
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="18d1", ATTR{idProduct}=="2d0[0-5]", TAG+="uaccess"
+
+# Android devices in their normal mode, recognised by an adb (ff/42/01) or
+# MTP/PTP (06/01/01) interface, so the host can send the switch request
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:060101:*", TAG+="uaccess"

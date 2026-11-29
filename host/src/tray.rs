@@ -17,6 +17,7 @@ struct Tray {
     autostart: bool,
     prefer_quality: bool,
     stats: Vec<String>,
+    usb_candidates: Vec<crate::aoa::Candidate>,
 }
 
 impl ksni::Tray for Tray {
@@ -58,6 +59,17 @@ impl ksni::Tray for Tray {
                         .iter()
                         .map(|l| StandardItem { label: l.clone(), enabled: false, ..Default::default() }.into())
                         .collect(),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        for c in &self.usb_candidates {
+            let serial = c.serial.clone();
+            items.push(
+                StandardItem {
+                    label: format!("Use {} over USB (accessory mode)", c.name),
+                    activate: Box::new(move |t: &mut Self| t.ctl.pair_aoa(&serial)),
                     ..Default::default()
                 }
                 .into(),
@@ -162,7 +174,7 @@ impl Tray {
 pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
     // assume_sni_available: keep the item exported even if no tray host
     // (e.g. Waybar) is running yet, so it shows up when one starts.
-    let handle = Tray { ctl: ctl.clone(), status: Default::default(), idle: false, autostart: crate::autostart::is_enabled(), prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst), stats: Vec::new() }
+    let handle = Tray { ctl: ctl.clone(), status: Default::default(), idle: false, autostart: crate::autostart::is_enabled(), prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst), stats: Vec::new(), usb_candidates: Vec::new() }
         .assume_sni_available(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("starting tray icon: {e}"))?;
@@ -173,12 +185,14 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
             let autostart = crate::autostart::is_enabled();
             let prefer_quality = ctl.prefer_quality.load(Ordering::SeqCst);
             let stats = ctl.stats.lock().unwrap().clone();
+            let usb_candidates = ctl.aoa_candidates.lock().unwrap().clone();
             if handle.update(|t| {
                 t.status = status;
                 t.idle = idle;
                 t.autostart = autostart;
                 t.prefer_quality = prefer_quality;
                 t.stats = stats;
+                t.usb_candidates = usb_candidates;
             })
             .is_none()
             {

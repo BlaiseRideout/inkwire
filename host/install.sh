@@ -4,6 +4,7 @@
 #   ./install.sh                 build, install to ~/.local, add the menu entry
 #   ./install.sh --autostart     ...and launch at login
 #   ./install.sh --uinput        ...and give your user access to /dev/uinput (sudo)
+#   ./install.sh --usb           ...and let it use tablets in USB accessory mode (sudo)
 #   ./install.sh --prefix /usr/local   (needs write access there)
 #   ./install.sh --uninstall
 set -euo pipefail
@@ -11,6 +12,7 @@ set -euo pipefail
 prefix="${PREFIX:-$HOME/.local}"
 autostart=""
 uinput=0
+usb=0
 uninstall=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -19,8 +21,9 @@ while [ $# -gt 0 ]; do
         --autostart) autostart=on; shift ;;
         --no-autostart) autostart=off; shift ;;
         --uinput) uinput=1; shift ;;
+        --usb) usb=1; shift ;;
         --uninstall) uninstall=1; shift ;;
-        -h|--help) sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -62,6 +65,14 @@ if [ "$uinput" = 1 ]; then
     echo "Gave $USER access to /dev/uinput. Log out and back in for it to apply."
 elif [ ! -w /dev/uinput ]; then
     echo "Note: you can't write /dev/uinput yet, so pen and touch won't work. Run: $0 --uinput"
+fi
+
+if [ "$usb" = 1 ]; then
+    sudo install -Dm644 data/60-inkwire-usb.rules /etc/udev/rules.d/60-inkwire-usb.rules
+    sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb
+    echo "Installed the USB accessory udev rule. Replug the tablet."
+elif [ ! -e /etc/udev/rules.d/60-inkwire-usb.rules ]; then
+    echo "Note: for USB accessory mode (faster, no USB debugging needed), run: $0 --usb"
 fi
 
 command -v adb >/dev/null || echo "Note: adb not found. Install android-tools (adb) to connect over USB."

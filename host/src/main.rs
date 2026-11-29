@@ -12,7 +12,13 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Via {
+    /// USB accessory (AOA) if a paired tablet is plugged in, else adb, else Wi-Fi.
+    Auto,
+    /// USB accessory mode only (then Wi-Fi as a fallback).
+    Aoa,
+    /// adb only (then Wi-Fi as a fallback).
     Adb,
+    /// Wi-Fi / TCP only.
     Tcp,
 }
 
@@ -21,7 +27,7 @@ enum Via {
 #[command(version)]
 struct Args {
     /// Transport to the tablet.
-    #[arg(long, value_enum, default_value = "adb")]
+    #[arg(long, value_enum, default_value = "auto")]
     via: Via,
     /// adb device serial (when several are connected).
     #[arg(long)]
@@ -173,6 +179,10 @@ fn main() -> Result<()> {
         None => inkwire_host::settings::prefer_quality().unwrap_or(false),
     };
     ctl.prefer_quality.store(prefer_quality, Ordering::SeqCst);
+    *ctl.aoa_paired.lock().unwrap() = inkwire_host::settings::aoa_paired();
+    if !matches!(a.via, Via::Adb | Via::Tcp) {
+        watch_usb_candidates(ctl.clone());
+    }
     info!("prefer {}", if prefer_quality { "quality" } else { "responsiveness" });
     {
         let ctl = ctl.clone();
@@ -233,12 +243,22 @@ fn main() -> Result<()> {
             continue;
         }
 
-        // USB first; fall back to Wi-Fi addresses the tablet told us about.
+        // USB first (accessory mode, then adb); fall back to Wi-Fi addresses
+        // the tablet told us about.
+        let paired = paired_serials(&ctl, a.serial.as_deref());
+        let wifi_fallback = |e: anyhow::Error| if wifi.is_empty() { Err(e) } else { transport::connect_any_tcp(&wifi) };
         let link = match a.via {
-            Via::Adb => transport::connect_adb(a.serial.as_deref(), a.port).or_else(|e| {
-                if wifi.is_empty() { Err(e) } else { transport::connect_any_tcp(&wifi) }
-            }),
-            Via::Tcp => transport::connect_any_tcp(if wifi.is_empty() { &[] } else { &wifi }),
+            Via::Auto => {
+                let aoa = if inkwire_host::aoa::available(&paired) {
+                    inkwire_host::aoa::connect(&paired).inspect_err(|e| warn_once(&format!("USB accessory: {e:#}")))
+                } else {
+                    Err(anyhow::anyhow!("no tablet in accessory mode"))
+                };
+                aoa.or_else(|_| transport::connect_adb(a.serial.as_deref(), a.port)).or_else(wifi_fallback)
+            }
+            Via::Aoa => inkwire_host::aoa::connect(&paired).or_else(wifi_fallback),
+            Via::Adb => transport::connect_adb(a.serial.as_deref(), a.port).or_else(wifi_fallback),
+            Via::Tcp => transport::connect_any_tcp(&wifi),
         };
         let link = match link {
             Ok(l) => l,
@@ -255,12 +275,24 @@ fn main() -> Result<()> {
             }
         };
         waiting_logged = false;
+        // Upgrades while connected: Wi-Fi → USB (accessory or adb), adb → accessory.
+        let via = a.via;
+        let serial = a.serial.clone();
+        let ctl2 = ctl.clone();
+        let better_link = move |kind: &str| -> bool {
+            let paired = paired_serials(&ctl2, serial.as_deref());
+            let aoa = !matches!(via, Via::Adb) && inkwire_host::aoa::available(&paired);
+            match kind {
+                "tcp" => aoa || (!matches!(via, Via::Aoa) && transport::usb_available(serial.as_deref())),
+                "adb" => aoa,
+                _ => false,
+            }
+        };
         let args = session::SessionArgs {
             opts: &opts,
             ctl: &ctl,
             session_id,
-            usb_serial: a.serial.clone(),
-            watch_usb: matches!(a.via, Via::Adb),
+            better_link: if matches!(a.via, Via::Tcp) { None } else { Some(&better_link) },
         };
         let r = session::run(link, &args, &mut desk, old.take(), &mut wifi);
         let mut upgrading = false;
@@ -316,6 +348,41 @@ fn main() -> Result<()> {
 
 const RECONNECT_MS: u64 = inkwire_host::proto::RECONNECT_GRACE_MS;
 const RECONNECT_SLEEP_MS: u64 = inkwire_host::proto::SLEEP_GRACE_MS;
+
+/// Log a warning unless it's the same as the previous one (connection
+/// attempts repeat every second).
+fn warn_once(msg: &str) {
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let mut last = LAST.lock().unwrap();
+    if *last != msg {
+        warn!("{msg}");
+        *last = msg.to_string();
+    }
+}
+
+/// Tablets that may be switched to accessory mode: paired in the tray (or
+/// host.conf), plus `--serial` if given.
+fn paired_serials(ctl: &Control, serial: Option<&str>) -> Vec<String> {
+    let mut v = ctl.aoa_paired.lock().unwrap().clone();
+    v.extend(serial.map(String::from));
+    v
+}
+
+/// Keep the tray's list of Android devices that could be paired for
+/// accessory mode up to date (every 2 s), and save new pairings.
+fn watch_usb_candidates(ctl: Arc<Control>) {
+    std::thread::Builder::new()
+        .name("inkwire-usb".into())
+        .spawn(move || {
+            loop {
+                let paired = ctl.aoa_paired.lock().unwrap().clone();
+                let c: Vec<_> = inkwire_host::aoa::candidates().into_iter().filter(|c| !paired.contains(&c.serial)).collect();
+                *ctl.aoa_candidates.lock().unwrap() = c;
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        })
+        .ok();
+}
 
 fn new_session_id() -> [u8; 16] {
     use std::io::Read;

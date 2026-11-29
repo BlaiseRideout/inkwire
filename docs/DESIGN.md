@@ -62,6 +62,7 @@ tablet's port is the bottleneck. So we compress, but differently from h264:
 | `input.rs` | Virtual pen (pressure, tilt, hover distance, eraser, 3 barrel buttons), multitouch, absolute pointer, keyboard | `evdev` (uinput) |
 | `gestures.rs` | 2-finger tap undo, 3-finger tap redo, pinch zoom (Ctrl+wheel), 1-finger drag pan (middle-drag or Space+drag), tap click; palm cancel and pen proximity suppress touch | — |
 | `session.rs` | Handshake, throughput probe, flow control, clock sync, reader thread | — |
+| `aoa.rs` | USB accessory (AOA) link: switch, bulk stream | `nusb` (pure Rust) |
 | `transport.rs` | adb / TCP links | adb server socket protocol (`host:transport-usb`, `tcp:P`); `adb start-server` only if the server isn't running |
 | `bin/inkwire-sim.rs` | Fake tablet for testing without Android | `png` |
 
@@ -78,10 +79,9 @@ Mali), AOA/adb/Wi-Fi transports. See `android/README.md`.
 
 ## Next steps
 
-1. AOA transport on the host (libusb via `rusb`), so no adb is needed.
-2. Zero-copy capture: dmabuf from the compositor imported straight into
+1. Zero-copy capture: dmabuf from the compositor imported straight into
    PyroWave's Vulkan encoder (`pyrowave_encoder_encode_gpu_scaled`), instead
    of shm + CPU colour conversion.
-3. Wi-Fi aux link for refinement, and Wi-Fi-only mode with mDNS discovery.
-4. Small GTK4 tray/settings app (gestures, pan mode, refresh, link choice).
-5. Measure real glass-to-glass latency on the MovinkPad and tune budgets.
+2. Wi-Fi aux link for refinement, and Wi-Fi-only mode with mDNS discovery.
+3. Small GTK4 settings window (gestures, pan mode, refresh, link choice).
+4. Measure real glass-to-glass latency on the MovinkPad and tune budgets.

@@ -73,6 +73,11 @@ pub struct Control {
     pub status: Mutex<Status>,
     /// Debug stats lines for the tray, refreshed every second while connected.
     pub stats: Mutex<Vec<String>>,
+    /// Android devices on USB that could be used in accessory mode but
+    /// aren't paired yet (offered in the tray).
+    pub aoa_candidates: Mutex<Vec<crate::aoa::Candidate>>,
+    /// USB serials the user chose to use in accessory mode.
+    pub aoa_paired: Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -84,6 +89,16 @@ pub struct Status {
 }
 
 impl Control {
+    /// Pair a tablet for accessory mode (from the tray) and save it.
+    pub fn pair_aoa(&self, serial: &str) {
+        let mut p = self.aoa_paired.lock().unwrap();
+        if !p.iter().any(|s| s == serial) {
+            p.push(serial.to_string());
+            crate::settings::set_aoa_paired(&p);
+        }
+        self.aoa_candidates.lock().unwrap().retain(|c| c.serial != serial);
+    }
+
     /// Change the preset from the desktop (tray): save it and tell the tablet.
     pub fn set_prefer_quality(&self, q: bool) {
         self.prefer_quality.store(q, Ordering::SeqCst);
@@ -219,9 +234,9 @@ pub struct SessionArgs<'a> {
     pub opts: &'a Options,
     pub ctl: &'a Control,
     pub session_id: [u8; 16],
-    /// adb serial, and whether to check for a USB upgrade while on Wi-Fi.
-    pub usb_serial: Option<String>,
-    pub watch_usb: bool,
+    /// Every 2 s: given the current link kind ("aoa", "adb", "tcp"), is a
+    /// better link available now (e.g. the tablet was plugged back in)?
+    pub better_link: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
 }
 
 /// Run one connection. `desk` is reused if it matches the negotiated mode.
@@ -399,10 +414,12 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
             a.ctl.suspend_handled.store(true, Ordering::SeqCst);
             break End::Suspended;
         }
-        if a.watch_usb && !is_usb && usb_check.elapsed() >= Duration::from_secs(2) {
+        if let Some(better) = a.better_link
+            && usb_check.elapsed() >= Duration::from_secs(2)
+        {
             usb_check = Instant::now();
-            if crate::transport::usb_available(a.usb_serial.as_deref()) {
-                info!("tablet is on USB again; upgrading the link");
+            if better(kind) {
+                info!("a faster link to the tablet is available; switching to it");
                 // Keep this stream open until the USB handshake succeeds.
                 let old = OldLink { writer: writer.clone(), shutdown: Box::new({ let s = shutdown.clone(); move || s() }) };
                 shared.closed.store(true, Ordering::SeqCst);

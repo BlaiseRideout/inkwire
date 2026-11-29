@@ -36,6 +36,15 @@ fn set(key: &str, value: &str) {
     }
 }
 
+/// USB serials of tablets the user chose to use in accessory mode (AOA).
+pub fn aoa_paired() -> Vec<String> {
+    get("aoa_paired").map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default()
+}
+
+pub fn set_aoa_paired(serials: &[String]) {
+    set("aoa_paired", &serials.join(","));
+}
+
 /// "Prefer quality" (true) or "prefer responsiveness" (false), if saved.
 pub fn prefer_quality() -> Option<bool> {
     match get("prefer")?.as_str() {

@@ -82,6 +82,23 @@ workspaces (`hl.workspace_rule({ workspace = "9", monitor = "INKWIRE-1" })`).
 Rules the host sets are applied again after every config reload. The pen, touch and
 pointer devices are mapped to it automatically.
 
+## USB: accessory mode or adb
+
+By default (`--via auto`) the host uses, in order:
+
+1. **USB accessory mode (AOA)**: no USB debugging needed, less overhead than
+   adb. Needs `./install.sh --usb` (a udev rule) once. When you plug in an
+   Android device, the tray offers **Use <tablet> over USB**; pick it once and
+   that tablet is switched to accessory mode whenever it's plugged in (saved
+   in `~/.config/inkwire/host.conf`, or pass `--serial`). The first time,
+   Android asks whether to open Inkwire for this accessory: tick *always*.
+   While Inkwire uses it, the tablet's file transfer (MTP) is unavailable.
+2. **adb** (`adb` installed, USB debugging on).
+3. **Wi-Fi**, at the addresses the tablet announced.
+
+It moves up this list by itself when it can (replugging, pairing). `--via
+aoa|adb|tcp` limits it to one (plus Wi-Fi as the fallback).
+
 ## Disconnects, sleep and ending a session
 
 - **Tray icon** (StatusNotifierItem: Waybar's `tray` module, KDE, GNOME with

@@ -1,3 +1,4 @@
+pub mod aoa;
 pub mod autostart;
 pub mod capture;
 pub mod compositor;
