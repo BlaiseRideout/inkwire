@@ -19,9 +19,10 @@ somewhere else.
 **Launch at login** can also be switched from the tray menu or with
 `inkwire-host --autostart on|off`. It writes `~/.config/autostart/inkwire.desktop`
 (run by KDE, GNOME, and Hyprland/Sway configs that run `dex -a`, uwsm or
-systemd's xdg-autostart). If your `hyprland.conf` (or a file it `source`s)
-runs none of those, it also adds one `exec-once = …  # inkwire-autostart` line
-to it (editing through a symlink if your config lives in a dotfiles repo) and
+systemd's xdg-autostart). If your Hyprland config runs none of those, it also
+adds one marked startup line to it: `hl.on("hyprland.start", …)  -- inkwire-autostart`
+in `hyprland.lua` (Hyprland 0.55+), or `exec-once = …` in `hyprland.conf` on
+older versions (editing through a symlink if your config lives in a dotfiles repo) and
 removes it when turned off. Only one
 `inkwire-host` runs at a time, so starting it twice is harmless. At login it
 waits quietly in the tray until the tablet connects.
@@ -73,9 +74,10 @@ inkwire-host --help
 The virtual monitor appears to the right of your other monitors (`--position X,Y`
 to change) and is removed when the host exits.
 
-Hyprland: the monitor is `INKWIRE-1`; you can add rules for it in
-`hyprland.conf` (e.g. `workspace = 9, monitor:INKWIRE-1`). The pen, touch and
-pointer devices are mapped to it automatically (`device[inkwire-pen]:output`).
+Hyprland: the monitor is `INKWIRE-1`; you can add rules for it in your config
+(e.g. `hl.workspace_rule({ workspace = "9", monitor = "INKWIRE-1" })` in
+`hyprland.lua`). The pen, touch and
+pointer devices are mapped to it automatically.
 
 ## Disconnects, sleep and ending a session
 
