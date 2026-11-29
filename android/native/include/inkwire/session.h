@@ -1,0 +1,218 @@
+#pragma once
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "inkwire/compositor.h"
+#include "inkwire/stream_io.h"
+
+namespace inkwire {
+
+class PyroWaveStage;
+
+struct DeviceInfo {
+    uint32_t panel_width = 0, panel_height = 0;
+    uint32_t physical_width_um = 0, physical_height_um = 0;
+    uint32_t input_caps = 0;
+    uint16_t max_touch_points = 10;
+    uint16_t pen_max_tilt_deg = 0;
+    uint32_t max_rx_kbps = 0;
+    std::vector<uint32_t> refresh_mhz;
+    std::string name, app_version;
+    bool wifi_assist = false;  // accept AUX_OFFER and open the Wi-Fi refine link
+    // End the session if the primary link is silent this long. The host PINGs
+    // once a second, so silence means the cable, Wi-Fi or host is gone.
+    int idle_timeout_ms = 3000;
+    // "ip:port,..." where the host can reach us over Wi-Fi (empty if disabled).
+    std::string wifi_addrs;
+    // 0 = prefer responsiveness, 1 = prefer quality (drop refresh before going lossy).
+    uint8_t preset = 0;
+    // How this stream reached us ("USB (accessory)", "Wi-Fi 192.168.1.5"), for the stats overlay.
+    std::string link_name;
+};
+
+// One second of measurements for the debug overlay (and the host via STATS).
+// Rates are per second over the last completed window. -1 means unknown.
+struct DebugStats {
+    bool valid = false;
+    std::string link;
+    bool aux_connected = false;
+    float window_s = 0;
+    float fps_received = 0, fps_presented = 0, refresh_hz = 0;
+    float decode_mean_ms = 0, decode_max_ms = 0;
+    // Host capture to present on the tablet (needs HOST_STATS clock offset).
+    float latency_mean_ms = -1, latency_max_ms = -1;
+    // First byte of the frame received to present, measured on the tablet alone.
+    float receive_to_present_ms = 0;
+    float primary_rx_mbps = 0, aux_rx_mbps = 0;
+    // Updates by kind: bitrate and share of updated pixels.
+    float lossless_mbps = 0, lossless_ratio = 0, lossless_share = 0;
+    float pyrowave_mbps = 0, pyrowave_share = 0;
+    float refine_mbps = 0, refines_per_s = 0;
+    // From HOST_STATS.
+    bool host_valid = false;
+    float budget_primary_mbps = 0, budget_aux_mbps = 0, rtt_ms = 0;
+    float host_capture_fps = 0, host_skipped_fps = 0, encode_ms = 0, input_ms = -1;
+    float host_tx_primary_mbps = 0, host_tx_aux_mbps = 0;
+    float host_compressed_fps = 0, host_refresh_hz = 0;
+};
+
+// Multi-line text for the overlay.
+std::string format_debug_stats(const DebugStats &s);
+
+struct SessionCallbacks {
+    // CONFIGURE arrived: the app should switch the panel to refresh_mhz.
+    std::function<void(uint32_t w, uint32_t h, uint32_t refresh_mhz)> on_configure;
+    // Human-readable status for the UI ("connected to <host>", "disconnected").
+    std::function<void(const std::string &)> on_status;
+    // SET_REFRESH: the host wants a different panel refresh rate (live, no reset).
+    std::function<void(uint32_t refresh_mhz)> on_refresh;
+    // PREFERENCES from the host (tray toggle): keep the tablet menu in sync.
+    std::function<void(uint8_t preset)> on_preset;
+    // The session is over. kind is an EndKind; message is for the UI.
+    std::function<void(int kind, const std::string &message)> on_ended;
+};
+
+// How a session ended (PROTOCOL.md §1.1). LOST means the link went away
+// without BYE: the host keeps the monitor and reconnects, so the device keeps
+// the last frame on screen (dimmed) and waits.
+enum EndKind {
+    END_LOST = 0,
+    END_ENDED = 1,         // BYE from either side: intentional end
+    END_HOST_SUSPEND = 4,  // host going to sleep; it reconnects after resume
+    END_REPLACED = 5,      // a newer session took over
+};
+
+// Protocol engine for one host session (PROTOCOL.md v0.1). The primary link's
+// receive thread decodes and presents frames directly, with no hand-off to
+// another thread, which keeps the receive-to-present path short.
+class Session {
+public:
+    Session(VkContext *ctx, DeviceInfo info, SessionCallbacks cb);
+    ~Session();
+
+    // Blocking: runs the primary link on fd until it closes. Does not close fd.
+    void run_primary(int fd);
+    // Asks the session to stop; unblocks the receive threads.
+    void stop();
+    // Sends BYE (PROTOCOL.md §6) and stops. reason: INKW_BYE_*.
+    void end(uint32_t reason, const std::string &message);
+    // Why the session ended, for the UI.
+    std::string end_reason() const;
+    int end_kind() const;
+    // HELLO_HOST session_id (all zero until received). Equal ids across streams
+    // mean the same desktop session reconnected (PROTOCOL.md §1.1).
+    std::array<uint8_t, 16> host_session_id() const;
+
+    // Surface lifecycle (UI thread). Target may be null while there is no surface.
+    void set_target(PresentTarget *target);
+    // Present the current canvas again (e.g. after surface recreation).
+    void redraw();
+
+    // Sends an input or device message (payload in wire layout) on the primary link.
+    bool send(uint16_t type, const void *payload, uint32_t len);
+    bool connected() const { return writer_ != nullptr; }
+    // The panel is now running at mhz (after SET_REFRESH or any mode change):
+    // reported to the host in STATS right away and in later STATS.
+    void report_refresh(uint32_t mhz);
+    // User changed the quality/responsiveness preset on the tablet.
+    void set_preset(uint8_t preset);
+    // Tells the host the user changed the tablet's refresh setting (DISPLAY_MODES,
+    // [0] = native target). The host answers with SET_REFRESH.
+    void set_display_modes(const std::vector<uint32_t> &refresh_mhz);
+
+    // Latest completed one-second window (any thread).
+    DebugStats debug_stats() const;
+
+    // Test hooks.
+    Compositor *compositor() { return compositor_.get(); }
+    uint64_t frames_presented() const { return frames_presented_; }
+    uint64_t refines_applied() const { return refines_applied_; }
+    uint64_t refines_dropped() const { return refines_dropped_; }
+    // Runs an aux link (normally started internally from AUX_OFFER).
+    void run_aux(int fd, const uint8_t token[16]);
+
+private:
+    struct PendingRefine {
+        uint32_t base_frame_id, config_id;
+        uint32_t x, y, w, h;
+        std::vector<uint8_t> rgbx;
+    };
+
+    bool handshake();
+    bool handle_configure(const uint8_t *p, uint32_t len);
+    bool read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16_t flags);
+    void mark_cells(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t frame_id);
+    bool cells_older_or_equal(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t base) const;
+    void drain_refines(Compositor::Slot *slot);  // frame_mu_ held
+    bool commit(Compositor::Slot *slot, uint64_t *present_ns);
+    void start_aux(const uint8_t *p, uint32_t len);
+    void maybe_send_stats();
+
+    VkContext *ctx_;
+    DeviceInfo info_;
+    SessionCallbacks cb_;
+    std::unique_ptr<Compositor> compositor_;
+    std::unique_ptr<PyroWaveStage> pyrowave_;
+    std::unique_ptr<FdWriter> writer_;
+    std::mutex target_mu_;
+    PresentTarget *target_ = nullptr;
+
+    // Current configuration.
+    std::atomic<uint32_t> config_id_{0};
+    uint32_t width_ = 0, height_ = 0, refresh_mhz_ = 0, tile_size_ = 64;
+    bool configured_ = false;
+
+    // Per-cell frame id of the last primary update (REFINE staleness, §8).
+    std::mutex frame_mu_;
+    uint32_t cells_x_ = 0, cells_y_ = 0;
+    std::vector<uint32_t> cell_frame_;
+    std::deque<PendingRefine> refines_;
+    uint64_t last_present_ns_ = 0;
+
+    std::atomic<bool> stop_{false};
+    int wake_fd_ = -1;  // eventfd signalled by stop()
+    mutable std::mutex reason_mu_;
+    std::string end_reason_;
+    void set_end_reason(const std::string &r, int kind);
+    int end_kind_ = END_LOST;
+    std::array<uint8_t, 16> host_session_id_{};
+    std::vector<int> fds_;
+    std::mutex fds_mu_;
+    std::vector<std::thread *> aux_threads_;
+
+    std::atomic<uint32_t> actual_refresh_mhz_{0};
+    std::atomic<uint8_t> preset_{0};
+    void handle_set_refresh(const uint8_t *p, uint32_t len);
+    std::atomic<uint64_t> frames_presented_{0}, refines_applied_{0}, refines_dropped_{0};
+    // Stats window, owned by the primary thread; aux counters are cumulative atomics.
+    struct Window {
+        uint64_t t0 = 0, rx0 = 0, aux_rx0 = 0, refine_bytes0 = 0, refine_px0 = 0, refines0 = 0;
+        uint32_t frames_rx = 0, frames_presented = 0;
+        uint64_t decode_sum = 0;
+        uint32_t decode_max = 0;
+        uint64_t lat_sum = 0, local_sum = 0;
+        uint32_t lat_max = 0, lat_n = 0;
+        uint64_t lossless_bytes = 0, lossless_raw = 0, lossless_px = 0, pw_bytes = 0, pw_px = 0;
+    };
+    Window win_;
+    const FdReader *primary_reader_ = nullptr;
+    std::atomic<uint64_t> aux_rx_bytes_{0}, refine_bytes_{0}, refine_px_{0};
+    std::atomic<bool> aux_connected_{false};
+    // HOST_STATS (latest), clock offset device minus host in µs.
+    std::atomic<bool> have_offset_{false};
+    std::atomic<int64_t> clock_offset_us_{0};
+    void handle_host_stats(const uint8_t *p, uint32_t len);
+    mutable std::mutex dbg_mu_;
+    DebugStats dbg_;  // published snapshot
+    DebugStats host_part_;  // host fields, merged into each snapshot
+};
+
+}  // namespace inkwire

@@ -1,0 +1,54 @@
+name: android
+
+on:
+  push:
+    paths: ["android/**", "protocol/**", ".github/workflows/android.yml"]
+  pull_request:
+    paths: ["android/**", "protocol/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+jobs:
+  native-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Init Granite's own submodules (volk, Vulkan headers)
+        run: git -C android/third_party/granite submodule update --init third_party/volk third_party/khronos/vulkan-headers
+      - name: Install toolchain and lavapipe
+        run: sudo apt-get update && sudo apt-get install -y ninja-build mesa-vulkan-drivers libvulkan1
+      - name: Build (ASan + UBSan) with PyroWave
+        run: |
+          cmake -S android/native -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DINKWIRE_BUILD_TESTS=ON -DINKWIRE_WITH_PYROWAVE=ON \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined" -DCMAKE_C_FLAGS="-fsanitize=address,undefined"
+          cmake --build build
+      - name: Run tests on lavapipe
+        run: VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -1) ./build/inkwire_tests
+
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Init Granite's own submodules (volk, Vulkan headers)
+        run: git -C android/third_party/granite submodule update --init third_party/volk third_party/khronos/vulkan-headers
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      # The runner image ships the Android SDK; use its sdkmanager directly.
+      - name: Install NDK and CMake
+        run: |
+          SDKM=$(ls -d $ANDROID_HOME/cmdline-tools/*/bin | sort -V | tail -1)/sdkmanager
+          yes | $SDKM --licenses > /dev/null || true
+          $SDKM --install "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
+      - name: Build debug APK
+        working-directory: android
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inkwire-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk

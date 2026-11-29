@@ -1,0 +1,607 @@
+// Linux tests for the client core. Runs a fake host over a socketpair against
+// the real Session + Vulkan compositor (lavapipe in CI) and checks pixels.
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <lz4.h>
+#if INKWIRE_WITH_ZSTD
+#include <zstd.h>
+#endif
+
+#include "inkwire/log.h"
+#include "inkwire/session.h"
+#include "inkwire/stream_io.h"
+#include "inkwire/targets.h"
+#include "inkwire/tile_codec.h"
+#include "inkwire_proto.h"
+#if INKWIRE_WITH_PYROWAVE
+#include "pyrowave.h"
+#endif
+
+using namespace inkwire;
+
+static int g_failures = 0;
+#define CHECK(c)                                                              \
+    do {                                                                      \
+        if (!(c)) {                                                           \
+            std::fprintf(stderr, "CHECK failed %s:%d: %s\n", __FILE__, __LINE__, #c); \
+            g_failures++;                                                     \
+        }                                                                     \
+    } while (0)
+
+// ---------- helpers: a tiny host ----------
+struct FakeHost {
+    int fd;
+    FdWriter w;
+    FdReader r;
+    explicit FakeHost(int f) : fd(f), w(f), r(f, 4096) {}
+
+    bool read_msg(uint16_t &type, std::vector<uint8_t> &p) {
+        inkw_header h;
+        if (!r.read_exact(&h, sizeof(h))) return false;
+        p.resize(h.length);
+        type = h.type;
+        return r.read_exact(p.data(), h.length);
+    }
+    // Reads until a message of `want` arrives (other messages are skipped).
+    bool expect(uint16_t want, std::vector<uint8_t> &p) {
+        uint16_t t;
+        while (read_msg(t, p))
+            if (t == want) return true;
+        return false;
+    }
+    void hello_and_configure(uint32_t cfg, uint32_t w_, uint32_t h_) {
+        std::vector<uint8_t> hh(sizeof(inkw_hello_host));
+        inkw_hello_host h{};
+        std::memcpy(h.magic, INKW_MAGIC, 4);
+        h.proto_major = INKW_PROTO_MAJOR;
+        h.proto_minor = INKW_PROTO_MINOR;
+        std::memcpy(hh.data(), &h, sizeof(h));
+        const char *name = "testhost";
+        hh.push_back(uint8_t(std::strlen(name)));
+        hh.push_back(0);
+        hh.insert(hh.end(), name, name + std::strlen(name));
+        hh.push_back(0);
+        hh.push_back(0);
+        w.send(INKW_HELLO_HOST, hh.data(), uint32_t(hh.size()));
+        inkw_configure c{cfg, w_, h_, 90000, INKW_CODEC_TILE_RAW | INKW_CODEC_TILE_LZ4, 64, 0, 0, 300000};
+        w.send(INKW_CONFIGURE, &c, sizeof(c));
+    }
+    static std::vector<uint8_t> tile_msg(uint16_t x, uint16_t y, uint16_t tw, uint16_t th, uint8_t enc,
+                                         const std::vector<uint8_t> &rgb) {
+        std::vector<uint8_t> payload;
+        if (enc == INKW_ENC_RAW) {
+            payload = rgb;
+        } else if (enc == INKW_ENC_LZ4) {
+            payload.resize(LZ4_compressBound(int(rgb.size())));
+            int n = LZ4_compress_default(reinterpret_cast<const char *>(rgb.data()),
+                                         reinterpret_cast<char *>(payload.data()), int(rgb.size()),
+                                         int(payload.size()));
+            payload.resize(size_t(n));
+        }
+        inkw_tile t{x, y, tw, th, enc, INKW_FMT_RGB888, 0, uint32_t(rgb.size())};
+        std::vector<uint8_t> m(sizeof(t));
+        std::memcpy(m.data(), &t, sizeof(t));
+        m.insert(m.end(), payload.begin(), payload.end());
+        return m;
+    }
+    void send_frame(uint32_t id, uint32_t cfg, const std::vector<std::vector<uint8_t>> &tiles,
+                    uint64_t capture_us = 0) {
+        inkw_frame_begin fb{id, cfg, capture_us, uint32_t(tiles.size())};
+        w.send(INKW_FRAME_BEGIN, &fb, sizeof(fb));
+        uint32_t bytes = 0;
+        for (auto &t : tiles) {
+            w.send(INKW_TILE, t.data(), uint32_t(t.size()));
+            bytes += uint32_t(t.size());
+        }
+        inkw_frame_end fe{id, bytes};
+        w.send(INKW_FRAME_END, &fe, sizeof(fe));
+    }
+};
+
+static std::vector<uint8_t> solid_rgb(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b) {
+    std::vector<uint8_t> v(size_t(w) * h * 3);
+    for (size_t i = 0; i < v.size(); i += 3) {
+        v[i] = r;
+        v[i + 1] = g;
+        v[i + 2] = b;
+    }
+    return v;
+}
+
+static std::vector<uint8_t> gradient_rgb(uint32_t w, uint32_t h) {
+    std::vector<uint8_t> v(size_t(w) * h * 3);
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) {
+            uint8_t *p = &v[(size_t(y) * w + x) * 3];
+            p[0] = uint8_t(x * 4);
+            p[1] = uint8_t(y * 4);
+            p[2] = uint8_t((x ^ y) * 7);
+        }
+    return v;
+}
+
+static const uint8_t *px(const std::vector<uint8_t> &rgba, uint32_t W, uint32_t x, uint32_t y) {
+    return &rgba[(size_t(y) * W + x) * 4];
+}
+
+// ---------- tests ----------
+static void test_tile_codec() {
+    const uint32_t w = 37, h = 5;  // odd width exercises the scalar tail
+    auto rgb = gradient_rgb(w, h);
+    std::vector<uint8_t> out(size_t(w) * h * 4);
+    CHECK(decode_tile_rgbx(INKW_ENC_RAW, INKW_FMT_RGB888, rgb.data(), rgb.size(), w, h, uint32_t(rgb.size()),
+                           out.data(), w * 4));
+    bool same = true;
+    for (size_t i = 0; i < size_t(w) * h; i++)
+        same &= out[i * 4] == rgb[i * 3] && out[i * 4 + 1] == rgb[i * 3 + 1] && out[i * 4 + 2] == rgb[i * 3 + 2] &&
+                out[i * 4 + 3] == 0xff;
+    CHECK(same);
+
+    auto lz = FakeHost::tile_msg(0, 0, w, h, INKW_ENC_LZ4, rgb);
+    std::fill(out.begin(), out.end(), 0);
+    CHECK(decode_tile_rgbx(INKW_ENC_LZ4, INKW_FMT_RGB888, lz.data() + sizeof(inkw_tile), lz.size() - sizeof(inkw_tile),
+                           w, h, uint32_t(rgb.size()), out.data(), w * 4));
+    CHECK(out[4 * 10] == rgb[3 * 10] && out[4 * 10 + 2] == rgb[3 * 10 + 2]);
+
+#if INKWIRE_WITH_ZSTD
+    std::vector<uint8_t> z(ZSTD_compressBound(rgb.size()));
+    z.resize(ZSTD_compress(z.data(), z.size(), rgb.data(), rgb.size(), 3));
+    std::fill(out.begin(), out.end(), 0);
+    CHECK(decode_tile_rgbx(INKW_ENC_ZSTD, INKW_FMT_RGB888, z.data(), z.size(), w, h, uint32_t(rgb.size()), out.data(),
+                           w * 4));
+    CHECK(out[4 * 50 + 1] == rgb[3 * 50 + 1]);
+#endif
+    // Malformed: wrong raw_len and truncated LZ4 must fail, not crash.
+    CHECK(!decode_tile_rgbx(INKW_ENC_RAW, INKW_FMT_RGB888, rgb.data(), rgb.size(), w, h, 12, out.data(), w * 4));
+    CHECK(!decode_tile_rgbx(INKW_ENC_LZ4, INKW_FMT_RGB888, lz.data() + sizeof(inkw_tile), 3, w, h,
+                            uint32_t(rgb.size()), out.data(), w * 4));
+}
+
+static void test_session(VkContext &ctx) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    DeviceInfo info;
+    info.panel_width = 256;
+    info.panel_height = 128;
+    info.refresh_mhz = {60000, 90000};
+    info.name = "test device";
+    info.app_version = "0.0";
+    info.input_caps = INKW_INPUT_TOUCH | INKW_INPUT_PEN;
+    uint32_t cfg_w = 0, cfg_refresh = 0;
+    SessionCallbacks cb;
+    cb.on_configure = [&](uint32_t w, uint32_t, uint32_t r) {
+        cfg_w = w;
+        cfg_refresh = r;
+    };
+    Session session(&ctx, info, cb);
+    OffscreenTarget exact, letterbox;
+    CHECK(exact.create(&ctx, 256, 128));
+    CHECK(letterbox.create(&ctx, 256, 256));
+    session.set_target(&exact);
+    std::thread client([&] { session.run_primary(sv[0]); });
+
+    FakeHost host(sv[1]);
+    std::vector<uint8_t> p;
+    CHECK(host.expect(INKW_HELLO_DEVICE, p));
+    inkw_hello_device hd;
+    std::memcpy(&hd, p.data(), sizeof(hd));
+    CHECK(std::memcmp(hd.magic, "INKW", 4) == 0);
+    CHECK(hd.panel_width == 256 && hd.num_refresh == 2);
+    CHECK((hd.codecs & (INKW_CODEC_TILE_RAW | INKW_CODEC_TILE_LZ4)) == (INKW_CODEC_TILE_RAW | INKW_CODEC_TILE_LZ4));
+    uint32_t r1;
+    std::memcpy(&r1, p.data() + sizeof(hd) + 4, 4);
+    CHECK(r1 == 90000);
+
+    host.hello_and_configure(7, 256, 128);
+    CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+    inkw_configure_ack ca;
+    std::memcpy(&ca, p.data(), sizeof(ca));
+    CHECK(ca.config_id == 7 && ca.status == 0);
+    CHECK(cfg_w == 256 && cfg_refresh == 90000);
+
+    // PING outside a frame
+    inkw_ping ping{42, 0, 123456};
+    host.w.send(INKW_PING, &ping, sizeof(ping));
+    CHECK(host.expect(INKW_PONG, p));
+    inkw_pong pong;
+    std::memcpy(&pong, p.data(), sizeof(pong));
+    CHECK(pong.seq == 42 && pong.host_us == 123456 && pong.device_us > 0);
+
+    // Frame 1: red 64x64 at (0,0) raw, gradient 64x64 at (64,64) LZ4, plus FILL noise.
+    std::vector<uint8_t> fill(1000, 0xAB);
+    host.w.send(INKW_FILL, fill.data(), uint32_t(fill.size()));
+    auto grad = gradient_rgb(64, 64);
+    host.send_frame(1, 7,
+                    {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 255, 0, 0)),
+                     FakeHost::tile_msg(64, 64, 64, 64, INKW_ENC_LZ4, grad)});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    inkw_frame_ack fa;
+    std::memcpy(&fa, p.data(), sizeof(fa));
+    CHECK(fa.frame_id == 1);
+    CHECK(fa.received_us <= fa.decoded_us && fa.decoded_us <= fa.presented_us);
+
+    std::vector<uint8_t> canvas, out;
+    CHECK(session.compositor()->read_canvas(canvas));
+    CHECK(px(canvas, 256, 10, 10)[0] == 255 && px(canvas, 256, 10, 10)[1] == 0);
+    CHECK(px(canvas, 256, 64 + 5, 64 + 3)[0] == uint8_t(5 * 4) && px(canvas, 256, 64 + 5, 64 + 3)[1] == uint8_t(3 * 4));
+    CHECK(px(canvas, 256, 200, 10)[0] == 0 && px(canvas, 256, 200, 10)[3] == 255);  // cleared black
+
+    // Offscreen target is BGRA: red pixel => B=0,G=0,R=255. 1:1 blit must be exact.
+    CHECK(exact.read(out));
+    CHECK(out[(10 * 256 + 10) * 4 + 2] == 255 && out[(10 * 256 + 10) * 4 + 0] == 0);
+    const uint8_t *g = &out[((64 + 3) * 256 + 64 + 5) * 4];
+    CHECK(g[2] == uint8_t(5 * 4) && g[1] == uint8_t(3 * 4) && g[0] == uint8_t((5 ^ 3) * 7));
+    CHECK(exact.presents() == 1);
+
+    // Stale config frame is dropped (no ack, canvas unchanged); next frame acks.
+    host.send_frame(2, 6, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 0, 255, 0))});
+
+    // Letterbox target: 256x128 stream in 256x256 => bars top/bottom.
+    session.set_target(&letterbox);
+    host.send_frame(3, 7, {FakeHost::tile_msg(128, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 0, 0, 255))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    std::memcpy(&fa, p.data(), sizeof(fa));
+    CHECK(fa.frame_id == 3);
+    CHECK(letterbox.read(out));
+    CHECK(out[(10 * 256 + 10) * 4 + 2] == 0);           // top bar black
+    CHECK(out[((64 + 10) * 256 + 10) * 4 + 2] == 255);  // red tile, shifted down 64
+    CHECK(session.compositor()->read_canvas(canvas));
+    CHECK(px(canvas, 256, 10, 10)[0] == 255 && px(canvas, 256, 10, 10)[1] == 0);  // frame 2 dropped
+
+    // ---- Aux link / REFINE (§8) ----
+    int av[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, av) == 0);
+    uint8_t token[16] = {1, 2, 3};
+    std::thread aux([&] { session.run_aux(av[0], token); });
+    FakeHost auxhost(av[1]);
+    CHECK(auxhost.expect(INKW_AUX_HELLO, p));
+    CHECK(std::memcmp(p.data(), token, 16) == 0);
+    auto refine = [&](uint32_t base, uint32_t cfg, uint16_t x, uint16_t y, uint8_t r, uint8_t gg, uint8_t b) {
+        auto t = FakeHost::tile_msg(x, y, 64, 64, INKW_ENC_LZ4, solid_rgb(64, 64, r, gg, b));
+        inkw_refine rf{base, cfg};
+        std::vector<uint8_t> m(sizeof(rf));
+        std::memcpy(m.data(), &rf, sizeof(rf));
+        m.insert(m.end(), t.begin(), t.end());
+        auxhost.w.send(INKW_REFINE, m.data(), uint32_t(m.size()));
+    };
+    // Cell (0,0) was last updated in frame 1. base 0 => stale => dropped.
+    refine(0, 7, 0, 0, 1, 2, 3);
+    // base 1 => applies. Cell (2,0) updated in frame 3, base 3 applies too.
+    refine(1, 7, 0, 0, 10, 20, 30);
+    // wrong config => dropped
+    refine(5, 99, 0, 64, 9, 9, 9);
+    // Then a primary frame drains anything queued.
+    for (int i = 0; i < 100 && session.refines_applied() + session.refines_dropped() < 3; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    host.send_frame(4, 7, {FakeHost::tile_msg(192, 64, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 7, 7, 7))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    CHECK(session.refines_applied() == 1);
+    CHECK(session.refines_dropped() == 2);
+    CHECK(session.compositor()->read_canvas(canvas));
+    CHECK(px(canvas, 256, 5, 5)[0] == 10 && px(canvas, 256, 5, 5)[1] == 20 && px(canvas, 256, 5, 5)[2] == 30);
+    CHECK(px(canvas, 256, 200, 70)[0] == 7);
+
+    // Shutdown: host closes, client returns.
+    ::shutdown(av[1], SHUT_RDWR);
+    aux.join();
+    ::shutdown(sv[1], SHUT_RDWR);
+    client.join();
+    CHECK(!session.connected());
+    exact.destroy();
+    letterbox.destroy();
+    close(sv[0]);
+    close(sv[1]);
+    close(av[0]);
+    close(av[1]);
+}
+
+// Link loss / intentional end / host suspend (PROTOCOL.md §1.1).
+static void test_lifecycle(VkContext &ctx) {
+    // 1) A blocked read on a non-socket fd (like AOA) is released by the wake fd.
+    {
+        int pfd[2];
+        CHECK(pipe(pfd) == 0);
+        int wfd = eventfd(0, EFD_CLOEXEC);
+        FdReader r(pfd[0], 4096, 0, wfd);
+        auto t0 = std::chrono::steady_clock::now();
+        std::thread waker([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            uint64_t one = 1;
+            CHECK(write(wfd, &one, 8) == 8);
+        });
+        uint8_t b;
+        CHECK(!r.read_exact(&b, 1));
+        waker.join();
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        close(pfd[0]);
+        close(pfd[1]);
+        close(wfd);
+    }
+    auto run = [&](int timeout_ms, const std::function<void(FakeHost &, Session &)> &script, int want_kind) {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        DeviceInfo info;
+        info.panel_width = 64;
+        info.panel_height = 64;
+        info.idle_timeout_ms = timeout_ms;
+        info.wifi_addrs = "192.168.1.5:47820";
+        int got_kind = -1;
+        SessionCallbacks cb;
+        cb.on_ended = [&](int k, const std::string &) { got_kind = k; };
+        Session session(&ctx, info, cb);
+        std::thread client([&] { session.run_primary(sv[0]); });
+        FakeHost host(sv[1]);
+        std::vector<uint8_t> p;
+        CHECK(host.expect(INKW_HELLO_DEVICE, p));
+        // trailing wifi_addrs string after name + version
+        size_t off = sizeof(inkw_hello_device);
+        for (int i = 0; i < 2; i++) off += 2 + (p[off] | (p[off + 1] << 8));
+        uint16_t n = uint16_t(p[off] | (p[off + 1] << 8));
+        CHECK(std::string(reinterpret_cast<char *>(&p[off + 2]), n) == "192.168.1.5:47820");
+        host.hello_and_configure(1, 64, 64);
+        CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+        script(host, session);
+        client.join();
+        CHECK(got_kind == want_kind);
+        close(sv[0]);
+        close(sv[1]);
+    };
+    // 2) Silence for longer than the idle timeout => LOST.
+    auto t0 = std::chrono::steady_clock::now();
+    run(300, [](FakeHost &, Session &) {}, END_LOST);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+    // 3) Host suspend BYE => HOST_SUSPEND.
+    run(0, [](FakeHost &h, Session &) {
+        uint8_t bye[6] = {4, 0, 0, 0, 0, 0};
+        h.w.send(INKW_BYE, bye, sizeof(bye));
+    }, END_HOST_SUSPEND);
+    // 4) Device ends the session: BYE reason 1 reaches the host, kind ENDED.
+    run(0, [](FakeHost &h, Session &s) {
+        s.end(INKW_BYE_USER, "bye");
+        std::vector<uint8_t> p;
+        CHECK(h.expect(INKW_BYE, p));
+        uint32_t reason;
+        std::memcpy(&reason, p.data(), 4);
+        CHECK(reason == INKW_BYE_USER);
+    }, END_ENDED);
+    // 5) Preset is announced after HELLO; SET_REFRESH reaches the app; report_refresh
+    //    sends STATS with the new rate; set_preset sends PREFERENCES.
+    {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        DeviceInfo info;
+        info.panel_width = 64;
+        info.panel_height = 64;
+        info.preset = 1;
+        uint32_t asked = 0;
+        std::atomic<int> got_preset{-1};
+        SessionCallbacks cb;
+        cb.on_preset = [&](uint8_t v) { got_preset = v; };
+        Session *sp = nullptr;
+        cb.on_refresh = [&](uint32_t mhz) {
+            asked = mhz;
+            sp->report_refresh(mhz);  // as the app does once the panel switched
+        };
+        Session session(&ctx, info, cb);
+        sp = &session;
+        std::thread client([&] { session.run_primary(sv[0]); });
+        FakeHost host(sv[1]);
+        std::vector<uint8_t> p;
+        CHECK(host.expect(0x000A, p));
+        CHECK(p.size() == 4 && p[0] == 1);
+        host.hello_and_configure(1, 64, 64);
+        CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+        uint32_t mhz = 60000;
+        host.w.send(0x0009, &mhz, 4);
+        CHECK(host.expect(INKW_STATS, p));
+        inkw_stats st;
+        std::memcpy(&st, p.data(), sizeof(st));
+        CHECK(asked == 60000 && st.refresh_mhz == 60000);
+        session.set_preset(0);
+        CHECK(host.expect(0x000A, p));
+        CHECK(p[0] == 0);
+        uint8_t pref[4] = {1, 0, 0, 0};  // host-side tray toggle
+        host.w.send(0x000A, pref, 4);
+        for (int i = 0; i < 100 && got_preset != 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(got_preset == 1);
+        session.set_display_modes({60000, 90000});  // user picked 60 Hz in Android settings
+        CHECK(host.expect(0x000B, p));
+        CHECK(p.size() == 12 && p[0] == 2);
+        uint32_t first;
+        std::memcpy(&first, p.data() + 4, 4);
+        CHECK(first == 60000);
+        ::shutdown(sv[1], SHUT_RDWR);
+        client.join();
+        close(sv[0]);
+        close(sv[1]);
+    }
+    // 7) Debug stats: HOST_STATS gives the clock offset, so capture-to-present
+    //    latency shows up in the extended STATS and in the overlay snapshot.
+    run(5000, [](FakeHost &h, Session &s) {
+        const int64_t offset = 1000;  // device clock 1 ms ahead of the host
+        uint8_t hs[56] = {};
+        uint32_t streaming = 90000;
+        std::memcpy(hs + 52, &streaming, 4);
+        uint32_t budget = 300000, rtt = 2500;
+        std::memcpy(hs, &budget, 4);
+        std::memcpy(hs + 8, &rtt, 4);
+        std::memcpy(hs + 16, &offset, 8);
+        h.w.send(0x000C, hs, sizeof(hs));
+        auto tile = FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_LZ4, solid_rgb(64, 64, 1, 2, 3));
+        auto host_now = [&] { return now_ns() / 1000 - uint64_t(offset); };
+        std::vector<uint8_t> p;
+        for (uint32_t i = 1; i <= 3; i++) {
+            h.send_frame(i, 1, {tile}, host_now() - 5000);  // captured 5 ms ago
+            CHECK(h.expect(INKW_FRAME_ACK, p));
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        }
+        CHECK(h.expect(INKW_STATS, p));
+        CHECK(p.size() >= 36);
+        uint32_t f[9];
+        std::memcpy(f, p.data(), 36);
+        CHECK(f[4] >= 1);                       // frames_presented
+        CHECK(f[5] >= 5000 && f[5] < 1000000);  // latency_mean_us
+        CHECK(f[7] > 0);                        // primary_rx_kbps
+        DebugStats d = s.debug_stats();
+        CHECK(d.valid && d.host_valid && d.latency_mean_ms >= 5.f && d.lossless_share > 0.99f);
+        CHECK(d.lossless_ratio > 10.f && d.rtt_ms == 2.5f && d.host_refresh_hz == 90.f);
+        std::string text = format_debug_stats(d);
+        CHECK(text.find("Latency capture to screen") != std::string::npos);
+        std::printf("%s\n", text.c_str());
+        ::shutdown(h.fd, SHUT_RDWR);
+    }, END_LOST);
+    // 6) PINGs keep a session alive past the idle timeout.
+    run(300, [](FakeHost &h, Session &s) {
+        for (int i = 0; i < 6; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            inkw_ping ping{uint32_t(i), 0, 1};
+            h.w.send(INKW_PING, &ping, sizeof(ping));
+        }
+        CHECK(s.connected());
+        ::shutdown(h.fd, SHUT_RDWR);
+    }, END_LOST);
+}
+
+#if INKWIRE_WITH_PYROWAVE
+// Encodes a synthetic image with PyroWave (separate device, CPU input path),
+// sends it as a PYROWAVE update and checks the decoded canvas is close.
+static void test_pyrowave(VkContext &ctx) {
+    const uint32_t W = 256, H = 128, RW = 128, RH = 64, RX = 64, RY = 32;
+    pyrowave_device enc_dev;
+    CHECK(pyrowave_create_default_device(&enc_dev) == PYROWAVE_SUCCESS);
+    pyrowave_encoder enc;
+    pyrowave_encoder_create_info eci{enc_dev, int(RW), int(RH), PYROWAVE_CHROMA_SUBSAMPLING_444};
+    CHECK(pyrowave_encoder_create(&eci, &enc) == PYROWAVE_SUCCESS);
+
+    // Smooth RGB test pattern -> BT.709 full-range YCbCr 4:4:4 planes.
+    std::vector<uint8_t> rgb(size_t(RW) * RH * 3), planes[3];
+    for (auto &p : planes) p.resize(size_t(RW) * RH);
+    for (uint32_t y = 0; y < RH; y++)
+        for (uint32_t x = 0; x < RW; x++) {
+            size_t i = size_t(y) * RW + x;
+            float r = x / float(RW - 1), g = y / float(RH - 1), b = 0.5f + 0.4f * ((x + y) % 32 < 16 ? 1 : -1) * 0.2f;
+            rgb[i * 3] = uint8_t(r * 255 + 0.5f);
+            rgb[i * 3 + 1] = uint8_t(g * 255 + 0.5f);
+            rgb[i * 3 + 2] = uint8_t(b * 255 + 0.5f);
+            float Y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            float Cb = (b - Y) / 1.8556f + 0.5f, Cr = (r - Y) / 1.5748f + 0.5f;
+            planes[0][i] = uint8_t(Y * 255 + 0.5f);
+            planes[1][i] = uint8_t(Cb * 255 + 0.5f);
+            planes[2][i] = uint8_t(Cr * 255 + 0.5f);
+        }
+    pyrowave_cpu_buffer cb{};
+    for (int i = 0; i < 3; i++) {
+        cb.data[i] = planes[i].data();
+        cb.row_stride_in_bytes[i] = RW;
+        cb.plane_size_in_bytes[i] = planes[i].size();
+    }
+    cb.width = int(RW);
+    cb.height = int(RH);
+    cb.format = PYROWAVE_CPU_BUFFER_FORMAT_YUV444P;
+    pyrowave_rate_control rc{size_t(RW) * RH * 2};  // generous: near-lossless
+    CHECK(pyrowave_encoder_encode_cpu(enc, &cb, &rc) == PYROWAVE_SUCCESS);
+    size_t npk = 0;
+    const size_t boundary = 64 * 1024;
+    CHECK(pyrowave_encoder_compute_num_packets(enc, boundary, &npk) == PYROWAVE_SUCCESS);
+    std::vector<pyrowave_packet> pk(npk);
+    std::vector<uint8_t> bits(npk * boundary);
+    size_t out = 0;
+    CHECK(pyrowave_encoder_packetize(enc, pk.data(), boundary, &out, bits.data(), bits.size()) == PYROWAVE_SUCCESS);
+
+    inkw_pyrowave pw{uint16_t(RX), uint16_t(RY), uint16_t(RW), uint16_t(RH), 1, {0, 0, 0}, uint32_t(out)};
+    std::vector<uint8_t> msg(sizeof(pw));
+    std::memcpy(msg.data(), &pw, sizeof(pw));
+    for (size_t i = 0; i < out; i++) {
+        uint32_t sz = uint32_t(pk[i].size);
+        const uint8_t *b = reinterpret_cast<const uint8_t *>(&sz);
+        msg.insert(msg.end(), b, b + 4);
+        msg.insert(msg.end(), bits.begin() + pk[i].offset, bits.begin() + pk[i].offset + pk[i].size);
+    }
+    pyrowave_encoder_destroy(enc);
+    pyrowave_device_destroy(enc_dev);
+
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    DeviceInfo info;
+    info.panel_width = W;
+    info.panel_height = H;
+    info.refresh_mhz = {90000};
+    Session session(&ctx, info, {});
+    std::thread client([&] { session.run_primary(sv[0]); });
+    FakeHost host(sv[1]);
+    std::vector<uint8_t> p;
+    CHECK(host.expect(INKW_HELLO_DEVICE, p));
+    inkw_hello_device hd;
+    std::memcpy(&hd, p.data(), sizeof(hd));
+    CHECK(hd.codecs & INKW_CODEC_PYROWAVE_444);
+    host.hello_and_configure(1, W, H);
+    CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+    // Send the same rect in 3 frames to exercise decoder reuse across frames.
+    for (uint32_t f = 1; f <= 3; f++) {
+        inkw_frame_begin fb{f, 1, 0, 1};
+        host.w.send(INKW_FRAME_BEGIN, &fb, sizeof(fb));
+        host.w.send(INKW_PYROWAVE, msg.data(), uint32_t(msg.size()));
+        inkw_frame_end fe{f, uint32_t(msg.size())};
+        host.w.send(INKW_FRAME_END, &fe, sizeof(fe));
+        CHECK(host.expect(INKW_FRAME_ACK, p));
+    }
+    std::vector<uint8_t> canvas;
+    CHECK(session.compositor()->read_canvas(canvas));
+    double err = 0;
+    int maxerr = 0;
+    for (uint32_t y = 0; y < RH; y++)
+        for (uint32_t x = 0; x < RW; x++)
+            for (int c = 0; c < 3; c++) {
+                int d = std::abs(int(px(canvas, W, RX + x, RY + y)[c]) - int(rgb[(size_t(y) * RW + x) * 3 + c]));
+                err += d;
+                maxerr = std::max(maxerr, d);
+            }
+    err /= double(RW) * RH * 3;
+    std::fprintf(stderr, "PyroWave round trip: mean abs err %.3f, max %d (%zu packets, %zu bytes)\n", err, maxerr,
+                 out, msg.size());
+    CHECK(err < 2.0);
+    CHECK(px(canvas, W, 10, 10)[0] == 0);  // outside the rect untouched
+    ::shutdown(sv[1], SHUT_RDWR);
+    client.join();
+    close(sv[0]);
+    close(sv[1]);
+}
+#endif
+
+int main() {
+    test_tile_codec();
+    VkContext ctx;
+    if (!ctx.init({}, false)) {
+        std::fprintf(stderr, "no Vulkan device; set VK_ICD_FILENAMES to lavapipe\n");
+        return 2;
+    }
+    test_session(ctx);
+    test_lifecycle(ctx);
+#if INKWIRE_WITH_PYROWAVE
+    // PyroWave's own C test crashes on lavapipe (software Vulkan), so the
+    // round trip only runs where a real GPU is available: INKWIRE_TEST_PYROWAVE=1.
+    if (std::getenv("INKWIRE_TEST_PYROWAVE")) test_pyrowave(ctx);
+    else std::fprintf(stderr, "skipping PyroWave round trip (set INKWIRE_TEST_PYROWAVE=1 on a real GPU)\n");
+#endif
+    ctx.destroy();
+    if (g_failures) {
+        std::fprintf(stderr, "%d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::fprintf(stderr, "all tests passed\n");
+    return 0;
+}

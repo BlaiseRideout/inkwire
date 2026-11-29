@@ -1,0 +1,58 @@
+# Inkwire Android app
+
+Turns an Android tablet (first target: Wacom MovinkPad 11) into a display, pen
+and touch surface for the Linux desktop host. See `../docs/PROTOCOL.md` for the
+wire protocol.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `native/` | Platform-neutral C++17 client core: protocol engine (`session.cpp`), lossless tile decode (`tile_codec.cpp`), Vulkan compositor and swapchain (`compositor.cpp`, `targets.cpp`), PyroWave GPU decode (`pyrowave_stage_impl.cpp`). Built into the app and on Linux for tests. |
+| `app/src/main/cpp/` | JNI bridge (Android surface, session thread). |
+| `app/src/main/java/.../` | Kotlin: `MainActivity` (surface, panel-rate reporting, settings overlay), `InputCapture` (pen/touch/keys to PEN/TOUCH/KEY), `Connections` (AOA, adb, Wi-Fi + mDNS), `DeviceProbe` (capabilities for HELLO_DEVICE). |
+| `third_party/` | Submodules built from source: PyroWave, Granite (volk, Vulkan backend for PyroWave), LZ4, zstd. No prebuilt binaries. |
+
+## How a frame gets to the screen
+
+1. The session thread reads a `FRAME_BEGIN` and its updates from the link (AOA, adb or Wi-Fi fd).
+2. `TILE`s are decompressed (LZ4/zstd) straight into a mapped staging buffer as RGBX.
+   `PYROWAVE` rects are decoded on the GPU by PyroWave into Y/Cb/Cr planes, then a compute
+   pass writes RGB into the canvas.
+3. At `FRAME_END` one command buffer copies the tiles into the persistent canvas and blits the
+   canvas into the swapchain image (1:1 is a bit-exact copy), and the frame is presented right away
+   (MAILBOX when available). Then `FRAME_ACK` goes back with receive, decode and present times.
+
+Refinement tiles arriving on the optional Wi-Fi aux link are decoded on their own thread and
+applied only if the 64 px cells they cover have not changed since (§8).
+
+## Build
+
+```sh
+git submodule update --init --recursive android/third_party/{pyrowave,lz4,zstd}
+git -C android/third_party/granite submodule update --init third_party/volk third_party/khronos/vulkan-headers
+cd android && ./gradlew assembleDebug
+```
+
+Native tests on Linux (software Vulkan via lavapipe):
+
+```sh
+cmake -S android/native -B build -G Ninja -DINKWIRE_BUILD_TESTS=ON -DINKWIRE_WITH_PYROWAVE=ON
+cmake --build build && VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json ./build/inkwire_tests
+```
+
+The PyroWave encode/decode round trip needs a real GPU (`INKWIRE_TEST_PYROWAVE=1`); PyroWave's
+own tests also crash on lavapipe.
+
+## Running against the host
+
+- USB, development: `adb forward tcp:47820 tcp:47820`, open the app, start the host.
+- USB, accessory mode: plug in; the host switches the tablet into AOA and Android offers to open Inkwire.
+- Wi-Fi only: enable "Allow Wi-Fi connections"; the app advertises `_inkwire._tcp`.
+
+## Status / to verify on the device
+
+- Pen side switch mapping on the MovinkPad (logged as `pen buttonState=...` in logcat).
+- Whether the Mali-G57 driver exposes Vulkan 1.3 subgroup size control (PyroWave). If not, the
+  app reports lossless-only and the host adapts.
+- AOA throughput on USB 2.0.

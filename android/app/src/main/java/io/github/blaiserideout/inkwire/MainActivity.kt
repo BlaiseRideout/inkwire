@@ -1,0 +1,438 @@
+package io.github.blaiserideout.inkwire
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.database.ContentObserver
+import android.graphics.Color
+import android.hardware.display.DisplayManager
+import android.hardware.usb.UsbAccessory
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.CheckBox
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * The whole app: a full-screen Vulkan surface showing the desktop, plus an overlay for
+ * status, settings and the session menu.
+ *
+ * Session life cycle (PROTOCOL.md §1.1):
+ *  - Link lost (unplug, Wi-Fi drop, host vanished): keep the last frame dimmed with
+ *    "Reconnecting…" and keep accepting connections for the 30 s grace period.
+ *  - Replug / better link: the host opens a new stream; it takes over without a waiting screen.
+ *  - Tablet sleeps: DEVICE_EVENT 1 (2 on wake); the stream stays open if Android allows.
+ *  - Ending on purpose: Back or a four-finger hold opens the menu; "Hold to end session"
+ *    must be held for 1.5 s, then BYE reason 1 is sent.
+ */
+class MainActivity : Activity(), SurfaceHolder.Callback {
+    private enum class Ui { WAITING, CONNECTED, MENU, RECONNECTING, ENDED, HOST_ASLEEP }
+
+    private lateinit var surfaceView: InkSurfaceView
+    private lateinit var overlay: LinearLayout
+    private lateinit var statusText: TextView
+    private lateinit var settings: LinearLayout
+    private lateinit var holdButton: TextView
+    private lateinit var resumeButton: TextView
+    private lateinit var qualityToggle: CheckBox
+    private lateinit var statsText: TextView
+    private var applyingHostPreset = false
+    private lateinit var bridge: NativeBridge
+    private lateinit var input: InputCapture
+    private lateinit var connections: Connections
+    private lateinit var info: DeviceProbe.Info
+    private var ui = Ui.WAITING
+    private var reportedPanelMhz = 0
+    private val handler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("inkwire", Context.MODE_PRIVATE) }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        try { window.setSustainedPerformanceMode(true) } catch (_: Exception) {}
+
+        info = DeviceProbe.probe(this)
+        bridge = NativeBridge(
+            info, prefs.getBoolean(KEY_WIFI_ASSIST, false), if (prefs.getBoolean(KEY_QUALITY, false)) 1 else 0,
+            ::onConfigure, ::onStatus, ::onEnded, ::onRefresh, ::onPreset,
+        )
+        input = InputCapture(bridge)
+        input.palm.enabled = prefs.getBoolean(KEY_PALM, true)
+        input.pxPerMm = resources.displayMetrics.xdpi / 25.4f
+        input.onFourFingerHold = { runOnUiThread { if (ui == Ui.CONNECTED) setUi(Ui.MENU) } }
+        bridge.setLowLatency(prefs.getBoolean(KEY_LOW_LATENCY, true))
+
+        surfaceView = InkSurfaceView(this).also { it.input = input }
+        surfaceView.holder.addCallback(this)
+        val root = FrameLayout(this)
+        root.setBackgroundColor(Color.BLACK)
+        root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(buildOverlay(), FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        statsText = TextView(this).apply {
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 12f
+            setTextColor(0xFFE0FFE0.toInt())
+            setBackgroundColor(0xB0000000.toInt())
+            setPadding(16, 12, 16, 12)
+            isClickable = false
+            isFocusable = false
+            visibility = View.GONE
+        }
+        root.addView(statsText, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        setContentView(root)
+        hideSystemBars()
+
+        connections = Connections(this, bridge, ::onStatus)
+        (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, handler)
+        for (uri in DeviceProbe.REFRESH_SETTINGS) contentResolver.registerContentObserver(uri, false, refreshSettingObserver)
+        setUi(Ui.WAITING, if (bridge.ok) null else "Vulkan is not available on this device")
+        listen()
+    }
+
+    // ---------------- overlay ----------------
+
+    private fun buildOverlay(): View {
+        overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 48, 48, 48)
+        }
+        overlay.addView(TextView(this).apply {
+            text = "Inkwire"
+            textSize = 28f
+            setTextColor(Color.WHITE)
+        })
+        statusText = TextView(this).apply {
+            textSize = 16f
+            setTextColor(0xFFDDDDDD.toInt())
+            setPadding(0, 16, 0, 24)
+        }
+        overlay.addView(statusText)
+
+        holdButton = button("Hold to end session").apply { setOnTouchListener(HoldToEnd()) }
+        resumeButton = button("Back to drawing").apply { setOnClickListener { setUi(Ui.CONNECTED) } }
+        overlay.addView(holdButton)
+        overlay.addView(resumeButton)
+
+        settings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        settings.addView(TextView(this).apply {
+            setTextColor(0xFF999999.toInt())
+            setPadding(0, 24, 0, 8)
+            text = "${info.name} · ${info.panelWidth}×${info.panelHeight} · " +
+                info.refreshMhz.joinToString("/") { "${it / 1000}" } + " Hz" +
+                (if (bridge.hasPyroWave) " · PyroWave" else " · lossless only")
+        })
+        qualityToggle = toggle("Prefer quality: drop to 60 Hz before compressing", KEY_QUALITY, false) {
+            if (!applyingHostPreset) bridge.setPreset(if (it) 1 else 0)
+        }
+        settings.addView(qualityToggle)
+        settings.addView(toggle("Allow Wi-Fi connections", KEY_WIFI, false) { listen() })
+        settings.addView(toggle("Use Wi-Fi to add bandwidth while on USB", KEY_WIFI_ASSIST, false) {
+            statusText.text = "Restart the app to apply"
+        })
+        settings.addView(toggle("Extra palm rejection by contact size (on top of the tablet's own)", KEY_PALM, true) {
+            input.palm.enabled = it
+        })
+        settings.addView(toggle("Lowest latency presentation", KEY_LOW_LATENCY, true) { bridge.setLowLatency(it) })
+        settings.addView(toggle("Show debug stats", KEY_STATS, false) { showStats(it) })
+        overlay.addView(settings)
+        return overlay
+    }
+
+    private fun button(label: String) = TextView(this).apply {
+        text = label
+        textSize = 18f
+        setTextColor(Color.WHITE)
+        setBackgroundColor(0xFF3A3A3A.toInt())
+        setPadding(40, 28, 40, 28)
+        gravity = Gravity.CENTER
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = 16 }
+    }
+
+    /** Press and hold for 1.5 s to end the session, so a stray tap can't do it. */
+    private inner class HoldToEnd : View.OnTouchListener {
+        private var start = 0L
+        private val tick = object : Runnable {
+            override fun run() {
+                val held = SystemClock.uptimeMillis() - start
+                if (held >= HOLD_TO_END_MS) {
+                    holdButton.text = "Ending…"
+                    bridge.endSession()
+                    return
+                }
+                holdButton.text = "Keep holding… ${held * 100 / HOLD_TO_END_MS}%"
+                handler.postDelayed(this, 50)
+            }
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouch(v: View, ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    start = SystemClock.uptimeMillis()
+                    handler.post(tick)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacks(tick)
+                    if (ui == Ui.MENU) holdButton.text = "Hold to end session"
+                }
+            }
+            return true
+        }
+    }
+
+    private val graceExpired = Runnable {
+        if (ui == Ui.RECONNECTING) setUi(Ui.WAITING, "Connection lost")
+    }
+
+    private fun setUi(state: Ui, message: String? = null) {
+        ui = state
+        handler.removeCallbacks(graceExpired)
+        val menu = state == Ui.MENU
+        overlay.visibility = if (state == Ui.CONNECTED) View.GONE else View.VISIBLE
+        // Reconnecting and the menu sit over the last frame, dimmed; idle states are opaque.
+        overlay.setBackgroundColor(if (state == Ui.RECONNECTING || menu) 0xB0000000.toInt() else 0xEE202020.toInt())
+        holdButton.visibility = if (menu) View.VISIBLE else View.GONE
+        resumeButton.visibility = if (menu) View.VISIBLE else View.GONE
+        holdButton.text = "Hold to end session"
+        settings.visibility = if (state == Ui.RECONNECTING) View.GONE else View.VISIBLE
+        statusText.text = message ?: when (state) {
+            Ui.WAITING -> if (prefs.getBoolean(KEY_WIFI, false)) "Waiting for the computer (USB or Wi-Fi)"
+                          else "Waiting for the computer (USB)"
+            Ui.MENU -> "Session menu"
+            Ui.RECONNECTING -> "Reconnecting…"
+            Ui.ENDED -> "Session ended"
+            Ui.HOST_ASLEEP -> "The computer is asleep. Waiting for it to wake up."
+            Ui.CONNECTED -> ""
+        }
+        if (state == Ui.RECONNECTING) handler.postDelayed(graceExpired, Proto.RECONNECT_GRACE_MS)
+    }
+
+    private fun toggle(label: String, key: String, def: Boolean, onChange: (Boolean) -> Unit) =
+        CheckBox(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            isChecked = prefs.getBoolean(key, def)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(key, checked).apply()
+                onChange(checked)
+            }
+        }
+
+    // ---------------- debug stats ----------------
+
+    private val statsTick = object : Runnable {
+        override fun run() {
+            statsText.text = bridge.debugStats()
+            handler.postDelayed(this, STATS_INTERVAL_MS)
+        }
+    }
+
+    private fun showStats(on: Boolean) {
+        handler.removeCallbacks(statsTick)
+        statsText.visibility = if (on) View.VISIBLE else View.GONE
+        if (on) statsTick.run()
+    }
+
+    private fun listen() = connections.listen(prefs.getBoolean(KEY_WIFI, false), info.name)
+
+    // ---------------- life cycle ----------------
+
+    override fun onStart() {
+        super.onStart()
+        sendDeviceEvent(Proto.DEV_FOREGROUND)
+        handleAccessoryIntent(intent)
+        showStats(prefs.getBoolean(KEY_STATS, false))
+    }
+
+    override fun onStop() {
+        // Screen off or app hidden: tell the host to pause frames, but keep the stream.
+        sendDeviceEvent(Proto.DEV_BACKGROUND)
+        handler.removeCallbacks(statsTick)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
+        contentResolver.unregisterContentObserver(refreshSettingObserver)
+        connections.shutdown()
+        bridge.destroy()
+        super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAccessoryIntent(intent)
+    }
+
+    private fun handleAccessoryIntent(intent: Intent?) {
+        if (intent?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
+        val acc: UsbAccessory? = if (Build.VERSION.SDK_INT >= 33)
+            intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
+        else @Suppress("DEPRECATION") intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY)
+        setIntent(Intent())  // handle each attach once
+        connections.checkAccessories(acc)
+    }
+
+    @Deprecated("Back opens the session menu instead of leaving while connected")
+    override fun onBackPressed() {
+        when (ui) {
+            Ui.CONNECTED -> setUi(Ui.MENU)
+            Ui.MENU -> setUi(Ui.CONNECTED)
+            else -> @Suppress("DEPRECATION") super.onBackPressed()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    private fun sendDeviceEvent(kind: Int) {
+        val b = ByteBuffer.allocateDirect(4).order(ByteOrder.LITTLE_ENDIAN).putInt(kind)
+        bridge.send(Proto.MSG_DEVICE_EVENT, b, 4)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        input.onKeyEvent(event) || super.dispatchKeyEvent(event)
+
+    private fun hideSystemBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.let {
+                it.hide(WindowInsets.Type.systemBars())
+                it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
+        }
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
+    // ---------------- surface ----------------
+
+    override fun surfaceCreated(holder: SurfaceHolder) {}
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        input.viewWidth = width
+        input.viewHeight = height
+        applyFrameRate()
+        bridge.setSurface(holder.surface)
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) = bridge.setSurface(null)
+
+    // ---------------- native callbacks (any thread) ----------------
+
+    private fun onConfigure(width: Int, height: Int, refreshMhz: Int) = runOnUiThread {
+        input.streamWidth = width
+        input.streamHeight = height
+        reportedPanelMhz = 0
+        reportPanelRate()
+        if (ui != Ui.MENU) setUi(Ui.CONNECTED)
+    }
+
+    /**
+     * SET_REFRESH only tells us the rate the host now streams at. The tablet never changes its
+     * display mode for the host: the host adapts to the panel, not the other way round.
+     */
+    private fun onRefresh(refreshMhz: Int) {
+        android.util.Log.i("inkwire", "host streams at ${refreshMhz / 1000f} Hz; panel stays at ${currentDisplay().refreshRate} Hz")
+    }
+
+    private fun onPreset(preset: Int) = runOnUiThread {
+        applyingHostPreset = true
+        qualityToggle.isChecked = preset == 1
+        applyingHostPreset = false
+    }
+
+    private fun currentDisplay() =
+        (if (Build.VERSION.SDK_INT >= 30) display else null) ?: @Suppress("DEPRECATION") windowManager.defaultDisplay
+
+    /** Tells the host the rate the panel actually runs at (STATS), whenever it changes. */
+    private fun reportPanelRate() {
+        val mhz = (currentDisplay().refreshRate * 1000f).toInt()
+        if (mhz != reportedPanelMhz) {
+            reportedPanelMhz = mhz
+            bridge.reportRefresh(mhz)
+        }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == currentDisplay().displayId) reportPanelRate()
+        }
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+    }
+
+    /** The user changed the tablet's refresh setting (e.g. MovinkPad 90 Hz to 60 Hz): retarget the host. */
+    private val refreshSettingObserver = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean) {
+            val modes = DeviceProbe.refreshModes(this@MainActivity, currentDisplay())
+            if (modes.contentEquals(info.refreshMhz)) return
+            info = info.copy(refreshMhz = modes)
+            bridge.setDisplayModes(modes)
+            applyFrameRate()
+        }
+    }
+
+    private fun onStatus(status: String) = runOnUiThread {
+        if (ui != Ui.CONNECTED && ui != Ui.MENU) statusText.text = status
+    }
+
+    private fun onEnded(kind: Int, message: String) = runOnUiThread {
+        when (kind) {
+            Proto.END_REPLACED -> {}  // a newer connection already took over
+            Proto.END_LOST -> setUi(Ui.RECONNECTING)
+            Proto.END_HOST_SUSPEND -> setUi(Ui.HOST_ASLEEP)
+            else -> setUi(Ui.ENDED, message)
+        }
+    }
+
+    /**
+     * Votes for the native rate (the highest the user's display setting allows) so adaptive
+     * panels don't idle lower while we stream. It never asks for more than the user's setting
+     * and never follows the host.
+     */
+    private fun applyFrameRate() {
+        val hz = (info.refreshMhz.firstOrNull() ?: 0) / 1000f
+        if (Build.VERSION.SDK_INT >= 30 && hz > 0f) {
+            val s = surfaceView.holder.surface
+            if (s.isValid) s.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        }
+    }
+
+    companion object {
+        private const val KEY_WIFI = "allow_wifi"
+        private const val KEY_WIFI_ASSIST = "wifi_assist"
+        private const val KEY_PALM = "palm_size_check"
+        private const val KEY_LOW_LATENCY = "low_latency"
+        private const val KEY_QUALITY = "prefer_quality"
+        private const val KEY_STATS = "show_stats"
+        private const val STATS_INTERVAL_MS = 500L
+        private const val HOLD_TO_END_MS = 1500L
+    }
+}
