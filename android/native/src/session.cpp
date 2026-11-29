@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -13,6 +14,13 @@
 #include "inkwire/pyrowave_stage.h"
 #include "inkwire/tile_codec.h"
 #include "inkwire_proto.h"
+
+#ifndef INKW_BYE_HOST_SUSPEND
+#define INKW_BYE_HOST_SUSPEND 4
+#endif
+#ifndef INKW_BYE_REPLACED
+#define INKW_BYE_REPLACED 5
+#endif
 
 namespace inkwire {
 
@@ -31,6 +39,7 @@ static void put_string(std::vector<uint8_t> &v, const std::string &s) {
 Session::Session(VkContext *ctx, DeviceInfo info, SessionCallbacks cb)
     : ctx_(ctx), info_(std::move(info)), cb_(std::move(cb)) {
     pyrowave_ = PyroWaveStage::create(ctx_);
+    wake_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 }
 
 Session::~Session() {
@@ -40,12 +49,49 @@ Session::~Session() {
         delete t;
     }
     if (compositor_) compositor_->destroy();
+    if (wake_fd_ >= 0) ::close(wake_fd_);
 }
 
 void Session::stop() {
     stop_ = true;
+    if (wake_fd_ >= 0) {
+        uint64_t one = 1;
+        (void)::write(wake_fd_, &one, sizeof(one));
+    }
     std::lock_guard<std::mutex> lock(fds_mu_);
-    for (int fd : fds_) ::shutdown(fd, SHUT_RDWR);
+    for (int fd : fds_) ::shutdown(fd, SHUT_RDWR);  // sockets; AOA fds use wake_fd_
+}
+
+void Session::set_end_reason(const std::string &r, int kind) {
+    std::lock_guard<std::mutex> lock(reason_mu_);
+    if (end_reason_.empty()) {
+        end_reason_ = r;
+        end_kind_ = kind;
+    }
+}
+
+int Session::end_kind() const {
+    std::lock_guard<std::mutex> lock(reason_mu_);
+    return end_kind_;
+}
+
+std::array<uint8_t, 16> Session::host_session_id() const {
+    std::lock_guard<std::mutex> lock(reason_mu_);
+    return host_session_id_;
+}
+
+std::string Session::end_reason() const {
+    std::lock_guard<std::mutex> lock(reason_mu_);
+    return end_reason_;
+}
+
+void Session::end(uint32_t reason, const std::string &message) {
+    set_end_reason(reason == INKW_BYE_USER ? "Session ended on this tablet" : message, END_ENDED);
+    std::vector<uint8_t> p(4);
+    std::memcpy(p.data(), &reason, 4);
+    put_string(p, message);
+    send(INKW_BYE, p.data(), uint32_t(p.size()));
+    stop();
 }
 
 void Session::set_target(PresentTarget *target) {
@@ -90,6 +136,7 @@ bool Session::handshake() {
     }
     put_string(hello, info_.name);
     put_string(hello, info_.app_version);
+    put_string(hello, info_.wifi_addrs);  // v0.1 trailing field (§4.1)
     MV_LOGI("HELLO_DEVICE %ux%u codecs=0x%x input=0x%x", h.panel_width, h.panel_height, h.codecs, h.input_caps);
     return writer_->send(INKW_HELLO_DEVICE, hello.data(), uint32_t(hello.size()));
 }
@@ -278,7 +325,7 @@ void Session::run_primary(int fd) {
         fds_.push_back(fd);
     }
     writer_ = std::make_unique<FdWriter>(fd);
-    FdReader reader(fd);
+    FdReader reader(fd, 256 * 1024, info_.idle_timeout_ms, wake_fd_);
     if (!handshake()) {
         writer_.reset();
         return;
@@ -308,10 +355,21 @@ void Session::run_primary(int fd) {
                 writer_->send(INKW_BYE, &reason, 4);
                 goto done;
             }
+            // Trailing fields: string host_name, string host_version, u8[16] session_id.
             std::string name;
-            if (h.length >= sizeof(hh) + 2) {
-                uint16_t n = uint16_t(p[sizeof(hh)] | (p[sizeof(hh) + 1] << 8));
-                if (sizeof(hh) + 2 + n <= h.length) name.assign(reinterpret_cast<const char *>(p + sizeof(hh) + 2), n);
+            size_t off = sizeof(hh);
+            auto read_str = [&](std::string &out) {
+                if (off + 2 > h.length) return false;
+                uint16_t n = uint16_t(p[off] | (p[off + 1] << 8));
+                if (off + 2 + n > h.length) return false;
+                out.assign(reinterpret_cast<const char *>(p + off + 2), n);
+                off += 2 + n;
+                return true;
+            };
+            std::string version;
+            if (read_str(name) && read_str(version) && off + 16 <= h.length) {
+                std::lock_guard<std::mutex> lock(reason_mu_);
+                std::memcpy(host_session_id_.data(), p + off, 16);
             }
             MV_LOGI("HELLO_HOST %s v%u.%u", name.c_str(), hh.proto_major, hh.proto_minor);
             if (cb_.on_status) cb_.on_status("Connected to " + name);
@@ -334,18 +392,43 @@ void Session::run_primary(int fd) {
         case INKW_AUX_OFFER:
             if (info_.wifi_assist) start_aux(p, h.length);
             break;
-        case INKW_BYE:
-            MV_LOGI("host said BYE");
+        case INKW_BYE: {
+            std::string msg;
+            if (h.length >= 6) {
+                uint16_t n = uint16_t(p[4] | (p[5] << 8));
+                if (6u + n <= h.length) msg.assign(reinterpret_cast<const char *>(p + 6), n);
+            }
+            uint32_t reason = 0;
+            if (h.length >= 4) std::memcpy(&reason, p, 4);
+            MV_LOGI("host said BYE %u: %s", reason, msg.c_str());
+            if (reason == INKW_BYE_HOST_SUSPEND)
+                set_end_reason("The computer is going to sleep; waiting for it to come back", END_HOST_SUSPEND);
+            else if (reason == INKW_BYE_REPLACED)
+                set_end_reason("Replaced by a newer connection", END_REPLACED);
+            else
+                set_end_reason(msg.empty() ? "The computer ended the session"
+                                           : "The computer ended the session: " + msg,
+                               END_ENDED);
             goto done;
+        }
         default:
             break;  // unknown or out-of-frame update: ignore
         }
     }
 done:
-    MV_LOGI("primary link closed after %llu bytes", (unsigned long long)reader.bytes_read());
+    if (reader.timed_out())
+        set_end_reason("Connection lost (nothing received for " + std::to_string(info_.idle_timeout_ms) + " ms)",
+                       END_LOST);
+    set_end_reason("Connection lost", END_LOST);
+    MV_LOGI("primary link closed after %llu bytes: %s", (unsigned long long)reader.bytes_read(), end_reason().c_str());
     stop();
     writer_.reset();
-    if (cb_.on_status) cb_.on_status("Disconnected");
+    int kind;
+    {
+        std::lock_guard<std::mutex> lock(reason_mu_);
+        kind = end_kind_;
+    }
+    if (cb_.on_ended) cb_.on_ended(kind, end_reason());
 }
 
 void Session::start_aux(const uint8_t *p, uint32_t len) {
@@ -392,7 +475,7 @@ void Session::run_aux(int fd, const uint8_t token[16]) {
     inkw_aux_hello ah;
     std::memcpy(ah.token, token, 16);
     if (!w.send(INKW_AUX_HELLO, &ah, sizeof(ah))) return;
-    FdReader r(fd);
+    FdReader r(fd, 256 * 1024, 0, wake_fd_);
     std::vector<uint8_t> payload;
     const uint64_t interval_ns = refresh_mhz_ ? 1000000000000ull / refresh_mhz_ : 11111111ull;
     while (!stop_) {
@@ -438,6 +521,7 @@ void Session::run_aux(int fd, const uint8_t token[16]) {
             commit(slot, nullptr);
         }
     }
+    // The primary session keeps running; the host refines over it instead (§8).
     MV_LOGI("aux link closed");
 }
 

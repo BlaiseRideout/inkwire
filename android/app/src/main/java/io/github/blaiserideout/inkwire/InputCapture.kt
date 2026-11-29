@@ -33,6 +33,8 @@ class InputCapture(private val bridge: NativeBridge) {
     @Volatile var viewWidth = 0
     @Volatile var viewHeight = 0
     @Volatile var ignoreTouchWhilePenInRange = true
+    /** Four fingers held still for 1.2 s: opens the session menu (hard to hit while drawing). */
+    var onFourFingerHold: (() -> Unit)? = null
 
     private val buf: ByteBuffer = ByteBuffer.allocateDirect(12 + 16 * 20).order(ByteOrder.LITTLE_ENDIAN)
     private val handler = Handler(Looper.getMainLooper())
@@ -44,6 +46,16 @@ class InputCapture(private val bridge: NativeBridge) {
     private var lastPenButtonState = -1
     private var lastPen = FloatArray(5)  // x, y, tiltX, tiltY, distance
     private val activeFingers = HashSet<Int>()
+
+    // Four-finger hold detection.
+    private val holdStart = HashMap<Int, Pair<Float, Float>>()
+    private var suppressFingers = false  // after a hold fired, until all fingers lift
+    private val holdFired = Runnable {
+        holdStart.clear()
+        cancelFingers(nowUs())  // host sees the touches cancelled, so no gesture fires
+        suppressFingers = true
+        onFourFingerHold?.invoke()
+    }
 
     // Android sends HOVER_EXIT right before ACTION_DOWN when the pen touches. Delay the
     // "out of range" message briefly and cancel it if the pen comes back.
@@ -207,6 +219,10 @@ class InputCapture(private val bridge: NativeBridge) {
 
     private fun handleTouch(ev: MotionEvent) {
         val action = ev.actionMasked
+        if (suppressFingers) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) suppressFingers = false
+            return
+        }
         if (ignoreTouchWhilePenInRange && penInRange) return
         val canceled = action == MotionEvent.ACTION_CANCEL || (ev.flags and FLAG_CANCELED) != 0
         // Historical samples: all fingers still down.
@@ -239,6 +255,32 @@ class InputCapture(private val bridge: NativeBridge) {
             if (n == 16) break
         }
         endTouch(n)
+        checkHold(ev)
+    }
+
+    private fun checkHold(ev: MotionEvent) {
+        if (activeFingers.size < 4) {
+            disarmHold()
+            return
+        }
+        if (holdStart.isEmpty()) {
+            for (i in 0 until ev.pointerCount) if (isFinger(ev, i)) holdStart[ev.getPointerId(i)] = ev.getX(i) to ev.getY(i)
+            handler.postDelayed(holdFired, HOLD_MS)
+            return
+        }
+        for (i in 0 until ev.pointerCount) {
+            val start = holdStart[ev.getPointerId(i)] ?: continue
+            if (kotlin.math.hypot(ev.getX(i) - start.first, ev.getY(i) - start.second) > HOLD_SLOP_PX) {
+                disarmHold()  // moving: it's a gesture, not a hold
+                return
+            }
+        }
+    }
+
+    private fun disarmHold() {
+        if (holdStart.isEmpty()) return
+        handler.removeCallbacks(holdFired)
+        holdStart.clear()
     }
 
     private fun cancelFingers(tUs: Long) {
@@ -294,5 +336,7 @@ class InputCapture(private val bridge: NativeBridge) {
         private const val KEYCODE_STYLUS_BUTTON_SECONDARY = 309
         private const val KEYCODE_STYLUS_BUTTON_TERTIARY = 310
         private const val FLAG_CANCELED = 0x20
+        private const val HOLD_MS = 1200L
+        private const val HOLD_SLOP_PX = 48f
     }
 }

@@ -8,19 +8,25 @@ import android.net.nsd.NsdServiceInfo
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.IOException
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 
 /**
- * Accepts host connections over the three bindings in PROTOCOL.md §1 and runs one
- * session at a time:
+ * Accepts host connections over the three bindings in PROTOCOL.md §1:
  *  - aoa: the host switches the tablet into Android Open Accessory mode; Android
  *    launches us with the accessory and we read/write its bulk endpoints as an fd.
  *  - adb: we listen on 127.0.0.1:47820; the host runs `adb forward`.
  *  - tcp: with Wi-Fi enabled we listen on all interfaces and advertise _inkwire._tcp.
- * A new connection replaces the current one (AOA plugged in while on Wi-Fi wins).
+ *
+ * Connections are never refused while one is active: when a link comes back (USB
+ * replugged while running over Wi-Fi), the host opens a second stream and the native
+ * side switches to it once its handshake completes, then drops the old one (§1.1).
+ * The listener keeps running while the app is in the background, so the host can
+ * reconnect after the tablet wakes.
  */
 class Connections(
     private val context: Context,
@@ -29,14 +35,16 @@ class Connections(
 ) {
     private var server: ServerSocket? = null
     private var acceptThread: Thread? = null
-    private var sessionThread: Thread? = null
-    private val sessionLock = Object()
+    private val sessionThreads = mutableSetOf<Thread>()
     private var nsdListener: NsdManager.RegistrationListener? = null
-    @Volatile private var running = false
+    @Volatile private var allowWifi = false
+    @Volatile private var listening = false
 
-    fun start(allowWifi: Boolean, deviceName: String) {
-        stop()
-        running = true
+    /** (Re)starts the listener. Running sessions are not affected. */
+    fun listen(allowWifi: Boolean, deviceName: String) {
+        stopListener()
+        this.allowWifi = allowWifi
+        listening = true
         val bindAddr = if (allowWifi) InetAddress.getByName("0.0.0.0") else InetAddress.getLoopbackAddress()
         val ss = try {
             ServerSocket().apply {
@@ -49,16 +57,13 @@ class Connections(
             null
         }
         server = ss
-        if (ss != null) {
-            acceptThread = Thread({ acceptLoop(ss) }, "inkwire-accept").apply { start() }
-            onStatus(if (allowWifi) "Waiting for host (USB or Wi-Fi)" else "Waiting for host (USB)")
-        }
+        if (ss != null) acceptThread = Thread({ acceptLoop(ss) }, "inkwire-accept").apply { start() }
         if (allowWifi) advertise(deviceName)
         checkAccessories()
     }
 
-    fun stop() {
-        running = false
+    private fun stopListener() {
+        listening = false
         nsdListener?.let {
             try { (context.getSystemService(Context.NSD_SERVICE) as NsdManager).unregisterService(it) } catch (_: Exception) {}
         }
@@ -67,13 +72,20 @@ class Connections(
         server = null
         acceptThread?.join(500)
         acceptThread = null
-        bridge.stopSession()
-        sessionThread?.join(2000)
-        sessionThread = null
     }
 
+    /** Shuts everything down (app exiting). */
+    fun shutdown() {
+        stopListener()
+        bridge.stopSessions()
+        val threads = synchronized(sessionThreads) { sessionThreads.toList() }
+        threads.forEach { it.join(2000) }
+    }
+
+    val hasSession: Boolean get() = synchronized(sessionThreads) { sessionThreads.isNotEmpty() }
+
     private fun acceptLoop(ss: ServerSocket) {
-        while (running) {
+        while (listening) {
             val sock: Socket = try { ss.accept() } catch (_: IOException) { break }
             try {
                 sock.tcpNoDelay = true
@@ -88,15 +100,15 @@ class Connections(
         }
     }
 
-    /** Called on start and when Android delivers USB_ACCESSORY_ATTACHED. */
+    /** Called on start and when Android delivers USB_ACCESSORY_ATTACHED (replug). */
     fun checkAccessories(fromIntent: UsbAccessory? = null) {
         val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
         val acc = fromIntent ?: usb.accessoryList?.firstOrNull {
             it.manufacturer == Proto.AOA_MANUFACTURER && it.model == Proto.AOA_MODEL
         } ?: return
         if (!usb.hasPermission(acc)) {
-            // Permission is granted automatically when we were launched by the accessory
-            // intent filter; otherwise the user re-plugs and accepts the dialog.
+            // Granted automatically when we were launched by the accessory intent filter;
+            // otherwise the user re-plugs and accepts the dialog.
             onStatus("USB accessory found; reconnect the cable and allow Inkwire")
             return
         }
@@ -108,27 +120,33 @@ class Connections(
     }
 
     private fun runSession(pfd: ParcelFileDescriptor, kind: String, cleanup: () -> Unit) {
-        synchronized(sessionLock) {
-            // Newest connection wins: stop the current one first.
-            sessionThread?.let {
-                bridge.stopSession()
-                it.join(2000)
+        val t = Thread({
+            Log.i(TAG, "session start: $kind")
+            try {
+                bridge.runSession(pfd.fd, wifiAddresses())
+            } finally {
+                try { pfd.close() } catch (_: IOException) {}
+                cleanup()
+                synchronized(sessionThreads) { sessionThreads.remove(Thread.currentThread()) }
+                Log.i(TAG, "session end: $kind")
             }
-            sessionThread = Thread({
-                Log.i(TAG, "session start: $kind")
-                onStatus("Connected via $kind")
-                try {
-                    bridge.runSession(pfd.fd)
-                } finally {
-                    try { pfd.close() } catch (_: IOException) {}
-                    cleanup()
-                    Log.i(TAG, "session end: $kind")
-                }
-            }, "inkwire-session").apply {
-                priority = Thread.MAX_PRIORITY
-                start()
-            }
-        }
+        }, "inkwire-session")
+        t.priority = Thread.MAX_PRIORITY
+        synchronized(sessionThreads) { sessionThreads.add(t) }
+        t.start()
+    }
+
+    /** "ip:port,..." for HELLO_DEVICE, so the host can fall back to Wi-Fi without mDNS. */
+    private fun wifiAddresses(): String {
+        if (!allowWifi) return ""
+        return try {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<Inet4Address>()
+                .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                .joinToString(",") { "${it.hostAddress}:${Proto.DEFAULT_PORT}" }
+        } catch (_: Exception) { "" }
     }
 
     private fun advertise(deviceName: String) {

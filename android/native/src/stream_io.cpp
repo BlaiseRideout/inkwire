@@ -2,16 +2,33 @@
 
 #include <cerrno>
 #include <cstring>
+#include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "inkwire/log.h"
 
 namespace inkwire {
 
-FdReader::FdReader(int fd, size_t chunk) : fd_(fd), buf_(chunk) {}
+FdReader::FdReader(int fd, size_t chunk, int timeout_ms, int wake_fd)
+    : fd_(fd), timeout_ms_(timeout_ms), wake_fd_(wake_fd), buf_(chunk) {}
 
 bool FdReader::refill() {
     for (;;) {
+        if (timeout_ms_ > 0 || wake_fd_ >= 0) {
+            pollfd p[2] = {{fd_, POLLIN, 0}, {wake_fd_, POLLIN, 0}};
+            int n = ::poll(p, wake_fd_ >= 0 ? 2 : 1, timeout_ms_ > 0 ? timeout_ms_ : -1);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) {
+                timed_out_ = true;
+                return false;
+            }
+            if (wake_fd_ >= 0 && (p[1].revents & POLLIN)) return false;
+            if (!(p[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+        }
         ssize_t r = ::read(fd_, buf_.data(), buf_.size());
         if (r > 0) {
             pos_ = 0;
@@ -52,7 +69,13 @@ bool FdReader::skip(size_t n) {
 bool FdWriter::write_all(const void *p, size_t n) {
     auto *b = static_cast<const uint8_t *>(p);
     while (n) {
-        ssize_t w = ::write(fd_, b, n);
+        // send(MSG_NOSIGNAL) so a closed peer gives EPIPE instead of killing the
+        // process with SIGPIPE; AOA fds are not sockets, so fall back to write().
+        ssize_t w = is_socket_ ? ::send(fd_, b, n, MSG_NOSIGNAL) : ::write(fd_, b, n);
+        if (w < 0 && is_socket_ && errno == ENOTSOCK) {
+            is_socket_ = false;
+            continue;
+        }
         if (w < 0) {
             if (errno == EINTR) continue;
             MV_LOGW("write failed: %s", std::strerror(errno));

@@ -26,7 +26,8 @@ object DeviceProbe {
 
     fun probe(activity: Activity): Info {
         @Suppress("DEPRECATION")
-        val display = activity.display ?: activity.windowManager.defaultDisplay
+        val display = (if (Build.VERSION.SDK_INT >= 30) activity.display else null)
+            ?: activity.windowManager.defaultDisplay
         val mode = display.mode
         // The app runs in landscape; report the long side as width.
         val w = max(mode.physicalWidth, mode.physicalHeight)

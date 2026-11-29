@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -26,6 +27,11 @@ struct DeviceInfo {
     std::vector<uint32_t> refresh_mhz;
     std::string name, app_version;
     bool wifi_assist = false;  // accept AUX_OFFER and open the Wi-Fi refine link
+    // End the session if the primary link is silent this long. The host PINGs
+    // once a second, so silence means the cable, Wi-Fi or host is gone.
+    int idle_timeout_ms = 3000;
+    // "ip:port,..." where the host can reach us over Wi-Fi (empty if disabled).
+    std::string wifi_addrs;
 };
 
 struct SessionCallbacks {
@@ -33,6 +39,18 @@ struct SessionCallbacks {
     std::function<void(uint32_t w, uint32_t h, uint32_t refresh_mhz)> on_configure;
     // Human-readable status for the UI ("connected to <host>", "disconnected").
     std::function<void(const std::string &)> on_status;
+    // The session is over. kind is an EndKind; message is for the UI.
+    std::function<void(int kind, const std::string &message)> on_ended;
+};
+
+// How a session ended (PROTOCOL.md §1.1). LOST means the link went away
+// without BYE: the host keeps the monitor and reconnects, so the device keeps
+// the last frame on screen (dimmed) and waits.
+enum EndKind {
+    END_LOST = 0,
+    END_ENDED = 1,         // BYE from either side: intentional end
+    END_HOST_SUSPEND = 4,  // host going to sleep; it reconnects after resume
+    END_REPLACED = 5,      // a newer session took over
 };
 
 // Protocol engine for one host session (PROTOCOL.md v0.1). The primary link's
@@ -45,8 +63,16 @@ public:
 
     // Blocking: runs the primary link on fd until it closes. Does not close fd.
     void run_primary(int fd);
-    // Asks the session to stop; unblocks by shutting down the fds.
+    // Asks the session to stop; unblocks the receive threads.
     void stop();
+    // Sends BYE (PROTOCOL.md §6) and stops. reason: INKW_BYE_*.
+    void end(uint32_t reason, const std::string &message);
+    // Why the session ended, for the UI.
+    std::string end_reason() const;
+    int end_kind() const;
+    // HELLO_HOST session_id (all zero until received). Equal ids across streams
+    // mean the same desktop session reconnected (PROTOCOL.md §1.1).
+    std::array<uint8_t, 16> host_session_id() const;
 
     // Surface lifecycle (UI thread). Target may be null while there is no surface.
     void set_target(PresentTarget *target);
@@ -104,6 +130,12 @@ private:
     uint64_t last_present_ns_ = 0;
 
     std::atomic<bool> stop_{false};
+    int wake_fd_ = -1;  // eventfd signalled by stop()
+    mutable std::mutex reason_mu_;
+    std::string end_reason_;
+    void set_end_reason(const std::string &r, int kind);
+    int end_kind_ = END_LOST;
+    std::array<uint8_t, 16> host_session_id_{};
     std::vector<int> fds_;
     std::mutex fds_mu_;
     std::vector<std::thread *> aux_threads_;

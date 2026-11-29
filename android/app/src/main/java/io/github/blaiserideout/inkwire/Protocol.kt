@@ -35,6 +35,13 @@ object Proto {
     const val TOUCH_DOWN = 1
     const val TOUCH_CANCELLED = 2
 
+    // Session end kinds reported by the native side (match EndKind in session.h).
+    const val END_LOST = 0
+    const val END_ENDED = 1
+    const val END_HOST_SUSPEND = 4
+    const val END_REPLACED = 5
+    const val RECONNECT_GRACE_MS = 30_000L
+
     const val DEV_BACKGROUND = 1
     const val DEV_FOREGROUND = 2
 }

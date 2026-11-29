@@ -14,15 +14,23 @@ namespace inkwire {
 // and serve exact-size reads out of the buffer.
 class FdReader {
 public:
-    explicit FdReader(int fd, size_t chunk = 256 * 1024);
+    // timeout_ms: give up if no byte arrives for this long (0 = wait forever).
+    // wake_fd: an eventfd/pipe; when it becomes readable, reads fail at once.
+    // AOA accessory fds can't be shut down like sockets, so this is how a
+    // session blocked in read() is stopped.
+    explicit FdReader(int fd, size_t chunk = 256 * 1024, int timeout_ms = 0, int wake_fd = -1);
     // Fills dst with exactly n bytes. Returns false on EOF/error.
     bool read_exact(void *dst, size_t n);
     bool skip(size_t n);
     uint64_t bytes_read() const { return total_; }
+    bool timed_out() const { return timed_out_; }
 
 private:
     bool refill();
     int fd_;
+    int timeout_ms_;
+    int wake_fd_;
+    bool timed_out_ = false;
     std::vector<uint8_t> buf_;
     size_t pos_ = 0, end_ = 0;
     uint64_t total_ = 0;
@@ -40,6 +48,7 @@ public:
 private:
     bool write_all(const void *p, size_t n);
     int fd_;
+    bool is_socket_ = true;
     std::mutex mu_;
     std::vector<uint8_t> scratch_;
 };

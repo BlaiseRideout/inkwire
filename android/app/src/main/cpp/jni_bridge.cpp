@@ -9,11 +9,13 @@
 
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "inkwire/log.h"
 #include "inkwire/session.h"
 #include "inkwire/targets.h"
+#include "inkwire_proto.h"
 
 using namespace inkwire;
 
@@ -22,13 +24,17 @@ namespace {
 struct App {
     JavaVM *vm = nullptr;
     jobject bridge = nullptr;  // global ref to the Kotlin NativeBridge instance
-    jmethodID on_configure = nullptr, on_status = nullptr;
+    jmethodID on_configure = nullptr, on_status = nullptr, on_ended = nullptr;
 
     VkContext ctx;
     DeviceInfo info;
 
-    std::mutex mu;  // guards session pointer + surface objects
+    std::mutex mu;  // guards session pointers + surface objects
+    // The session that owns the screen and sends input. A second connection
+    // (e.g. USB replugged while on Wi-Fi) runs alongside until its handshake
+    // completes, then takes over and the old one is dropped (PROTOCOL.md §1.1).
     Session *session = nullptr;
+    std::set<Session *> sessions;
     ANativeWindow *window = nullptr;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     std::unique_ptr<SwapchainTarget> swap;
@@ -41,7 +47,11 @@ JNIEnv *env_for(JavaVM *vm, bool *attached) {
     JNIEnv *env = nullptr;
     *attached = false;
     if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+#if defined(__ANDROID__)
         vm->AttachCurrentThread(&env, nullptr);
+#else  // desktop JDK jni.h (syntax checks only)
+        vm->AttachCurrentThread(reinterpret_cast<void **>(&env), nullptr);
+#endif
         *attached = true;
     }
     return env;
@@ -72,6 +82,7 @@ JNIEXPORT jlong JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_native
     jclass cls = env->GetObjectClass(self);
     a->on_configure = env->GetMethodID(cls, "onConfigure", "(III)V");
     a->on_status = env->GetMethodID(cls, "onStatus", "(Ljava/lang/String;)V");
+    a->on_ended = env->GetMethodID(cls, "onEnded", "(ILjava/lang/String;)V");
 
     a->info.panel_width = uint32_t(panel_w);
     a->info.panel_height = uint32_t(panel_h);
@@ -149,13 +160,34 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeS
 // Blocks for the whole session on fd (AOA accessory or TCP socket). The caller
 // keeps ownership of fd and closes it afterwards.
 JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeRunSession(JNIEnv *env, jobject,
-                                                                                          jlong h, jint fd) {
+                                                                                          jlong h, jint fd,
+                                                                                          jstring wifi_addrs) {
     App *a = from(h);
     JavaVM *vm = a->vm;
     jobject bridge = a->bridge;
-    jmethodID on_configure = a->on_configure, on_status = a->on_status;
+    jmethodID on_configure = a->on_configure, on_status = a->on_status, on_ended = a->on_ended;
+    DeviceInfo info = a->info;
+    const char *wa = env->GetStringUTFChars(wifi_addrs, nullptr);
+    info.wifi_addrs = wa;
+    env->ReleaseStringUTFChars(wifi_addrs, wa);
+
+    Session *self = nullptr;
     SessionCallbacks cb;
-    cb.on_configure = [=](uint32_t w, uint32_t hh, uint32_t r) {
+    cb.on_configure = [&, vm, bridge, on_configure](uint32_t w, uint32_t hh, uint32_t r) {
+        {
+            // Handshake done on this stream: it takes over the screen.
+            std::lock_guard<std::mutex> lock(a->mu);
+            if (a->session != self) {
+                Session *old = a->session;
+                if (old) {
+                    old->set_target(nullptr);
+                    old->stop();
+                }
+                a->session = self;
+                self->set_target(a->swap.get());
+                MV_LOGI("new connection took over the session");
+            }
+        }
         bool att;
         JNIEnv *e = env_for(vm, &att);
         e->CallVoidMethod(bridge, on_configure, jint(w), jint(hh), jint(r));
@@ -169,24 +201,42 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
         e->DeleteLocalRef(js);
         if (att) vm->DetachCurrentThread();
     };
-    (void)env;
-    Session session(&a->ctx, a->info, cb);
+    Session session(&a->ctx, info, cb);
+    self = &session;
     {
         std::lock_guard<std::mutex> lock(a->mu);
-        a->session = &session;
-        session.set_target(a->swap.get());
+        a->sessions.insert(&session);
+        if (!a->session) {
+            a->session = &session;
+            session.set_target(a->swap.get());
+        }
     }
     session.run_primary(fd);
+    bool was_current;
     {
         std::lock_guard<std::mutex> lock(a->mu);
-        a->session = nullptr;
+        a->sessions.erase(&session);
+        was_current = a->session == &session;
+        if (was_current) a->session = nullptr;
     }
+    // A stream that was replaced (or never took over) ends quietly.
+    int kind = was_current ? session.end_kind() : END_REPLACED;
+    jstring js = env->NewStringUTF(session.end_reason().c_str());
+    env->CallVoidMethod(bridge, on_ended, jint(kind), js);
+    env->DeleteLocalRef(js);
 }
 
 JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeStopSession(JNIEnv *, jobject, jlong h) {
     App *a = from(h);
     std::lock_guard<std::mutex> lock(a->mu);
-    if (a->session) a->session->stop();
+    for (Session *s : a->sessions) s->stop();
+}
+
+// Intentional end from the tablet: BYE reason 1, then tear down.
+JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeEndSession(JNIEnv *, jobject, jlong h) {
+    App *a = from(h);
+    std::lock_guard<std::mutex> lock(a->mu);
+    if (a->session) a->session->end(INKW_BYE_USER, "Ended on the tablet");
 }
 
 // Sends one message whose payload the Kotlin side has laid out in a direct

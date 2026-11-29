@@ -8,6 +8,7 @@ class NativeBridge(
     wifiAssist: Boolean,
     private val onConfigureCb: (width: Int, height: Int, refreshMhz: Int) -> Unit,
     private val onStatusCb: (String) -> Unit,
+    private val onEndedCb: (kind: Int, message: String) -> Unit,
 ) {
     private var handle: Long = nativeCreate(
         info.panelWidth, info.panelHeight, info.physicalWidthUm, info.physicalHeightUm,
@@ -19,9 +20,15 @@ class NativeBridge(
     val hasPyroWave: Boolean get() = handle != 0L && nativeHasPyroWave(handle)
 
     fun setSurface(surface: android.view.Surface?) { if (ok) nativeSetSurface(handle, surface) }
-    /** Blocks until the session on [fd] ends. Call from a background thread. */
-    fun runSession(fd: Int) { if (ok) nativeRunSession(handle, fd) }
-    fun stopSession() { if (ok) nativeStopSession(handle) }
+    /**
+     * Blocks until the session on [fd] ends. Call from a background thread. Several may run at
+     * once: a newer connection takes over the screen when its handshake completes.
+     */
+    fun runSession(fd: Int, wifiAddrs: String) { if (ok) nativeRunSession(handle, fd, wifiAddrs) }
+    /** Stops every running session without BYE (app shutting down). */
+    fun stopSessions() { if (ok) nativeStopSession(handle) }
+    /** Intentional end from the tablet: BYE reason 1. */
+    fun endSession() { if (ok) nativeEndSession(handle) }
     fun send(type: Int, buf: ByteBuffer, len: Int): Boolean = ok && nativeSend(handle, type, buf, len)
     fun setLowLatency(on: Boolean) { if (ok) nativeSetLowLatency(handle, on) }
 
@@ -35,6 +42,8 @@ class NativeBridge(
     private fun onConfigure(width: Int, height: Int, refreshMhz: Int) = onConfigureCb(width, height, refreshMhz)
     @Suppress("unused")
     private fun onStatus(status: String) = onStatusCb(status)
+    @Suppress("unused")
+    private fun onEnded(kind: Int, message: String) = onEndedCb(kind, message)
 
     private external fun nativeCreate(
         panelW: Int, panelH: Int, physWUm: Int, physHUm: Int, refreshMhz: IntArray, inputCaps: Int,
@@ -43,8 +52,9 @@ class NativeBridge(
     private external fun nativeDestroy(handle: Long)
     private external fun nativeHasPyroWave(handle: Long): Boolean
     private external fun nativeSetSurface(handle: Long, surface: android.view.Surface?)
-    private external fun nativeRunSession(handle: Long, fd: Int)
+    private external fun nativeRunSession(handle: Long, fd: Int, wifiAddrs: String)
     private external fun nativeStopSession(handle: Long)
+    private external fun nativeEndSession(handle: Long)
     private external fun nativeSend(handle: Long, type: Int, buf: ByteBuffer, len: Int): Boolean
     private external fun nativeSetLowLatency(handle: Long, on: Boolean)
 

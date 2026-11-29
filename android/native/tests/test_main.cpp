@@ -1,8 +1,10 @@
 // Linux tests for the client core. Runs a fake host over a socketpair against
 // the real Session + Vulkan compositor (lavapipe in CI) and checks pixels.
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <algorithm>
 #include <cmath>
@@ -305,6 +307,87 @@ static void test_session(VkContext &ctx) {
     close(av[1]);
 }
 
+// Link loss / intentional end / host suspend (PROTOCOL.md §1.1).
+static void test_lifecycle(VkContext &ctx) {
+    // 1) A blocked read on a non-socket fd (like AOA) is released by the wake fd.
+    {
+        int pfd[2];
+        CHECK(pipe(pfd) == 0);
+        int wfd = eventfd(0, EFD_CLOEXEC);
+        FdReader r(pfd[0], 4096, 0, wfd);
+        auto t0 = std::chrono::steady_clock::now();
+        std::thread waker([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            uint64_t one = 1;
+            CHECK(write(wfd, &one, 8) == 8);
+        });
+        uint8_t b;
+        CHECK(!r.read_exact(&b, 1));
+        waker.join();
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        close(pfd[0]);
+        close(pfd[1]);
+        close(wfd);
+    }
+    auto run = [&](int timeout_ms, const std::function<void(FakeHost &, Session &)> &script, int want_kind) {
+        int sv[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        DeviceInfo info;
+        info.panel_width = 64;
+        info.panel_height = 64;
+        info.idle_timeout_ms = timeout_ms;
+        info.wifi_addrs = "192.168.1.5:47820";
+        int got_kind = -1;
+        SessionCallbacks cb;
+        cb.on_ended = [&](int k, const std::string &) { got_kind = k; };
+        Session session(&ctx, info, cb);
+        std::thread client([&] { session.run_primary(sv[0]); });
+        FakeHost host(sv[1]);
+        std::vector<uint8_t> p;
+        CHECK(host.expect(INKW_HELLO_DEVICE, p));
+        // trailing wifi_addrs string after name + version
+        size_t off = sizeof(inkw_hello_device);
+        for (int i = 0; i < 2; i++) off += 2 + (p[off] | (p[off + 1] << 8));
+        uint16_t n = uint16_t(p[off] | (p[off + 1] << 8));
+        CHECK(std::string(reinterpret_cast<char *>(&p[off + 2]), n) == "192.168.1.5:47820");
+        host.hello_and_configure(1, 64, 64);
+        CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+        script(host, session);
+        client.join();
+        CHECK(got_kind == want_kind);
+        close(sv[0]);
+        close(sv[1]);
+    };
+    // 2) Silence for longer than the idle timeout => LOST.
+    auto t0 = std::chrono::steady_clock::now();
+    run(300, [](FakeHost &, Session &) {}, END_LOST);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+    // 3) Host suspend BYE => HOST_SUSPEND.
+    run(0, [](FakeHost &h, Session &) {
+        uint8_t bye[6] = {4, 0, 0, 0, 0, 0};
+        h.w.send(INKW_BYE, bye, sizeof(bye));
+    }, END_HOST_SUSPEND);
+    // 4) Device ends the session: BYE reason 1 reaches the host, kind ENDED.
+    run(0, [](FakeHost &h, Session &s) {
+        s.end(INKW_BYE_USER, "bye");
+        std::vector<uint8_t> p;
+        CHECK(h.expect(INKW_BYE, p));
+        uint32_t reason;
+        std::memcpy(&reason, p.data(), 4);
+        CHECK(reason == INKW_BYE_USER);
+    }, END_ENDED);
+    // 5) PINGs keep a session alive past the idle timeout.
+    run(300, [](FakeHost &h, Session &s) {
+        for (int i = 0; i < 6; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            inkw_ping ping{uint32_t(i), 0, 1};
+            h.w.send(INKW_PING, &ping, sizeof(ping));
+        }
+        CHECK(s.connected());
+        ::shutdown(h.fd, SHUT_RDWR);
+    }, END_LOST);
+}
+
 #if INKWIRE_WITH_PYROWAVE
 // Encodes a synthetic image with PyroWave (separate device, CPU input path),
 // sends it as a PYROWAVE update and checks the decoded canvas is close.
@@ -419,6 +502,7 @@ int main() {
         return 2;
     }
     test_session(ctx);
+    test_lifecycle(ctx);
 #if INKWIRE_WITH_PYROWAVE
     // PyroWave's own C test crashes on lavapipe (software Vulkan), so the
     // round trip only runs where a real GPU is available: INKWIRE_TEST_PYROWAVE=1.
