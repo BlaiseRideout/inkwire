@@ -110,7 +110,9 @@ void SwapchainTarget::destroy() {
 }
 
 bool SwapchainTarget::acquire(TargetImage &out) {
-    if (!swapchain_ || out_of_date_) return false;
+    // Recreate on the render thread after a resize/rotation reported out-of-date.
+    if (out_of_date_ && !recreate()) return false;
+    if (!swapchain_) return false;
     VkSemaphore sem = acquire_sems_[acquire_idx_];
     uint32_t index = 0;
     VkResult r = vkAcquireNextImageKHR(ctx_->device, swapchain_, UINT64_MAX, sem, VK_NULL_HANDLE, &index);
@@ -118,6 +120,7 @@ bool SwapchainTarget::acquire(TargetImage &out) {
         out_of_date_ = true;
         return false;
     }
+    if (r == VK_SUBOPTIMAL_KHR) out_of_date_ = true;  // use this image, rebuild next frame
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;
     acquire_idx_ = (acquire_idx_ + 1) % uint32_t(acquire_sems_.size());
     out.image = images_[index];
@@ -139,7 +142,7 @@ bool SwapchainTarget::present(VkQueue queue, const TargetImage &img) {
     VkResult r = vkQueuePresentKHR(queue, &pi);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
         out_of_date_ = true;
-        return false;
+        return r == VK_SUBOPTIMAL_KHR;  // suboptimal still presented
     }
     return r == VK_SUCCESS;
 }

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A pen nib over a wire. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M54,26 L66,54 L58,74 L50,74 L42,54 Z" />
+    <path android:fillColor="#1E2A3A"
+        android:pathData="M53,40 L55,40 L55,60 L53,60 Z" />
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="3" android:fillColor="#00000000"
+        android:pathData="M54,74 C54,84 34,80 30,88" />
+</vector>

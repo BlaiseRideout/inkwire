@@ -1,0 +1,211 @@
+// JNI glue between the Kotlin app and the native client core.
+//
+// Threading: the Kotlin connection thread calls nativeRunSession(fd), which
+// blocks while it receives, decodes and presents frames. The UI thread calls
+// nativeSetSurface on SurfaceHolder callbacks and nativeSend for input.
+#include <android/native_window_jni.h>
+#include <jni.h>
+#include <unistd.h>
+
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include "inkwire/log.h"
+#include "inkwire/session.h"
+#include "inkwire/targets.h"
+
+using namespace inkwire;
+
+namespace {
+
+struct App {
+    JavaVM *vm = nullptr;
+    jobject bridge = nullptr;  // global ref to the Kotlin NativeBridge instance
+    jmethodID on_configure = nullptr, on_status = nullptr;
+
+    VkContext ctx;
+    DeviceInfo info;
+
+    std::mutex mu;  // guards session pointer + surface objects
+    Session *session = nullptr;
+    ANativeWindow *window = nullptr;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    std::unique_ptr<SwapchainTarget> swap;
+    bool low_latency = true;
+};
+
+App *from(jlong h) { return reinterpret_cast<App *>(h); }
+
+JNIEnv *env_for(JavaVM *vm, bool *attached) {
+    JNIEnv *env = nullptr;
+    *attached = false;
+    if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+        vm->AttachCurrentThread(&env, nullptr);
+        *attached = true;
+    }
+    return env;
+}
+
+void destroy_surface_locked(App *a) {
+    if (a->session) a->session->set_target(nullptr);  // waits for an in-flight present
+    if (a->swap) {
+        a->swap->destroy();
+        a->swap.reset();
+    }
+    if (a->surface) vkDestroySurfaceKHR(a->ctx.instance, a->surface, nullptr);
+    a->surface = VK_NULL_HANDLE;
+    if (a->window) ANativeWindow_release(a->window);
+    a->window = nullptr;
+}
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeCreate(
+    JNIEnv *env, jobject self, jint panel_w, jint panel_h, jint phys_w_um, jint phys_h_um, jintArray refresh_mhz,
+    jint input_caps, jint max_touch, jint pen_tilt_deg, jstring name, jstring version, jboolean wifi_assist) {
+    auto *a = new App();
+    env->GetJavaVM(&a->vm);
+    a->bridge = env->NewGlobalRef(self);
+    jclass cls = env->GetObjectClass(self);
+    a->on_configure = env->GetMethodID(cls, "onConfigure", "(III)V");
+    a->on_status = env->GetMethodID(cls, "onStatus", "(Ljava/lang/String;)V");
+
+    a->info.panel_width = uint32_t(panel_w);
+    a->info.panel_height = uint32_t(panel_h);
+    a->info.physical_width_um = uint32_t(phys_w_um);
+    a->info.physical_height_um = uint32_t(phys_h_um);
+    a->info.input_caps = uint32_t(input_caps);
+    a->info.max_touch_points = uint16_t(max_touch);
+    a->info.pen_max_tilt_deg = uint16_t(pen_tilt_deg);
+    a->info.wifi_assist = wifi_assist;
+    jsize n = env->GetArrayLength(refresh_mhz);
+    jint *r = env->GetIntArrayElements(refresh_mhz, nullptr);
+    for (jsize i = 0; i < n; i++) a->info.refresh_mhz.push_back(uint32_t(r[i]));
+    env->ReleaseIntArrayElements(refresh_mhz, r, JNI_ABORT);
+    const char *s = env->GetStringUTFChars(name, nullptr);
+    a->info.name = s;
+    env->ReleaseStringUTFChars(name, s);
+    s = env->GetStringUTFChars(version, nullptr);
+    a->info.app_version = s;
+    env->ReleaseStringUTFChars(version, s);
+
+    if (!a->ctx.init({VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME}, true)) {
+        MV_LOGE("Vulkan init failed");
+        env->DeleteGlobalRef(a->bridge);
+        delete a;
+        return 0;
+    }
+    return reinterpret_cast<jlong>(a);
+}
+
+JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeDestroy(JNIEnv *env, jobject, jlong h) {
+    App *a = from(h);
+    if (!a) return;
+    {
+        std::lock_guard<std::mutex> lock(a->mu);
+        destroy_surface_locked(a);
+    }
+    a->ctx.destroy();
+    env->DeleteGlobalRef(a->bridge);
+    delete a;
+}
+
+JNIEXPORT jboolean JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeHasPyroWave(JNIEnv *, jobject,
+                                                                                                jlong h) {
+    return from(h)->ctx.pyrowave_capable;
+}
+
+JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeSetSurface(JNIEnv *env, jobject, jlong h,
+                                                                                          jobject surface) {
+    App *a = from(h);
+    std::lock_guard<std::mutex> lock(a->mu);
+    destroy_surface_locked(a);
+    if (!surface) return;
+    a->window = ANativeWindow_fromSurface(env, surface);
+    auto create = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
+        vkGetInstanceProcAddr(a->ctx.instance, "vkCreateAndroidSurfaceKHR"));
+    VkAndroidSurfaceCreateInfoKHR ci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
+    ci.window = a->window;
+    if (!create || create(a->ctx.instance, &ci, nullptr, &a->surface) != VK_SUCCESS) {
+        MV_LOGE("vkCreateAndroidSurfaceKHR failed");
+        destroy_surface_locked(a);
+        return;
+    }
+    a->swap = std::make_unique<SwapchainTarget>();
+    if (!a->swap->create(&a->ctx, a->surface,
+                         a->low_latency ? PresentPreference::LowLatency : PresentPreference::Vsync)) {
+        destroy_surface_locked(a);
+        return;
+    }
+    if (a->session) {
+        a->session->set_target(a->swap.get());
+        a->session->redraw();
+    }
+}
+
+// Blocks for the whole session on fd (AOA accessory or TCP socket). The caller
+// keeps ownership of fd and closes it afterwards.
+JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeRunSession(JNIEnv *env, jobject,
+                                                                                          jlong h, jint fd) {
+    App *a = from(h);
+    JavaVM *vm = a->vm;
+    jobject bridge = a->bridge;
+    jmethodID on_configure = a->on_configure, on_status = a->on_status;
+    SessionCallbacks cb;
+    cb.on_configure = [=](uint32_t w, uint32_t hh, uint32_t r) {
+        bool att;
+        JNIEnv *e = env_for(vm, &att);
+        e->CallVoidMethod(bridge, on_configure, jint(w), jint(hh), jint(r));
+        if (att) vm->DetachCurrentThread();
+    };
+    cb.on_status = [=](const std::string &s) {
+        bool att;
+        JNIEnv *e = env_for(vm, &att);
+        jstring js = e->NewStringUTF(s.c_str());
+        e->CallVoidMethod(bridge, on_status, js);
+        e->DeleteLocalRef(js);
+        if (att) vm->DetachCurrentThread();
+    };
+    (void)env;
+    Session session(&a->ctx, a->info, cb);
+    {
+        std::lock_guard<std::mutex> lock(a->mu);
+        a->session = &session;
+        session.set_target(a->swap.get());
+    }
+    session.run_primary(fd);
+    {
+        std::lock_guard<std::mutex> lock(a->mu);
+        a->session = nullptr;
+    }
+}
+
+JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeStopSession(JNIEnv *, jobject, jlong h) {
+    App *a = from(h);
+    std::lock_guard<std::mutex> lock(a->mu);
+    if (a->session) a->session->stop();
+}
+
+// Sends one message whose payload the Kotlin side has laid out in a direct
+// ByteBuffer (little endian, PROTOCOL.md §7).
+JNIEXPORT jboolean JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeSend(JNIEnv *env, jobject, jlong h,
+                                                                                        jint type, jobject buf,
+                                                                                        jint len) {
+    App *a = from(h);
+    void *p = env->GetDirectBufferAddress(buf);
+    if (!p) return false;
+    // Session::send is thread-safe; the session pointer is only cleared after
+    // run_primary returns, under mu.
+    std::lock_guard<std::mutex> lock(a->mu);
+    return a->session && a->session->send(uint16_t(type), p, uint32_t(len));
+}
+
+JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeSetLowLatency(JNIEnv *, jobject, jlong h,
+                                                                                             jboolean on) {
+    from(h)->low_latency = on;
+}
+
+}  // extern "C"
