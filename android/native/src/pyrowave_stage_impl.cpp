@@ -71,7 +71,8 @@ public:
     }
 
     bool decode(Compositor::Slot *slot, Compositor &comp, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                uint8_t chroma, uint32_t num_packets, const uint8_t *data, size_t len) override {
+                uint8_t chroma, uint32_t num_packets, const uint8_t *data, size_t len,
+                const std::vector<Region> &regions) override {
         if ((w | h) & 1) return false;
         // Granite keeps per-thread state; pyrowave_c only registers the calling
         // thread in some entry points (not decoder_create), and we call it from
@@ -138,9 +139,13 @@ public:
 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &e->set, 0, nullptr);
-        int32_t pc[4] = {int32_t(x), int32_t(y), int32_t(w), int32_t(h)};
-        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
-        vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
+        for (const Region &r : regions) {
+            if (!r.w || !r.h || r.x + r.w > w || r.y + r.h > h) continue;
+            int32_t pc[8] = {int32_t(x), int32_t(y), int32_t(w), int32_t(h),
+                             int32_t(r.x), int32_t(r.y), int32_t(r.w), int32_t(r.h)};
+            vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+            vkCmdDispatch(cmd, (r.w + 7) / 8, (r.h + 7) / 8, 1);
+        }
         slot->has_gpu_work = true;
         return true;
     }
@@ -170,7 +175,7 @@ private:
         lci.pBindings = b;
         if (vkCreateDescriptorSetLayout(d, &lci, nullptr, &set_layout_) != VK_SUCCESS) return false;
 
-        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+        VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
         VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pli.setLayoutCount = 1;
         pli.pSetLayouts = &set_layout_;
