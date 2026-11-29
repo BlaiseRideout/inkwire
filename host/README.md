@@ -18,10 +18,11 @@ somewhere else.
 
 **Launch at login** can also be switched from the tray menu or with
 `inkwire-host --autostart on|off`. It writes `~/.config/autostart/inkwire.desktop`
-(run by KDE, GNOME, and Hyprland/Sway started through uwsm or systemd). Plain
-Hyprland doesn't read that, so it also adds one `exec-once = …  # inkwire-autostart`
-line to `~/.config/hypr/hyprland.conf` (editing through a symlink if your config
-lives in a dotfiles repo) and removes it when turned off. Only one
+(run by KDE, GNOME, and Hyprland/Sway configs that run `dex -a`, uwsm or
+systemd's xdg-autostart). If your `hyprland.conf` (or a file it `source`s)
+runs none of those, it also adds one `exec-once = …  # inkwire-autostart` line
+to it (editing through a symlink if your config lives in a dotfiles repo) and
+removes it when turned off. Only one
 `inkwire-host` runs at a time, so starting it twice is harmless. At login it
 waits quietly in the tray until the tablet connects.
 

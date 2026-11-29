@@ -1,10 +1,11 @@
 //! "Launch at login".
 //!
 //! Writes an XDG autostart entry (`~/.config/autostart/inkwire.desktop`),
-//! which KDE, GNOME, and Hyprland/Sway sessions started through uwsm or
-//! systemd run. Plain Hyprland ignores XDG autostart, so if a Hyprland config
-//! exists we also add one marked `exec-once` line to it (and remove it again
-//! when turned off). Starting twice is harmless: the host is single-instance.
+//! which KDE, GNOME, and Hyprland/Sway sessions that run `dex -a`, uwsm or
+//! systemd's xdg-autostart generator pick up. Plain Hyprland ignores XDG
+//! autostart, so if the Hyprland config doesn't run one of those we also add
+//! one marked `exec-once` line to it (and remove it again when turned off).
+//! Starting twice is harmless: the host is single-instance.
 
 use anyhow::{Context, Result};
 use log::{info, warn};
@@ -69,6 +70,40 @@ pub fn set(enabled: bool) -> Result<()> {
     Ok(())
 }
 
+/// Does this Hyprland config (or a file it `source`s) already run XDG
+/// autostart entries, via dex, uwsm or systemd's xdg-autostart?
+fn hyprland_runs_xdg_autostart(conf: &Path) -> bool {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut todo = vec![conf.to_path_buf()];
+    let mut seen = Vec::new();
+    while let Some(f) = todo.pop() {
+        if seen.contains(&f) || seen.len() > 64 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        let dir = f.parent().map(Path::to_path_buf).unwrap_or_default();
+        seen.push(f);
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((key, val)) = line.split_once('=') else { continue };
+            let (key, val) = (key.trim(), val.trim());
+            if key.starts_with("exec") {
+                let runs = val.split(|c: char| c.is_whitespace() || c == ';' || c == '&').any(|w| {
+                    let w = w.rsplit('/').next().unwrap_or(w);
+                    w == "dex" || w == "uwsm" || w.contains("xdg-autostart")
+                });
+                if runs {
+                    return true;
+                }
+            } else if key == "source" && !val.contains('*') {
+                let p = val.strip_prefix("~/").map(|r| PathBuf::from(&home).join(r)).unwrap_or_else(|| dir.join(val));
+                todo.push(p);
+            }
+        }
+    }
+    false
+}
+
 /// Add or remove our marked `exec-once` line. Writes through symlinks, so a
 /// config kept in a dotfiles repo is edited in place.
 fn set_hyprland(conf: &Path, enabled: bool, exe: &str) -> Result<()> {
@@ -76,6 +111,7 @@ fn set_hyprland(conf: &Path, enabled: bool, exe: &str) -> Result<()> {
     let text = std::fs::read_to_string(&target)?;
     let mut kept: Vec<&str> = text.lines().filter(|l| !l.trim_end().ends_with(MARK)).collect();
     let had = kept.len() != text.lines().count();
+    let enabled = enabled && !hyprland_runs_xdg_autostart(conf);
     if enabled {
         let line = format!("exec-once = {exe}  {MARK}");
         kept.push(&line);
@@ -123,6 +159,12 @@ mod tests {
         assert!(on.starts_with(orig));
         set_hyprland(&conf, false, "/usr/bin/inkwire-host").unwrap();
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), orig);
+
+        // With dex in a sourced file, the XDG entry is enough: no edit.
+        std::fs::write(dir.join("autostart.conf"), "exec-once = /usr/bin/dex -a -s ~/.config/autostart\n").unwrap();
+        std::fs::write(&conf, format!("{orig}source = autostart.conf\n")).unwrap();
+        set_hyprland(&conf, true, "/usr/bin/inkwire-host").unwrap();
+        assert!(!std::fs::read_to_string(&conf).unwrap().contains(MARK));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
