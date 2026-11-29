@@ -1,0 +1,128 @@
+//! "Launch at login".
+//!
+//! Writes an XDG autostart entry (`~/.config/autostart/inkwire.desktop`),
+//! which KDE, GNOME, and Hyprland/Sway sessions started through uwsm or
+//! systemd run. Plain Hyprland ignores XDG autostart, so if a Hyprland config
+//! exists we also add one marked `exec-once` line to it (and remove it again
+//! when turned off). Starting twice is harmless: the host is single-instance.
+
+use anyhow::{Context, Result};
+use log::{info, warn};
+use std::path::{Path, PathBuf};
+
+const MARK: &str = "# inkwire-autostart";
+
+fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+}
+
+pub fn desktop_entry_path() -> PathBuf {
+    config_dir().join("autostart").join("inkwire.desktop")
+}
+
+fn hyprland_conf() -> PathBuf {
+    config_dir().join("hypr").join("hyprland.conf")
+}
+
+pub fn is_enabled() -> bool {
+    desktop_entry_path().exists()
+}
+
+fn exe() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
+        .filter(|p| !p.ends_with(" (deleted)"))
+        .unwrap_or_else(|| "inkwire-host".into())
+}
+
+pub fn set(enabled: bool) -> Result<()> {
+    let entry = desktop_entry_path();
+    let exe = exe();
+    if enabled {
+        let body = format!(
+            "[Desktop Entry]\nType=Application\nName=Inkwire\nComment=Use an Android tablet as a pen display\n\
+             Exec={exe}\nIcon=input-tablet\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        );
+        std::fs::create_dir_all(entry.parent().unwrap())?;
+        std::fs::write(&entry, body).with_context(|| format!("writing {}", entry.display()))?;
+        info!("launch at login: on ({})", entry.display());
+    } else {
+        match std::fs::remove_file(&entry) {
+            Ok(()) => info!("launch at login: off"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", entry.display())),
+        }
+    }
+    let conf = hyprland_conf();
+    if conf.exists()
+        && let Err(e) = set_hyprland(&conf, enabled, &exe)
+    {
+        warn!(
+            "could not update {} ({e:#}); add `exec-once = {exe}` to your Hyprland config yourself",
+            conf.display()
+        );
+    }
+    Ok(())
+}
+
+/// Add or remove our marked `exec-once` line. Writes through symlinks, so a
+/// config kept in a dotfiles repo is edited in place.
+fn set_hyprland(conf: &Path, enabled: bool, exe: &str) -> Result<()> {
+    let target = std::fs::canonicalize(conf)?;
+    let text = std::fs::read_to_string(&target)?;
+    let mut kept: Vec<&str> = text.lines().filter(|l| !l.trim_end().ends_with(MARK)).collect();
+    let had = kept.len() != text.lines().count();
+    if enabled {
+        let line = format!("exec-once = {exe}  {MARK}");
+        kept.push(&line);
+        let out = kept.join("\n") + "\n";
+        if out != text {
+            std::fs::write(&target, out)?;
+            info!("added an exec-once line to {}", target.display());
+        }
+    } else if had {
+        std::fs::write(&target, kept.join("\n") + "\n")?;
+        info!("removed the exec-once line from {}", target.display());
+    }
+    Ok(())
+}
+
+/// Hold an exclusive lock for the life of the process. Returns `None` if
+/// another inkwire-host already holds it.
+pub fn single_instance() -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("inkwire-host.lock"))
+        .ok()?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { Some(f) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyprland_line_round_trip() {
+        let dir = std::env::temp_dir().join(format!("inkwire-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = dir.join("hyprland.conf");
+        let orig = "monitor = , preferred, auto, 1\nexec-once = waybar\n";
+        std::fs::write(&conf, orig).unwrap();
+        set_hyprland(&conf, true, "/usr/bin/inkwire-host").unwrap();
+        set_hyprland(&conf, true, "/usr/bin/inkwire-host").unwrap();
+        let on = std::fs::read_to_string(&conf).unwrap();
+        assert_eq!(on.matches(MARK).count(), 1);
+        assert!(on.starts_with(orig));
+        set_hyprland(&conf, false, "/usr/bin/inkwire-host").unwrap();
+        assert_eq!(std::fs::read_to_string(&conf).unwrap(), orig);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

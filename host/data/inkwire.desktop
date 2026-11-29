@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Inkwire
+GenericName=Tablet Display
+Comment=Use an Android tablet as a pen display and touchscreen
+Exec=inkwire-host
+Icon=input-tablet
+Terminal=false
+StartupNotify=false
+Categories=Utility;Graphics;
+Keywords=tablet;pen;stylus;drawing;display;android;monitor;

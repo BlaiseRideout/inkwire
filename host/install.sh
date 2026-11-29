@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Build and install the Inkwire desktop host for the current user.
+#
+#   ./install.sh                 build, install to ~/.local, add the menu entry
+#   ./install.sh --autostart     ...and launch at login
+#   ./install.sh --uinput        ...and give your user access to /dev/uinput (sudo)
+#   ./install.sh --prefix /usr/local   (needs write access there)
+#   ./install.sh --uninstall
+set -euo pipefail
+
+prefix="${PREFIX:-$HOME/.local}"
+autostart=""
+uinput=0
+uninstall=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prefix) prefix="$2"; shift 2 ;;
+        --prefix=*) prefix="${1#*=}"; shift ;;
+        --autostart) autostart=on; shift ;;
+        --no-autostart) autostart=off; shift ;;
+        --uinput) uinput=1; shift ;;
+        --uninstall) uninstall=1; shift ;;
+        -h|--help) sed -n '2,9s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+    esac
+done
+
+bin="$prefix/bin/inkwire-host"
+desktop="$prefix/share/applications/inkwire.desktop"
+cd "$(dirname "$(readlink -f "$0")")"
+
+if [ "$uninstall" = 1 ]; then
+    [ -x "$bin" ] && "$bin" --autostart off || true
+    rm -f "$bin" "$desktop"
+    command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
+    echo "Removed Inkwire from $prefix."
+    exit 0
+fi
+
+command -v cargo >/dev/null || { echo "cargo not found: install Rust from https://rustup.rs" >&2; exit 1; }
+echo "Building inkwire-host…"
+cargo build --release --locked --bin inkwire-host
+
+install -Dm755 target/release/inkwire-host "$bin"
+# Absolute Exec so the menu entry works even if $prefix/bin isn't on PATH.
+mkdir -p "$(dirname "$desktop")"
+sed "s|^Exec=.*|Exec=$bin|" data/inkwire.desktop > "$desktop"
+chmod 644 "$desktop"
+command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
+echo "Installed $bin"
+echo "Installed $desktop (Inkwire in your app launcher)"
+
+if [ -n "$autostart" ]; then
+    "$bin" --autostart "$autostart"
+fi
+
+if [ "$uinput" = 1 ]; then
+    echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' |
+        sudo tee /etc/udev/rules.d/60-inkwire-uinput.rules >/dev/null
+    sudo usermod -aG input "$USER"
+    sudo udevadm control --reload && sudo udevadm trigger
+    echo "Gave $USER access to /dev/uinput. Log out and back in for it to apply."
+elif [ ! -w /dev/uinput ]; then
+    echo "Note: you can't write /dev/uinput yet, so pen and touch won't work. Run: $0 --uinput"
+fi
+
+command -v adb >/dev/null || echo "Note: adb not found. Install android-tools (adb) to connect over USB."
+case ":$PATH:" in
+    *":$prefix/bin:"*) ;;
+    *) echo "Note: $prefix/bin is not on your PATH (the menu entry works anyway)." ;;
+esac

@@ -4,6 +4,27 @@ Linux side of Inkwire: creates a virtual monitor sized for the tablet,
 streams it to the Android app, and turns pen/touch from the tablet into
 virtual input devices. Works on **Hyprland** and **Sway** (wlroots).
 
+## Install
+
+```sh
+./install.sh                # build, install to ~/.local/bin, add "Inkwire" to your app launcher
+./install.sh --autostart    # ...and launch at login
+./install.sh --uinput       # ...and give your user access to /dev/uinput (uses sudo; log out and back in)
+./install.sh --uninstall
+```
+
+Needs Rust (`cargo`) and `adb` (android-tools). `--prefix DIR` installs
+somewhere else.
+
+**Launch at login** can also be switched from the tray menu or with
+`inkwire-host --autostart on|off`. It writes `~/.config/autostart/inkwire.desktop`
+(run by KDE, GNOME, and Hyprland/Sway started through uwsm or systemd). Plain
+Hyprland doesn't read that, so it also adds one `exec-once = …  # inkwire-autostart`
+line to `~/.config/hypr/hyprland.conf` (editing through a symlink if your config
+lives in a dotfiles repo) and removes it when turned off. Only one
+`inkwire-host` runs at a time, so starting it twice is harmless. At login it
+waits quietly in the tray until the tablet connects.
+
 ## Build
 
 ```sh
@@ -29,7 +50,7 @@ Encoding needs a Vulkan 1.3 GPU (any recent NVIDIA/AMD/Intel driver).
 ### Input permissions
 
 The host creates uinput devices, so your user needs write access to
-`/dev/uinput`:
+`/dev/uinput` (`./install.sh --uinput` does this):
 
 ```sh
 echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-inkwire-uinput.rules

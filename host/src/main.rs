@@ -92,6 +92,15 @@ struct Args {
     /// Exit after the first session instead of reconnecting.
     #[arg(long)]
     once: bool,
+    /// Turn launch at login on or off, then exit (also in the tray menu).
+    #[arg(long, value_enum, value_name = "on|off")]
+    autostart: Option<OnOff>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -107,6 +116,13 @@ fn parse_pos(s: &str) -> Result<(i32, i32), String> {
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let a = Args::parse();
+    if let Some(v) = a.autostart {
+        return inkwire_host::autostart::set(matches!(v, OnOff::On));
+    }
+    let Some(_lock) = inkwire_host::autostart::single_instance() else {
+        info!("inkwire-host is already running");
+        return Ok(());
+    };
     let opts = session::Options {
         size: a.size,
         max_refresh: a.refresh,

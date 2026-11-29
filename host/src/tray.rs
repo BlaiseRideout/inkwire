@@ -5,7 +5,7 @@
 
 use crate::session::Control;
 use ksni::blocking::TrayMethods;
-use ksni::menu::{MenuItem, StandardItem, SubMenu};
+use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -14,6 +14,7 @@ struct Tray {
     ctl: Arc<Control>,
     status: crate::session::Status,
     idle: bool,
+    autostart: bool,
 }
 
 impl ksni::Tray for Tray {
@@ -69,6 +70,22 @@ impl ksni::Tray for Tray {
                 .into(),
             );
         }
+        items.push(MenuItem::Separator);
+        items.push(
+            CheckmarkItem {
+                label: "Launch at login".into(),
+                checked: self.autostart,
+                activate: Box::new(|t: &mut Self| {
+                    let on = !t.autostart;
+                    match crate::autostart::set(on) {
+                        Ok(()) => t.autostart = on,
+                        Err(e) => log::warn!("could not change launch at login: {e:#}"),
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         items.push(
             SubMenu {
                 label: "Quit Inkwire…".into(),
@@ -110,7 +127,7 @@ impl Tray {
 pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
     // assume_sni_available: keep the item exported even if no tray host
     // (e.g. Waybar) is running yet, so it shows up when one starts.
-    let handle = Tray { ctl: ctl.clone(), status: Default::default(), idle: false }
+    let handle = Tray { ctl: ctl.clone(), status: Default::default(), idle: false, autostart: crate::autostart::is_enabled() }
         .assume_sni_available(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("starting tray icon: {e}"))?;
@@ -118,9 +135,11 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
         loop {
             let status = ctl.status.lock().unwrap().clone();
             let idle = ctl.idle.load(Ordering::SeqCst);
+            let autostart = crate::autostart::is_enabled();
             if handle.update(|t| {
                 t.status = status;
                 t.idle = idle;
+                t.autostart = autostart;
             })
             .is_none()
             {
