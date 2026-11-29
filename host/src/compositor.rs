@@ -350,8 +350,12 @@ mod hypr {
         let rule = format!("{name},{}x{}@{:.3},{pos},{}", spec.width, spec.height, hz, spec.scale);
         let mode = format!("{}x{}@{:.3}", spec.width, spec.height, hz);
         let r = set_monitor(&name, &mode, user_pos.as_deref(), spec.scale, &rule).and_then(|_| {
-            // Monitor rules apply asynchronously; poll briefly.
-            for _ in 0..20 {
+            // Monitor rules apply asynchronously, and a config reload meanwhile
+            // drops them: poll for 3 s, re-sending the rule every 500 ms.
+            for i in 1..=60 {
+                if i % 10 == 0 {
+                    set_monitor(&name, &mode, user_pos.as_deref(), spec.scale, &rule)?;
+                }
                 if let Some(m) = monitors()?.into_iter().find(|m| m["name"] == name.as_str())
                     && m["width"] == spec.width && m["height"] == spec.height {
                         info!("virtual output {name} {}x{}@{:.2}Hz at {},{} (scale {})", spec.width, spec.height, m["refreshRate"].as_f64().unwrap_or(0.0), m["x"], m["y"], spec.scale);

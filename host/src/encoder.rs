@@ -252,6 +252,15 @@ impl Encoder {
         (updates, full, stats)
     }
 
+    /// The screen has been still for a while: every tile counts as settled,
+    /// so refine lossy tiles (up to `budget` bytes) without a new capture.
+    pub fn idle_refinement(&mut self, budget: usize) -> Vec<Update> {
+        for a in &mut self.age {
+            *a = (*a).max(REFINE_AFTER_FRAMES);
+        }
+        self.refinement(budget)
+    }
+
     /// Lossless updates for lossy tiles that have settled, up to `budget` bytes.
     /// Marks the refined tiles lossless.
     pub fn refinement(&mut self, budget: usize) -> Vec<Update> {
@@ -558,5 +567,25 @@ mod tests {
         // Damage reported but nothing changed → nothing sent.
         let (u, _, _) = enc.encode(&frame(&img, w, h, vec![Rect { x: 0, y: 0, w, h }]), usize::MAX);
         assert!(u.is_empty());
+    }
+
+    #[test]
+    fn idle_refinement_refines_without_a_new_capture() {
+        let (w, h) = (200u32, 130u32);
+        let img = vec![0u8; (w * h * 4) as usize];
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        // Pretend tiles (1,1) and (2,1) were just sent lossy (age 0).
+        for c in 1..3 {
+            let i = (enc.cols + c) as usize;
+            enc.lossy[i] = true;
+            enc.age[i] = 0;
+        }
+        // Not settled yet by frame count, but the screen went still.
+        assert!(enc.refinement(usize::MAX).is_empty());
+        let u = enc.idle_refinement(usize::MAX);
+        assert_eq!(u.len(), 1); // one run of 2 tiles
+        assert_eq!(enc.lossy_tiles(), 0);
+        assert!(enc.idle_refinement(usize::MAX).is_empty());
     }
 }

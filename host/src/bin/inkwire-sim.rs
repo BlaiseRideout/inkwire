@@ -76,6 +76,7 @@ fn main() -> Result<()> {
     let mut fb: Vec<u8> = vec![];
     let (mut fw, mut fh) = (0u32, 0u32);
     let mut tile = 64u32;
+    let mut dumping: Option<std::thread::JoinHandle<()>> = None;
     let mut last_session: Option<[u8; 16]> = None;
     for conn in 0..a.connections {
     let (sock, peer) = listener.accept()?;
@@ -324,8 +325,17 @@ fn main() -> Result<()> {
                         lat_sum as f64 / frames.max(1) as f64 / 1000.0,
                         pyro_frames
                     );
-                    if let Some(p) = &a.dump {
-                        dump(p, &fb, fw, fh)?;
+                    // PNG-encoding a full frame takes a few hundred ms: do it off
+                    // the receive path so it doesn't show up as frame latency.
+                    if let Some(p) = &a.dump
+                        && dumping.as_ref().is_none_or(|h: &std::thread::JoinHandle<()>| h.is_finished())
+                    {
+                        let (p, img) = (p.clone(), fb.clone());
+                        dumping = Some(std::thread::spawn(move || {
+                            if let Err(e) = dump(&p, &img, fw, fh) {
+                                log::warn!("dump: {e:#}");
+                            }
+                        }));
                     }
                     let st = proto::DeviceStats {
                         frames: frames as u32,
@@ -355,6 +365,9 @@ fn main() -> Result<()> {
             other => warn!("unexpected message 0x{other:04x}"),
         }
     }
+    }
+    if let Some(h) = dumping.take() {
+        let _ = h.join();
     }
     if let Some(p) = &a.dump {
         dump(p, &fb, fw, fh)?;

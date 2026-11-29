@@ -401,6 +401,7 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
     let mut modes = dev.refresh_mhz.clone();
     let mut last_panel = 0u32;
     let mut last_frame = Instant::now();
+    let mut still = false;
     let end = loop {
         if shared.closed.load(Ordering::SeqCst) {
             break link_end(&shared);
@@ -501,13 +502,37 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         if cur_mhz < refresh_mhz.max(target_mhz) && last_frame.elapsed() < interval.mul_f64(0.9) {
             std::thread::sleep(interval.mul_f64(0.9) - last_frame.elapsed());
         }
-        if !d.cap.next_frame_timeout(Duration::from_millis(100))? {
+        // The compositor sends nothing once the screen stops changing, so lossy
+        // tiles would never be refined: after STILL_MS without damage the screen
+        // counts as settled and they're refined each frame interval until done.
+        // (STILL_MS is longer than a frame gap of 30 fps video.)
+        const STILL_MS: u64 = 50;
+        let lossy = d.enc.lossy_tiles() > 0;
+        let wait = match (lossy, still) {
+            (false, _) => Duration::from_millis(100),
+            (true, false) => Duration::from_millis(STILL_MS),
+            (true, true) => interval,
+        };
+        let (updates, full, st, capture_us) = if d.cap.next_frame_timeout(wait)? {
+            still = false;
+            let frame = d.cap.take_frame();
+            acc.captured += 1;
+            let capture_us = frame.time_us;
+            let (updates, full, st) = d.enc.encode(&frame, budget);
+            (updates, full, st, capture_us)
+        } else if lossy {
+            still = true;
+            let t0 = proto::now_us();
+            let updates = d.enc.idle_refinement(budget);
+            let st = crate::encoder::EncodeStats {
+                refine_bytes: updates.iter().map(|u| u.wire_len()).sum(),
+                encode_us: proto::now_us() - t0,
+                ..Default::default()
+            };
+            (updates, false, st, t0)
+        } else {
             continue;
-        }
-        let frame = d.cap.take_frame();
-        acc.captured += 1;
-        let capture_us = frame.time_us;
-        let (updates, full, st) = d.enc.encode(&frame, budget);
+        };
         if updates.is_empty() {
             acc.skipped += 1;
             continue;
