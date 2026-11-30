@@ -152,6 +152,11 @@ aoa|adb|tcp` limits it to one (plus Wi-Fi as the fallback).
   capture-to-screen latency, encode time, PyroWave share, bitrate, link speed
   and use, round trip, and pen/touch input latency. The tablet shows the same
   in its overlay.
+- **Capture** goes into GPU buffers (dma-buf) that the host allocates with
+  Vulkan and copies back itself, about 0.6 ms a frame. Shared-memory capture
+  made Hyprland copy every frame to the CPU inside its render loop, which held
+  full-screen motion to ~40 fps on NVIDIA. If Vulkan isn't usable it tries GBM,
+  then shared memory. `INKWIRE_CAPTURE=gbm` or `INKWIRE_CAPTURE=shm` forces one.
 
 ## Test without a tablet
 

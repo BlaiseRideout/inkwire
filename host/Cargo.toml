@@ -12,6 +12,7 @@ evdev = "0.13"
 ksni = { version = "0.3.8", features = ["blocking"] }
 libc = "0.2.191"
 libloading = "0.9.1"
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 log = "0.4.35"
 lz4_flex = "0.14.2"
 memmap2 = "0.9.12"

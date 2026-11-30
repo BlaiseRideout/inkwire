@@ -34,21 +34,44 @@ impl ksni::Tray for Tray {
     // dimmed while no tablet is connected.
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         let alpha = if self.status.connected { 1.0 } else { 0.55 };
-        [22, 32, 44, 64].into_iter().map(|px| glyph(px, alpha)).collect()
+        [22, 32, 44, 64]
+            .into_iter()
+            .map(|px| glyph(px, alpha))
+            .collect()
     }
     fn status(&self) -> ksni::Status {
-        if self.status.connected { ksni::Status::Active } else { ksni::Status::Passive }
+        if self.status.connected {
+            ksni::Status::Active
+        } else {
+            ksni::Status::Passive
+        }
     }
     fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip { title: "Inkwire".into(), description: self.summary(), ..Default::default() }
+        ksni::ToolTip {
+            title: "Inkwire".into(),
+            description: self.summary(),
+            ..Default::default()
+        }
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items: Vec<MenuItem<Self>> = vec![
-            StandardItem { label: self.summary(), enabled: false, ..Default::default() }.into(),
+            StandardItem {
+                label: self.summary(),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
         ];
         if !self.status.detail.is_empty() && self.status.connected {
-            items.push(StandardItem { label: self.status.detail.clone(), enabled: false, ..Default::default() }.into());
+            items.push(
+                StandardItem {
+                    label: self.status.detail.clone(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
         }
         if self.status.connected && !self.stats.is_empty() {
             items.push(
@@ -57,7 +80,14 @@ impl ksni::Tray for Tray {
                     submenu: self
                         .stats
                         .iter()
-                        .map(|l| StandardItem { label: l.clone(), enabled: false, ..Default::default() }.into())
+                        .map(|l| {
+                            StandardItem {
+                                label: l.clone(),
+                                enabled: false,
+                                ..Default::default()
+                            }
+                            .into()
+                        })
                         .collect(),
                     ..Default::default()
                 }
@@ -92,7 +122,9 @@ impl ksni::Tray for Tray {
                     submenu: vec![
                         StandardItem {
                             label: "Yes, end the session and remove the monitor".into(),
-                            activate: Box::new(|t: &mut Self| t.ctl.end.store(true, Ordering::SeqCst)),
+                            activate: Box::new(|t: &mut Self| {
+                                t.ctl.end.store(true, Ordering::SeqCst)
+                            }),
                             ..Default::default()
                         }
                         .into(),
@@ -111,8 +143,14 @@ impl ksni::Tray for Tray {
                     t.ctl.set_prefer_quality(i == 1);
                 }),
                 options: vec![
-                    RadioItem { label: "Prefer responsiveness (keep refresh, compress when busy)".into(), ..Default::default() },
-                    RadioItem { label: "Prefer quality (drop to 60 Hz before compressing)".into(), ..Default::default() },
+                    RadioItem {
+                        label: "Prefer responsiveness (keep refresh, compress when busy)".into(),
+                        ..Default::default()
+                    },
+                    RadioItem {
+                        label: "Prefer quality (drop to 60 Hz before compressing)".into(),
+                        ..Default::default()
+                    },
                 ],
             }
             .into(),
@@ -174,33 +212,44 @@ impl Tray {
 pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
     // assume_sni_available: keep the item exported even if no tray host
     // (e.g. Waybar) is running yet, so it shows up when one starts.
-    let handle = Tray { ctl: ctl.clone(), status: Default::default(), idle: false, autostart: crate::autostart::is_enabled(), prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst), stats: Vec::new(), usb_candidates: Vec::new() }
-        .assume_sni_available(true)
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("starting tray icon: {e}"))?;
-    std::thread::Builder::new().name("inkwire-tray".into()).spawn(move || {
-        loop {
-            let status = ctl.status.lock().unwrap().clone();
-            let idle = ctl.idle.load(Ordering::SeqCst);
-            let autostart = crate::autostart::is_enabled();
-            let prefer_quality = ctl.prefer_quality.load(Ordering::SeqCst);
-            let stats = ctl.stats.lock().unwrap().clone();
-            let usb_candidates = ctl.aoa_candidates.lock().unwrap().clone();
-            if handle.update(|t| {
-                t.status = status;
-                t.idle = idle;
-                t.autostart = autostart;
-                t.prefer_quality = prefer_quality;
-                t.stats = stats;
-                t.usb_candidates = usb_candidates;
-            })
-            .is_none()
-            {
-                break;
+    let handle = Tray {
+        ctl: ctl.clone(),
+        status: Default::default(),
+        idle: false,
+        autostart: crate::autostart::is_enabled(),
+        prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst),
+        stats: Vec::new(),
+        usb_candidates: Vec::new(),
+    }
+    .assume_sni_available(true)
+    .spawn()
+    .map_err(|e| anyhow::anyhow!("starting tray icon: {e}"))?;
+    std::thread::Builder::new()
+        .name("inkwire-tray".into())
+        .spawn(move || {
+            loop {
+                let status = ctl.status.lock().unwrap().clone();
+                let idle = ctl.idle.load(Ordering::SeqCst);
+                let autostart = crate::autostart::is_enabled();
+                let prefer_quality = ctl.prefer_quality.load(Ordering::SeqCst);
+                let stats = ctl.stats.lock().unwrap().clone();
+                let usb_candidates = ctl.aoa_candidates.lock().unwrap().clone();
+                if handle
+                    .update(|t| {
+                        t.status = status;
+                        t.idle = idle;
+                        t.autostart = autostart;
+                        t.prefer_quality = prefer_quality;
+                        t.stats = stats;
+                        t.usb_candidates = usb_candidates;
+                    })
+                    .is_none()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
             }
-            std::thread::sleep(Duration::from_secs(1));
-        }
-    })?;
+        })?;
     Ok(())
 }
 
@@ -246,7 +295,11 @@ fn glyph(px: i32, alpha: f32) -> ksni::Icon {
             data.extend_from_slice(&[a, 255, 255, 255]);
         }
     }
-    ksni::Icon { width: px, height: px, data }
+    ksni::Icon {
+        width: px,
+        height: px,
+        data,
+    }
 }
 
 #[cfg(test)]

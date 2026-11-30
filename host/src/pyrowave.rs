@@ -61,14 +61,23 @@ struct Api {
     create_default_device: unsafe extern "C" fn(*mut Handle) -> PwResult,
     device_destroy: unsafe extern "C" fn(Handle),
     encoder_create: unsafe extern "C" fn(*const EncoderCreateInfo, *mut Handle) -> PwResult,
-    encoder_encode_cpu: unsafe extern "C" fn(Handle, *const CpuBuffer, *const RateControl) -> PwResult,
+    encoder_encode_cpu:
+        unsafe extern "C" fn(Handle, *const CpuBuffer, *const RateControl) -> PwResult,
     encoder_compute_num_packets: unsafe extern "C" fn(Handle, usize, *mut usize) -> PwResult,
-    encoder_packetize: unsafe extern "C" fn(Handle, *mut Packet, usize, *mut usize, *mut c_void, usize) -> PwResult,
+    encoder_packetize: unsafe extern "C" fn(
+        Handle,
+        *mut Packet,
+        usize,
+        *mut usize,
+        *mut c_void,
+        usize,
+    ) -> PwResult,
     encoder_destroy: unsafe extern "C" fn(Handle),
     decoder_create: unsafe extern "C" fn(*const DecoderCreateInfo, *mut Handle) -> PwResult,
     decoder_push_packet: unsafe extern "C" fn(Handle, *const c_void, usize) -> PwResult,
     decoder_decode_is_ready: unsafe extern "C" fn(Handle, bool) -> bool,
-    decoder_decode_cpu_buffer_synchronous: unsafe extern "C" fn(Handle, *const CpuBuffer) -> PwResult,
+    decoder_decode_cpu_buffer_synchronous:
+        unsafe extern "C" fn(Handle, *const CpuBuffer) -> PwResult,
     decoder_destroy: unsafe extern "C" fn(Handle),
 }
 
@@ -93,7 +102,10 @@ impl Device {
     pub fn open(path: Option<&str>) -> Result<Device> {
         let names: Vec<String> = match path {
             Some(p) => vec![p.to_string()],
-            None => vec!["libpyrowave-shared.so.1".into(), "libpyrowave-shared.so".into()],
+            None => vec![
+                "libpyrowave-shared.so.1".into(),
+                "libpyrowave-shared.so".into(),
+            ],
         };
         let mut last_err = None;
         let mut lib = None;
@@ -128,7 +140,9 @@ impl Device {
                 decoder_create: sym!("pyrowave_decoder_create"),
                 decoder_push_packet: sym!("pyrowave_decoder_push_packet"),
                 decoder_decode_is_ready: sym!("pyrowave_decoder_decode_is_ready"),
-                decoder_decode_cpu_buffer_synchronous: sym!("pyrowave_decoder_decode_cpu_buffer_synchronous"),
+                decoder_decode_cpu_buffer_synchronous: sym!(
+                    "pyrowave_decoder_decode_cpu_buffer_synchronous"
+                ),
                 decoder_destroy: sym!("pyrowave_decoder_destroy"),
                 _lib: lib,
             };
@@ -140,10 +154,15 @@ impl Device {
             let mut dev = std::ptr::null_mut();
             let r = (api.create_default_device)(&mut dev);
             if r != 0 {
-                bail!("pyrowave_create_default_device failed ({r}); is a Vulkan 1.3 GPU available?");
+                bail!(
+                    "pyrowave_create_default_device failed ({r}); is a Vulkan 1.3 GPU available?"
+                );
             }
             log::info!("PyroWave {maj}.{min}.{pat} loaded");
-            Ok(Device { api: Arc::new(api), dev })
+            Ok(Device {
+                api: Arc::new(api),
+                dev,
+            })
         }
     }
 }
@@ -161,23 +180,42 @@ pub struct Planes {
 impl Planes {
     pub fn new(width: usize, height: usize, chroma: i32) -> Self {
         let (cw, ch) = chroma_dims(width, height, chroma);
-        Planes { width, height, chroma, y: vec![0; width * height], cb: vec![128; cw * ch], cr: vec![128; cw * ch] }
+        Planes {
+            width,
+            height,
+            chroma,
+            y: vec![0; width * height],
+            cb: vec![128; cw * ch],
+            cr: vec![128; cw * ch],
+        }
     }
     fn cpu_buffer(&mut self) -> CpuBuffer {
         let (cw, ch) = chroma_dims(self.width, self.height, self.chroma);
         CpuBuffer {
-            data: [self.y.as_mut_ptr().cast(), self.cb.as_mut_ptr().cast(), self.cr.as_mut_ptr().cast()],
+            data: [
+                self.y.as_mut_ptr().cast(),
+                self.cb.as_mut_ptr().cast(),
+                self.cr.as_mut_ptr().cast(),
+            ],
             row_stride_in_bytes: [self.width, cw, cw],
             plane_size_in_bytes: [self.width * self.height, cw * ch, cw * ch],
             width: self.width as i32,
             height: self.height as i32,
-            format: if self.chroma == CHROMA_444 { FMT_YUV444P } else { FMT_YUV420P },
+            format: if self.chroma == CHROMA_444 {
+                FMT_YUV444P
+            } else {
+                FMT_YUV420P
+            },
         }
     }
 }
 
 pub fn chroma_dims(w: usize, h: usize, chroma: i32) -> (usize, usize) {
-    if chroma == CHROMA_444 { (w, h) } else { (w / 2, h / 2) }
+    if chroma == CHROMA_444 {
+        (w, h)
+    } else {
+        (w / 2, h / 2)
+    }
 }
 
 /// Caches one encoder per (w, h, chroma), as the protocol requires.
@@ -201,14 +239,24 @@ pub const PACKET_BOUNDARY: usize = 64 * 1024;
 
 impl EncoderCache {
     pub fn new(device: Device) -> Self {
-        EncoderCache { device, encoders: HashMap::new(), bitstream: vec![], packets: vec![] }
+        EncoderCache {
+            device,
+            encoders: HashMap::new(),
+            bitstream: vec![],
+            packets: vec![],
+        }
     }
 
     fn encoder(&mut self, w: i32, h: i32, chroma: i32) -> Result<Handle> {
         if let Some(e) = self.encoders.get(&(w, h, chroma)) {
             return Ok(*e);
         }
-        let info = EncoderCreateInfo { device: self.device.dev, width: w, height: h, chroma };
+        let info = EncoderCreateInfo {
+            device: self.device.dev,
+            width: w,
+            height: h,
+            chroma,
+        };
         let mut enc = std::ptr::null_mut();
         let r = unsafe { (self.device.api.encoder_create)(&info, &mut enc) };
         if r != 0 {
@@ -224,7 +272,9 @@ impl EncoderCache {
         let api = self.device.api.clone();
         let enc = self.encoder(planes.width as i32, planes.height as i32, planes.chroma)?;
         let buf = planes.cpu_buffer();
-        let rc = RateControl { maximum_bitstream_size: max_bytes };
+        let rc = RateControl {
+            maximum_bitstream_size: max_bytes,
+        };
         unsafe {
             let r = (api.encoder_encode_cpu)(enc, &buf, &rc);
             if r != 0 {
@@ -236,7 +286,8 @@ impl EncoderCache {
                 bail!("pyrowave_encoder_compute_num_packets failed ({r})");
             }
             self.packets.resize(n, Packet::default());
-            self.bitstream.resize(max_bytes.max(PACKET_BOUNDARY) + n * 64 + 4096, 0);
+            self.bitstream
+                .resize(max_bytes.max(PACKET_BOUNDARY) + n * 64 + 4096, 0);
             let mut out_n = 0usize;
             let r = (api.encoder_packetize)(
                 enc,
@@ -249,7 +300,10 @@ impl EncoderCache {
             if r != 0 {
                 bail!("pyrowave_encoder_packetize failed ({r})");
             }
-            Ok(self.packets[..out_n].iter().map(|p| self.bitstream[p.offset..p.offset + p.size].to_vec()).collect())
+            Ok(self.packets[..out_n]
+                .iter()
+                .map(|p| self.bitstream[p.offset..p.offset + p.size].to_vec())
+                .collect())
         }
     }
 }
@@ -271,7 +325,10 @@ impl Drop for Decoder {
 
 impl Decoder {
     pub fn new(device: Device) -> Self {
-        Decoder { device, decoders: HashMap::new() }
+        Decoder {
+            device,
+            decoders: HashMap::new(),
+        }
     }
 
     pub fn decode(&mut self, packets: &[&[u8]], planes: &mut Planes) -> Result<()> {
@@ -280,7 +337,13 @@ impl Decoder {
         let dec = match self.decoders.get(&key) {
             Some(d) => *d,
             None => {
-                let info = DecoderCreateInfo { device: self.device.dev, width: key.0, height: key.1, chroma: key.2, fragment_path: false };
+                let info = DecoderCreateInfo {
+                    device: self.device.dev,
+                    width: key.0,
+                    height: key.1,
+                    chroma: key.2,
+                    fragment_path: false,
+                };
                 let mut d = std::ptr::null_mut();
                 let r = unsafe { (api.decoder_create)(&info, &mut d) };
                 if r != 0 {
@@ -335,28 +398,37 @@ pub fn rgb_to_planes(src: &[u8], src_stride: usize, planes: &mut Planes) {
                 }
             });
     } else {
-        planes.y.par_chunks_mut(w).enumerate().for_each(|(row, yr)| {
-            let s = &src[row * src_stride..];
-            for x in 0..w {
-                yr[x] = q(ycc(s[x * 3], s[x * 3 + 1], s[x * 3 + 2]).0);
-            }
-        });
-        let cw = w / 2;
-        planes.cb.par_chunks_mut(cw).zip(planes.cr.par_chunks_mut(cw)).enumerate().for_each(|(row, (cbr, crr))| {
-            for x in 0..cw {
-                let (mut cb, mut cr) = (0.0, 0.0);
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let o = (row * 2 + dy) * src_stride + (x * 2 + dx) * 3;
-                        let (_, b, r) = ycc(src[o], src[o + 1], src[o + 2]);
-                        cb += b;
-                        cr += r;
-                    }
+        planes
+            .y
+            .par_chunks_mut(w)
+            .enumerate()
+            .for_each(|(row, yr)| {
+                let s = &src[row * src_stride..];
+                for x in 0..w {
+                    yr[x] = q(ycc(s[x * 3], s[x * 3 + 1], s[x * 3 + 2]).0);
                 }
-                cbr[x] = q(cb / 4.0);
-                crr[x] = q(cr / 4.0);
-            }
-        });
+            });
+        let cw = w / 2;
+        planes
+            .cb
+            .par_chunks_mut(cw)
+            .zip(planes.cr.par_chunks_mut(cw))
+            .enumerate()
+            .for_each(|(row, (cbr, crr))| {
+                for x in 0..cw {
+                    let (mut cb, mut cr) = (0.0, 0.0);
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let o = (row * 2 + dy) * src_stride + (x * 2 + dx) * 3;
+                            let (_, b, r) = ycc(src[o], src[o + 1], src[o + 2]);
+                            cb += b;
+                            cr += r;
+                        }
+                    }
+                    cbr[x] = q(cb / 4.0);
+                    crr[x] = q(cr / 4.0);
+                }
+            });
     }
     let _ = h;
 }
@@ -367,21 +439,24 @@ pub fn planes_to_rgb(planes: &Planes, dst: &mut [u8], dst_stride: usize) {
     let w = planes.width;
     let full = planes.chroma == CHROMA_444;
     let cw = if full { w } else { w / 2 };
-    dst.par_chunks_mut(dst_stride).take(planes.height).enumerate().for_each(|(row, out)| {
-        let crow = if full { row } else { row / 2 };
-        for x in 0..w {
-            let cx = if full { x } else { x / 2 };
-            let y = planes.y[row * w + x] as f32 / 255.0;
-            let cb = planes.cb[crow * cw + cx] as f32 / 255.0 - 0.5;
-            let cr = planes.cr[crow * cw + cx] as f32 / 255.0 - 0.5;
-            let r = y + 1.5748 * cr;
-            let g = y - 0.187324 * cb - 0.468124 * cr;
-            let b = y + 1.8556 * cb;
-            out[x * 3] = q(r);
-            out[x * 3 + 1] = q(g);
-            out[x * 3 + 2] = q(b);
-        }
-    });
+    dst.par_chunks_mut(dst_stride)
+        .take(planes.height)
+        .enumerate()
+        .for_each(|(row, out)| {
+            let crow = if full { row } else { row / 2 };
+            for x in 0..w {
+                let cx = if full { x } else { x / 2 };
+                let y = planes.y[row * w + x] as f32 / 255.0;
+                let cb = planes.cb[crow * cw + cx] as f32 / 255.0 - 0.5;
+                let cr = planes.cr[crow * cw + cx] as f32 / 255.0 - 0.5;
+                let r = y + 1.5748 * cr;
+                let g = y - 0.187324 * cb - 0.468124 * cr;
+                let b = y + 1.8556 * cb;
+                out[x * 3] = q(r);
+                out[x * 3 + 1] = q(g);
+                out[x * 3 + 2] = q(b);
+            }
+        });
 }
 
 #[inline]

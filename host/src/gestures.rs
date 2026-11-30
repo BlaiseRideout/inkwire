@@ -12,14 +12,27 @@ use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    Click { x: f32, y: f32 },
+    Click {
+        x: f32,
+        y: f32,
+    },
     /// Key combination (evdev key codes), pressed in order and released in reverse.
     Combo(Vec<u16>),
-    PanStart { x: f32, y: f32 },
-    PanMove { x: f32, y: f32 },
+    PanStart {
+        x: f32,
+        y: f32,
+    },
+    PanMove {
+        x: f32,
+        y: f32,
+    },
     PanEnd,
     /// Zoom by wheel notches in 1/120 units (positive = zoom in), at a point.
-    Zoom { x: f32, y: f32, hi_res: i32 },
+    Zoom {
+        x: f32,
+        y: f32,
+        hi_res: i32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -187,7 +200,11 @@ impl Recognizer {
                         let hi_res = ((notches - self.zoom_accum) * 120.0) as i32;
                         if hi_res.abs() >= 15 {
                             self.zoom_accum += hi_res as f32 / 120.0;
-                            out.push(Action::Zoom { x: p.0, y: p.1, hi_res });
+                            out.push(Action::Zoom {
+                                x: p.0,
+                                y: p.1,
+                                hi_res,
+                            });
                         }
                     }
                 } else {
@@ -203,12 +220,17 @@ impl Recognizer {
     }
 
     fn moved(&self) -> bool {
-        self.touches.values().any(|(s, c)| ((c.0 - s.0).powi(2) + (c.1 - s.1).powi(2)).sqrt() > self.cfg.slop)
+        self.touches
+            .values()
+            .any(|(s, c)| ((c.0 - s.0).powi(2) + (c.1 - s.1).powi(2)).sqrt() > self.cfg.slop)
     }
 
     fn centroid(&self) -> (f32, f32) {
         let n = self.touches.len().max(1) as f32;
-        let (sx, sy) = self.touches.values().fold((0.0, 0.0), |a, (_, c)| (a.0 + c.0, a.1 + c.1));
+        let (sx, sy) = self
+            .touches
+            .values()
+            .fold((0.0, 0.0), |a, (_, c)| (a.0 + c.0, a.1 + c.1));
         (sx / n, sy / n)
     }
 
@@ -239,7 +261,9 @@ pub fn parse_combo(s: &str) -> Result<Vec<u16>, String> {
                 "delete" | "del" => 111,
                 _ => {
                     let name = format!("KEY_{}", k.to_uppercase());
-                    name.parse::<evdev::KeyCode>().map_err(|_| format!("unknown key '{k}' in '{s}'"))?.code()
+                    name.parse::<evdev::KeyCode>()
+                        .map_err(|_| format!("unknown key '{k}' in '{s}'"))?
+                        .code()
                 }
             })
         })
@@ -254,7 +278,17 @@ mod tests {
     fn t(us: u64, cs: &[(u16, u8, f32, f32)]) -> Touch {
         Touch {
             time_us: us,
-            contacts: cs.iter().map(|&(id, state, x, y)| TouchContact { id, state, x, y, pressure: 1.0, major: 0.0 }).collect(),
+            contacts: cs
+                .iter()
+                .map(|&(id, state, x, y)| TouchContact {
+                    id,
+                    state,
+                    x,
+                    y,
+                    pressure: 1.0,
+                    major: 0.0,
+                })
+                .collect(),
         }
     }
 
@@ -262,8 +296,23 @@ mod tests {
     fn two_finger_tap_is_undo() {
         let mut r = Recognizer::new(Config::default());
         assert!(r.feed(&t(0, &[(0, TOUCH_DOWN, 100.0, 100.0)])).is_empty());
-        assert!(r.feed(&t(30_000, &[(0, TOUCH_DOWN, 101.0, 100.0), (1, TOUCH_DOWN, 200.0, 100.0)])).is_empty());
-        assert!(r.feed(&t(120_000, &[(0, TOUCH_LIFTED, 101.0, 100.0), (1, TOUCH_DOWN, 200.0, 100.0)])).is_empty());
+        assert!(
+            r.feed(&t(
+                30_000,
+                &[(0, TOUCH_DOWN, 101.0, 100.0), (1, TOUCH_DOWN, 200.0, 100.0)]
+            ))
+            .is_empty()
+        );
+        assert!(
+            r.feed(&t(
+                120_000,
+                &[
+                    (0, TOUCH_LIFTED, 101.0, 100.0),
+                    (1, TOUCH_DOWN, 200.0, 100.0)
+                ]
+            ))
+            .is_empty()
+        );
         let a = r.feed(&t(150_000, &[(1, TOUCH_LIFTED, 200.0, 100.0)]));
         assert_eq!(a, vec![Action::Combo(vec![29, 44])]);
     }
@@ -271,19 +320,51 @@ mod tests {
     #[test]
     fn three_finger_tap_is_redo() {
         let mut r = Recognizer::new(Config::default());
-        r.feed(&t(0, &[(0, TOUCH_DOWN, 1.0, 1.0), (1, TOUCH_DOWN, 50.0, 1.0), (2, TOUCH_DOWN, 99.0, 1.0)]));
-        let a = r.feed(&t(100_000, &[(0, TOUCH_LIFTED, 1.0, 1.0), (1, TOUCH_LIFTED, 50.0, 1.0), (2, TOUCH_LIFTED, 99.0, 1.0)]));
+        r.feed(&t(
+            0,
+            &[
+                (0, TOUCH_DOWN, 1.0, 1.0),
+                (1, TOUCH_DOWN, 50.0, 1.0),
+                (2, TOUCH_DOWN, 99.0, 1.0),
+            ],
+        ));
+        let a = r.feed(&t(
+            100_000,
+            &[
+                (0, TOUCH_LIFTED, 1.0, 1.0),
+                (1, TOUCH_LIFTED, 50.0, 1.0),
+                (2, TOUCH_LIFTED, 99.0, 1.0),
+            ],
+        ));
         assert_eq!(a, vec![Action::Combo(vec![29, 42, 44])]);
     }
 
     #[test]
     fn slow_tap_does_nothing_and_palm_aborts() {
         let mut r = Recognizer::new(Config::default());
-        r.feed(&t(0, &[(0, TOUCH_DOWN, 1.0, 1.0), (1, TOUCH_DOWN, 50.0, 1.0)]));
-        assert!(r.feed(&t(900_000, &[(0, TOUCH_LIFTED, 1.0, 1.0), (1, TOUCH_LIFTED, 50.0, 1.0)])).is_empty());
-        r.feed(&t(1_000_000, &[(0, TOUCH_DOWN, 1.0, 1.0), (1, TOUCH_DOWN, 50.0, 1.0)]));
-        r.feed(&t(1_010_000, &[(0, TOUCH_CANCELLED, 1.0, 1.0), (1, TOUCH_DOWN, 50.0, 1.0)]));
-        assert!(r.feed(&t(1_050_000, &[(1, TOUCH_LIFTED, 50.0, 1.0)])).is_empty());
+        r.feed(&t(
+            0,
+            &[(0, TOUCH_DOWN, 1.0, 1.0), (1, TOUCH_DOWN, 50.0, 1.0)],
+        ));
+        assert!(
+            r.feed(&t(
+                900_000,
+                &[(0, TOUCH_LIFTED, 1.0, 1.0), (1, TOUCH_LIFTED, 50.0, 1.0)]
+            ))
+            .is_empty()
+        );
+        r.feed(&t(
+            1_000_000,
+            &[(0, TOUCH_DOWN, 1.0, 1.0), (1, TOUCH_DOWN, 50.0, 1.0)],
+        ));
+        r.feed(&t(
+            1_010_000,
+            &[(0, TOUCH_CANCELLED, 1.0, 1.0), (1, TOUCH_DOWN, 50.0, 1.0)],
+        ));
+        assert!(
+            r.feed(&t(1_050_000, &[(1, TOUCH_LIFTED, 50.0, 1.0)]))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -301,10 +382,23 @@ mod tests {
     #[test]
     fn pinch_out_zooms_in() {
         let mut r = Recognizer::new(Config::default());
-        r.feed(&t(0, &[(0, TOUCH_DOWN, 100.0, 100.0), (1, TOUCH_DOWN, 200.0, 100.0)]));
-        r.feed(&t(10_000, &[(0, TOUCH_DOWN, 80.0, 100.0), (1, TOUCH_DOWN, 220.0, 100.0)]));
-        let a = r.feed(&t(20_000, &[(0, TOUCH_DOWN, 50.0, 100.0), (1, TOUCH_DOWN, 250.0, 100.0)]));
-        assert!(a.iter().any(|a| matches!(a, Action::Zoom { hi_res, .. } if *hi_res > 0)), "{a:?}");
+        r.feed(&t(
+            0,
+            &[(0, TOUCH_DOWN, 100.0, 100.0), (1, TOUCH_DOWN, 200.0, 100.0)],
+        ));
+        r.feed(&t(
+            10_000,
+            &[(0, TOUCH_DOWN, 80.0, 100.0), (1, TOUCH_DOWN, 220.0, 100.0)],
+        ));
+        let a = r.feed(&t(
+            20_000,
+            &[(0, TOUCH_DOWN, 50.0, 100.0), (1, TOUCH_DOWN, 250.0, 100.0)],
+        ));
+        assert!(
+            a.iter()
+                .any(|a| matches!(a, Action::Zoom { hi_res, .. } if *hi_res > 0)),
+            "{a:?}"
+        );
     }
 
     #[test]

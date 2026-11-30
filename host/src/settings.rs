@@ -6,7 +6,9 @@ use log::warn;
 use std::path::PathBuf;
 
 fn path() -> PathBuf {
-    crate::autostart::config_dir().join("inkwire").join("host.conf")
+    crate::autostart::config_dir()
+        .join("inkwire")
+        .join("host.conf")
 }
 
 fn read() -> Vec<(String, String)> {
@@ -20,15 +22,21 @@ fn read() -> Vec<(String, String)> {
 }
 
 fn get(key: &str) -> Option<String> {
-    read().into_iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    read()
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
 }
 
 fn set(key: &str, value: &str) {
     let mut kv: Vec<(String, String)> = read().into_iter().filter(|(k, _)| k != key).collect();
     kv.push((key.to_string(), value.to_string()));
-    let text: String = std::iter::once("# Written by inkwire-host; changed from the tray or the tablet.\n".to_string())
-        .chain(kv.iter().map(|(k, v)| format!("{k} = {v}\n")))
-        .collect();
+    let text: String = std::iter::once(
+        "# Written by inkwire-host; changed from the tray or the tablet.\n".to_string(),
+    )
+    .chain(kv.iter().map(|(k, v)| format!("{k} = {v}\n")))
+    .collect();
     let p = path();
     let r = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, text));
     if let Err(e) = r {
@@ -38,7 +46,15 @@ fn set(key: &str, value: &str) {
 
 /// USB serials of tablets the user chose to use in accessory mode (AOA).
 pub fn aoa_paired() -> Vec<String> {
-    get("aoa_paired").map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default()
+    get("aoa_paired")
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn set_aoa_paired(serials: &[String]) {
@@ -50,7 +66,11 @@ pub fn set_aoa_paired(serials: &[String]) {
 pub fn tablet_apps() -> Vec<String> {
     match get("tablet_apps") {
         Some(v) if v.trim() == "none" => vec![],
-        Some(v) => v.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect(),
+        Some(v) => v
+            .split(',')
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
         None => vec!["krita".into(), "clipstudio".into()],
     }
 }

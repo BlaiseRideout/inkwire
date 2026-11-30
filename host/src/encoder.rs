@@ -14,11 +14,23 @@ use rayon::prelude::*;
 
 pub enum Update {
     /// Move `src` on the device by (dx, dy) (lossless; e.g. canvas panning).
-    Copy { src: Rect, dx: i32, dy: i32 },
-    Tile { hdr: TileHeader, data: Vec<u8> },
+    Copy {
+        src: Rect,
+        dx: i32,
+        dy: i32,
+    },
+    Tile {
+        hdr: TileHeader,
+        data: Vec<u8>,
+    },
     /// `mask`: one bit per stream tile the rect overlaps, row-major, LSB
     /// first; the device writes only the tiles whose bit is set.
-    Pyro { rect: Rect, chroma: u8, packets: Vec<Vec<u8>>, mask: Vec<u8> },
+    Pyro {
+        rect: Rect,
+        chroma: u8,
+        packets: Vec<Vec<u8>>,
+        mask: Vec<u8>,
+    },
 }
 
 impl Update {
@@ -26,7 +38,9 @@ impl Update {
         match self {
             Update::Tile { data, .. } => 8 + TileHeader::LEN + data.len(),
             Update::Copy { .. } => 8 + 12,
-            Update::Pyro { packets, mask, .. } => 8 + 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len(),
+            Update::Pyro { packets, mask, .. } => {
+                8 + 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len()
+            }
         }
     }
 }
@@ -78,7 +92,13 @@ const PROBE: usize = 64;
 const REFINE_AFTER_FRAMES: u32 = 2;
 
 impl Encoder {
-    pub fn new(width: u32, height: u32, tile: u32, pyro: Option<EncoderCache>, chroma444: bool) -> Self {
+    pub fn new(
+        width: u32,
+        height: u32,
+        tile: u32,
+        pyro: Option<EncoderCache>,
+        chroma444: bool,
+    ) -> Self {
         let cols = width.div_ceil(tile);
         let rows = height.div_ceil(tile);
         let n = (cols * rows) as usize;
@@ -92,7 +112,11 @@ impl Encoder {
             lossy: vec![false; n],
             age: vec![0; n],
             pyro,
-            pyro_chroma: if chroma444 { pyrowave::CHROMA_444 } else { pyrowave::CHROMA_420 },
+            pyro_chroma: if chroma444 {
+                pyrowave::CHROMA_444
+            } else {
+                pyrowave::CHROMA_420
+            },
             max_run: 8,
             force_full: true,
         }
@@ -116,7 +140,11 @@ impl Encoder {
     pub fn encode(&mut self, frame: &Frame, budget: usize) -> (Vec<Update>, bool, EncodeStats) {
         let t0 = crate::proto::now_us();
         let mut stats = EncodeStats::default();
-        assert_eq!((frame.width, frame.height), (self.width, self.height), "capture size changed");
+        assert_eq!(
+            (frame.width, frame.height),
+            (self.width, self.height),
+            "capture size changed"
+        );
 
         // 1. Candidate tiles from damage.
         let full = std::mem::take(&mut self.force_full);
@@ -147,7 +175,11 @@ impl Encoder {
                 && let Some((dx, dy)) = self.find_shift(frame, r)
             {
                 let v = self.verify_shift(frame, r, dx, dy).map(|src| (src, dx, dy));
-                log::debug!("pan search ({dx},{dy}): {} in {} us", if v.is_some() { "hit" } else { "rejected" }, crate::proto::now_us() - tc);
+                log::debug!(
+                    "pan search ({dx},{dy}): {} in {} us",
+                    if v.is_some() { "hit" } else { "rejected" },
+                    crate::proto::now_us() - tc
+                );
                 v
             } else {
                 None
@@ -197,7 +229,8 @@ impl Encoder {
                         &mut px_vec
                     };
                     for y in 0..th {
-                        let src = &frame.data[(y0 + y) * frame.stride as usize + x0 * 4..][..tw * 4];
+                        let src =
+                            &frame.data[(y0 + y) * frame.stride as usize + x0 * 4..][..tw * 4];
                         to_rgb(src, line, frame.format);
                         let dst = &mut shadow_rows[y * w * 3 + x0 * 3..][..tw * 3];
                         if dst != &*line {
@@ -311,7 +344,9 @@ impl Encoder {
         if !self.lossy.iter().any(|l| *l) {
             return vec![];
         }
-        let ready: Vec<bool> = (0..self.lossy.len()).map(|i| self.lossy[i] && self.age[i] >= REFINE_AFTER_FRAMES).collect();
+        let ready: Vec<bool> = (0..self.lossy.len())
+            .map(|i| self.lossy[i] && self.age[i] >= REFINE_AFTER_FRAMES)
+            .collect();
         let runs = self.runs(|i| ready[i]);
         let updates = self.compress_runs(&runs);
         let mut out = vec![];
@@ -345,7 +380,10 @@ impl Encoder {
             while c < self.cols {
                 if pred((r * self.cols + c) as usize) {
                     let start = c;
-                    while c < self.cols && c - start < self.max_run && pred((r * self.cols + c) as usize) {
+                    while c < self.cols
+                        && c - start < self.max_run
+                        && pred((r * self.cols + c) as usize)
+                    {
                         c += 1;
                     }
                     runs.push((r, start, c - start));
@@ -407,7 +445,12 @@ impl Encoder {
             stack.push(start);
             while let Some(i) = stack.pop() {
                 let (c, r) = ((i as i32) % cols, (i as i32) / cols);
-                b = [b[0].min(c as u32), b[1].min(r as u32), b[2].max(c as u32 + 1), b[3].max(r as u32 + 1)];
+                b = [
+                    b[0].min(c as u32),
+                    b[1].min(r as u32),
+                    b[2].max(c as u32 + 1),
+                    b[3].max(r as u32 + 1),
+                ];
                 for dr in -2..=2 {
                     for dc in -2..=2 {
                         let (nc, nr) = (c + dc, r + dr);
@@ -426,7 +469,14 @@ impl Encoder {
         }
         // Merge: overlapping boxes always, others while cheap or too many.
         let area = |b: &[u32; 4]| ((b[2] - b[0]) * (b[3] - b[1])) as f64;
-        let join = |a: &[u32; 4], b: &[u32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+        let join = |a: &[u32; 4], b: &[u32; 4]| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        };
         let mut map: Vec<u16> = (0..boxes.len() as u16).collect();
         let mut live: Vec<Option<[u32; 4]>> = boxes.into_iter().map(Some).collect();
         loop {
@@ -459,7 +509,15 @@ impl Encoder {
         let boxes = ids.iter().map(|i| live[*i].unwrap()).collect();
         let label = comp
             .into_iter()
-            .map(|c| if c == u16::MAX { c } else { ids.iter().position(|i| *i == map[c as usize] as usize).unwrap() as u16 })
+            .map(|c| {
+                if c == u16::MAX {
+                    c
+                } else {
+                    ids.iter()
+                        .position(|i| *i == map[c as usize] as usize)
+                        .unwrap() as u16
+                }
+            })
             .collect();
         (label, boxes)
     }
@@ -474,7 +532,12 @@ impl Encoder {
         (c0 != u32::MAX).then(|| {
             let t = self.tile;
             let (x, y) = (c0 * t, r0 * t);
-            Rect { x, y, w: (c1 * t).min(self.width) - x, h: (r1 * t).min(self.height) - y }
+            Rect {
+                x,
+                y,
+                w: (c1 * t).min(self.width) - x,
+                h: (r1 * t).min(self.height) - y,
+            }
         })
     }
 
@@ -495,10 +558,16 @@ impl Encoder {
         let (w, h) = (self.width as i32, self.height as i32);
         let stride = self.width as usize * 3;
         let shadow = &self.shadow;
-        let probes: Vec<(u32, u32)> = [(1u32, 4u32, 1u32, 2u32), (2, 4, 1, 3), (3, 4, 2, 3), (1, 3, 1, 4), (2, 3, 3, 4)]
-            .iter()
-            .map(|&(a, b, c, d)| (r.x + (r.w - PROBE as u32) * c / d, r.y + r.h * a / b))
-            .collect();
+        let probes: Vec<(u32, u32)> = [
+            (1u32, 4u32, 1u32, 2u32),
+            (2, 4, 1, 3),
+            (3, 4, 2, 3),
+            (1, 3, 1, 4),
+            (2, 3, 3, 4),
+        ]
+        .iter()
+        .map(|&(a, b, c, d)| (r.x + (r.w - PROBE as u32) * c / d, r.y + r.h * a / b))
+        .collect();
         let found: Vec<Option<(i32, i32)>> = probes
             .par_iter()
             .map(|&(px, py)| {
@@ -517,7 +586,9 @@ impl Encoder {
                     let head = u64::from_le_bytes(seg[..8].try_into().unwrap());
                     for ox in x0..=x1 {
                         let o = ox as usize * 3;
-                        if u64::from_le_bytes(row[o..o + 8].try_into().unwrap()) == head && row[o..o + PROBE * 3] == seg[..] {
+                        if u64::from_le_bytes(row[o..o + 8].try_into().unwrap()) == head
+                            && row[o..o + PROBE * 3] == seg[..]
+                        {
                             let (dx, dy) = (px as i32 - ox, py as i32 - oy);
                             let d = dx.abs() + dy.abs();
                             if d < best_d {
@@ -548,7 +619,12 @@ impl Encoder {
     /// shifted content still covers. Returns the source rect to copy if at
     /// least 80% of the tiles that changed match the shifted shadow exactly.
     fn verify_shift(&self, frame: &Frame, r: Rect, dx: i32, dy: i32) -> Option<Rect> {
-        let (rx0, ry0, rx1, ry1) = (r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32);
+        let (rx0, ry0, rx1, ry1) = (
+            r.x as i32,
+            r.y as i32,
+            (r.x + r.w) as i32,
+            (r.y + r.h) as i32,
+        );
         // Destination = r intersected with (r + d).
         let (x0, y0) = (rx0.max(rx0 + dx), ry0.max(ry0 + dy));
         let (x1, y1) = (rx1.min(rx1 + dx), ry1.min(ry1 + dy));
@@ -576,8 +652,10 @@ impl Encoder {
                 let tb = t as usize * 3;
                 for y in tr * t..(tr + 1) * t {
                     Self::frame_rgb(frame, (tc0 * t) as u32, y as u32, span, &mut line);
-                    let old = &shadow[(y - dy) as usize * stride + ((tc0 * t - dx) as usize) * 3..][..line.len()];
-                    let here = &shadow[y as usize * stride + (tc0 * t) as usize * 3..][..line.len()];
+                    let old = &shadow[(y - dy) as usize * stride + ((tc0 * t - dx) as usize) * 3..]
+                        [..line.len()];
+                    let here =
+                        &shadow[y as usize * stride + (tc0 * t) as usize * 3..][..line.len()];
                     for k in 0..ncols {
                         let seg = k * tb..(k + 1) * tb;
                         moved[k] = moved[k] && line[seg.clone()] == old[seg.clone()];
@@ -596,7 +674,12 @@ impl Encoder {
             let (sx0, sy0) = (c * t - dx, r * t - dy);
             for sr in sy0.div_euclid(t)..=(sy0 + t - 1).div_euclid(t) {
                 for sc in sx0.div_euclid(t)..=(sx0 + t - 1).div_euclid(t) {
-                    if sr < tr0 || sr >= tr1 || sc < tc0 || sc >= tc1 || rows[(sr - tr0) as usize].1[(sc - tc0) as usize] {
+                    if sr < tr0
+                        || sr >= tr1
+                        || sc < tc0
+                        || sc >= tc1
+                        || rows[(sr - tr0) as usize].1[(sc - tc0) as usize]
+                    {
                         return false;
                     }
                 }
@@ -626,7 +709,12 @@ impl Encoder {
             return None;
         }
         // Copy only the block the matching tiles span (not the static UI around it).
-        Some(Rect { x: (c0 * t - dx) as u32, y: (r0 * t - dy) as u32, w: ((c1 - c0) * t) as u32, h: ((r1 - r0) * t) as u32 })
+        Some(Rect {
+            x: (c0 * t - dx) as u32,
+            y: (r0 * t - dy) as u32,
+            w: ((c1 - c0) * t) as u32,
+            h: ((r1 - r0) * t) as u32,
+        })
     }
 
     /// Apply a COPY to the shadow and move the lossy marks with it.
@@ -634,7 +722,11 @@ impl Encoder {
         let stride = self.width as usize * 3;
         let row = src.w as usize * 3;
         let tmp: Vec<u8> = (src.y..src.y + src.h)
-            .flat_map(|y| self.shadow[y as usize * stride + src.x as usize * 3..][..row].iter().copied())
+            .flat_map(|y| {
+                self.shadow[y as usize * stride + src.x as usize * 3..][..row]
+                    .iter()
+                    .copied()
+            })
             .collect();
         let (x, y) = ((src.x as i32 + dx) as usize, (src.y as i32 + dy) as usize);
         for (i, chunk) in tmp.chunks(row).enumerate() {
@@ -674,7 +766,10 @@ impl Encoder {
     fn mask(&self, r: Rect, pick: impl Fn(usize) -> bool) -> Vec<u8> {
         let t = self.tile;
         let (c0, r0) = (r.x / t, r.y / t);
-        let (c1, r1) = ((r.x + r.w).div_ceil(t).min(self.cols), (r.y + r.h).div_ceil(t).min(self.rows));
+        let (c1, r1) = (
+            (r.x + r.w).div_ceil(t).min(self.cols),
+            (r.y + r.h).div_ceil(t).min(self.rows),
+        );
         let n = ((c1 - c0) * (r1 - r0)) as usize;
         let mut m = vec![0u8; n.div_ceil(8)];
         let mut bit = 0;
@@ -695,7 +790,12 @@ impl Encoder {
         let src = &self.shadow[(r.y as usize * stride + r.x as usize * 3)..];
         pyrowave::rgb_to_planes(src, stride, &mut planes);
         let packets = self.pyro.as_mut().unwrap().encode(&mut planes, max_bytes)?;
-        Ok(Update::Pyro { rect: r, chroma: (self.pyro_chroma == pyrowave::CHROMA_444) as u8, packets, mask })
+        Ok(Update::Pyro {
+            rect: r,
+            chroma: (self.pyro_chroma == pyrowave::CHROMA_444) as u8,
+            packets,
+            mask,
+        })
     }
 }
 
@@ -714,12 +814,22 @@ fn snap(a: u32, b: u32, max: u32) -> (u32, u32) {
 fn to_rgb(src: &[u8], dst: &mut [u8], fmt: PixelFormat) {
     match fmt {
         PixelFormat::Bgrx => {
-            for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0) {
+            for (s, d) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<3>().0)
+            {
                 *d = [s[2], s[1], s[0]];
             }
         }
         PixelFormat::Rgbx => {
-            for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0) {
+            for (s, d) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<3>().0)
+            {
                 *d = [s[0], s[1], s[2]];
             }
         }
@@ -731,7 +841,15 @@ mod tests {
     use super::*;
 
     fn frame(data: &[u8], w: u32, h: u32, damage: Vec<Rect>) -> Frame<'_> {
-        Frame { width: w, height: h, stride: w * 4, format: PixelFormat::Bgrx, data, damage, time_us: 0 }
+        Frame {
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: PixelFormat::Bgrx,
+            data,
+            damage,
+            time_us: 0,
+        }
     }
 
     fn tiles(enc: &Encoder, on: &[(u32, u32)]) -> Vec<bool> {
@@ -749,8 +867,14 @@ mod tests {
         let t = tiles(&enc, &[(1, 1), (2, 1), (4, 1), (30, 20), (31, 20)]);
         let (label, boxes) = enc.clusters(&t);
         assert_eq!(boxes.len(), 2);
-        assert_eq!(label[(enc.cols + 1) as usize], label[(enc.cols + 4) as usize]);
-        assert_ne!(label[(enc.cols + 1) as usize], label[(20 * enc.cols + 30) as usize]);
+        assert_eq!(
+            label[(enc.cols + 1) as usize],
+            label[(enc.cols + 4) as usize]
+        );
+        assert_ne!(
+            label[(enc.cols + 1) as usize],
+            label[(20 * enc.cols + 30) as usize]
+        );
         assert_eq!(label[0], u16::MAX);
         // Many scattered tiles collapse to at most MAX_CLUSTERS.
         let pts: Vec<(u32, u32)> = (0..8).map(|i| (i * 4, (i * 3) % 23)).collect();
@@ -780,12 +904,17 @@ mod tests {
                 Update::Tile { hdr, data } => {
                     let raw = lz4_flex::block::decompress(data, hdr.raw_len as usize).unwrap();
                     for (i, row) in raw.chunks(hdr.w as usize * 3).enumerate() {
-                        fb[(hdr.y as usize + i) * stride + hdr.x as usize * 3..][..row.len()].copy_from_slice(row);
+                        fb[(hdr.y as usize + i) * stride + hdr.x as usize * 3..][..row.len()]
+                            .copy_from_slice(row);
                     }
                 }
                 Update::Copy { src, dx, dy } => {
                     let row = src.w as usize * 3;
-                    let tmp: Vec<u8> = (src.y..src.y + src.h).flat_map(|y| fb[y as usize * stride + src.x as usize * 3..][..row].to_vec()).collect();
+                    let tmp: Vec<u8> = (src.y..src.y + src.h)
+                        .flat_map(|y| {
+                            fb[y as usize * stride + src.x as usize * 3..][..row].to_vec()
+                        })
+                        .collect();
                     let (x, y) = ((src.x as i32 + dx) as usize, (src.y as i32 + dy) as usize);
                     for (i, r) in tmp.chunks(row).enumerate() {
                         fb[(y + i) * stride + x * 3..][..row].copy_from_slice(r);
@@ -797,26 +926,56 @@ mod tests {
     }
 
     fn noise(x: u32, y: u32) -> u8 {
-        (x.wrapping_mul(2654435761).wrapping_add(y.wrapping_mul(40503)) >> 13) as u8
+        (x.wrapping_mul(2654435761)
+            .wrapping_add(y.wrapping_mul(40503))
+            >> 13) as u8
     }
 
     #[test]
     fn pan_is_sent_as_copy_and_stays_exact() {
         // A "canvas" of detailed content in a detailed static UI.
-        pan_case(1024, 768, Rect { x: 128, y: 64, w: 768, h: 640 }, 37, -21);
+        pan_case(
+            1024,
+            768,
+            Rect {
+                x: 128,
+                y: 64,
+                w: 768,
+                h: 640,
+            },
+            37,
+            -21,
+        );
         // Smaller canvas: the revealed strip is a bigger share of what changed.
-        pan_case(1024, 768, Rect { x: 192, y: 128, w: 640, h: 512 }, 19, 11);
+        pan_case(
+            1024,
+            768,
+            Rect {
+                x: 192,
+                y: 128,
+                w: 640,
+                h: 512,
+            },
+            19,
+            11,
+        );
     }
 
     fn pan_case(w: u32, h: u32, canvas: Rect, sx: i32, sy: i32) {
         let draw = |ox: i32, oy: i32| {
             // Static, detailed "UI" around the canvas (like Krita's dockers).
-            let mut img: Vec<u8> = (0..w * h * 4).map(|i| noise(i / 4 % w + 5000, i / 4 / w) | 1).collect();
+            let mut img: Vec<u8> = (0..w * h * 4)
+                .map(|i| noise(i / 4 % w + 5000, i / 4 / w) | 1)
+                .collect();
             for y in canvas.y..canvas.y + canvas.h {
                 for x in canvas.x..canvas.x + canvas.w {
                     let (cx, cy) = ((x as i32 - ox) as u32, (y as i32 - oy) as u32);
                     let o = ((y * w + x) * 4) as usize;
-                    img[o..o + 3].copy_from_slice(&[noise(cx, cy), noise(cy, cx), noise(cx ^ cy, cx)]);
+                    img[o..o + 3].copy_from_slice(&[
+                        noise(cx, cy),
+                        noise(cy, cx),
+                        noise(cx ^ cy, cx),
+                    ]);
                 }
             }
             img
@@ -828,7 +987,10 @@ mod tests {
         apply(&mut fb, w, &u);
         let b = draw(sx, sy);
         // The compositor damages the whole window, UI included.
-        let (u, _, st) = enc.encode(&frame(&b, w, h, vec![Rect { x: 0, y: 0, w, h }]), usize::MAX);
+        let (u, _, st) = enc.encode(
+            &frame(&b, w, h, vec![Rect { x: 0, y: 0, w, h }]),
+            usize::MAX,
+        );
         match &u[0] {
             Update::Copy { dx, dy, .. } => assert_eq!((*dx, *dy), (sx, sy)),
             _ => panic!("expected a COPY first"),
@@ -839,7 +1001,11 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let (o4, o3) = (((y * w + x) * 4) as usize, ((y * w + x) * 3) as usize);
-                assert_eq!(&fb[o3..o3 + 3], &[b[o4 + 2], b[o4 + 1], b[o4]], "pixel {x},{y}");
+                assert_eq!(
+                    &fb[o3..o3 + 3],
+                    &[b[o4 + 2], b[o4 + 1], b[o4]],
+                    "pixel {x},{y}"
+                );
             }
         }
         assert_eq!(enc.shadow(), &fb[..]);
@@ -881,7 +1047,10 @@ mod tests {
         }
 
         // Damage reported but nothing changed → nothing sent.
-        let (u, _, _) = enc.encode(&frame(&img, w, h, vec![Rect { x: 0, y: 0, w, h }]), usize::MAX);
+        let (u, _, _) = enc.encode(
+            &frame(&img, w, h, vec![Rect { x: 0, y: 0, w, h }]),
+            usize::MAX,
+        );
         assert!(u.is_empty());
     }
 
@@ -915,14 +1084,29 @@ mod bench {
         let (w, h) = (2200u32, 1440u32);
         let mut enc = Encoder::new(w, h, 64, None, true);
         let mut seed = 1u32;
-        let mut rnd = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 24) as u8 };
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
         let a: Vec<u8> = (0..w * h * 4).map(|_| rnd()).collect();
-        let f = |d: &[u8]| Frame { width: w, height: h, stride: w * 4, format: PixelFormat::Bgrx, data: d.to_vec().leak(), damage: vec![Rect { x: 0, y: 0, w, h }], time_us: 0 };
+        let f = |d: &[u8]| Frame {
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: PixelFormat::Bgrx,
+            data: d.to_vec().leak(),
+            damage: vec![Rect { x: 0, y: 0, w, h }],
+            time_us: 0,
+        };
         enc.encode(&f(&a), usize::MAX);
         let b: Vec<u8> = (0..w * h * 4).map(|_| rnd()).collect();
         let fb = f(&b);
         let t = std::time::Instant::now();
         let r = enc.find_shift(&fb, Rect { x: 0, y: 0, w, h });
-        eprintln!("find_shift on unrelated frames: {:?} in {:?}", r, t.elapsed());
+        eprintln!(
+            "find_shift on unrelated frames: {:?} in {:?}",
+            r,
+            t.elapsed()
+        );
     }
 }

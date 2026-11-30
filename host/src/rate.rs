@@ -46,7 +46,15 @@ impl RateCtl {
         rates.push(max);
         rates.sort_unstable_by(|a, b| b.cmp(a));
         rates.dedup_by(|a, b| a.abs_diff(*b) < 500);
-        RateCtl { rates, idx: 0, last_switch: now, last_up: None, over: VecDeque::new(), calm_since: now, calm_need: BASE_CALM }
+        RateCtl {
+            rates,
+            idx: 0,
+            last_switch: now,
+            last_up: None,
+            over: VecDeque::new(),
+            calm_since: now,
+            calm_need: BASE_CALM,
+        }
     }
 
     pub fn current(&self) -> u32 {
@@ -68,21 +76,40 @@ impl RateCtl {
     /// (compressed, or sent oversized). `bytes`: its size on the wire.
     /// `budget_for(mhz)`: per-frame budget at that rate. Returns a new rate
     /// to switch to.
-    pub fn frame(&mut self, now: Instant, prefer_quality: bool, over: bool, bytes: usize, budget_for: impl Fn(u32) -> usize) -> Option<u32> {
+    pub fn frame(
+        &mut self,
+        now: Instant,
+        prefer_quality: bool,
+        over: bool,
+        bytes: usize,
+        budget_for: impl Fn(u32) -> usize,
+    ) -> Option<u32> {
         if !prefer_quality {
             return self.tick(now, false);
         }
         if over {
             self.over.push_back(now);
             self.calm_since = now;
-        } else if self.idx > 0 && bytes as f64 > budget_for(self.rates[self.idx - 1]) as f64 * UP_HEADROOM {
+        } else if self.idx > 0
+            && bytes as f64 > budget_for(self.rates[self.idx - 1]) as f64 * UP_HEADROOM
+        {
             self.calm_since = now;
         }
-        while self.over.front().is_some_and(|t| now.duration_since(*t) > DOWN_WINDOW) {
+        while self
+            .over
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > DOWN_WINDOW)
+        {
             self.over.pop_front();
         }
-        if self.idx + 1 < self.rates.len() && self.over.len() >= DOWN_FRAMES && now.duration_since(self.last_switch) >= DOWN_DWELL {
-            if self.last_up.is_some_and(|t| now.duration_since(t) < FLAP_WINDOW) {
+        if self.idx + 1 < self.rates.len()
+            && self.over.len() >= DOWN_FRAMES
+            && now.duration_since(self.last_switch) >= DOWN_DWELL
+        {
+            if self
+                .last_up
+                .is_some_and(|t| now.duration_since(t) < FLAP_WINDOW)
+            {
                 self.calm_need = (self.calm_need * 2).min(MAX_CALM);
             }
             return self.go(self.idx + 1, now);
@@ -101,7 +128,9 @@ impl RateCtl {
         if !prefer_quality {
             return self.go(0, now);
         }
-        if now.duration_since(self.calm_since) >= self.calm_need && now.duration_since(self.last_switch) >= UP_DWELL {
+        if now.duration_since(self.calm_since) >= self.calm_need
+            && now.duration_since(self.last_switch) >= UP_DWELL
+        {
             return self.go(self.idx - 1, now);
         }
         None
@@ -122,11 +151,20 @@ mod tests {
     fn rates_respect_max_and_60hz_floor() {
         let t = Instant::now();
         assert_eq!(RateCtl::new(&RATES, 90_000, t).rates, vec![90_000, 60_000]);
-        assert_eq!(RateCtl::new(&[60_000, 90_000], 60_000, t).rates, vec![60_000]);
+        assert_eq!(
+            RateCtl::new(&[60_000, 90_000], 60_000, t).rates,
+            vec![60_000]
+        );
         // Panel whose lowest rate is above 60 Hz: that is the floor.
-        assert_eq!(RateCtl::new(&[90_000, 120_000], 120_000, t).rates, vec![120_000, 90_000]);
+        assert_eq!(
+            RateCtl::new(&[90_000, 120_000], 120_000, t).rates,
+            vec![120_000, 90_000]
+        );
         // 59.94 counts as 60.
-        assert_eq!(RateCtl::new(&[59_940, 90_000], 90_000, t).rates, vec![90_000, 59_940]);
+        assert_eq!(
+            RateCtl::new(&[59_940, 90_000], 90_000, t).rates,
+            vec![90_000, 59_940]
+        );
     }
 
     #[test]
@@ -141,7 +179,10 @@ mod tests {
         assert_eq!(rc.frame(ms(2300), true, true, 0, budget), None);
         assert_eq!(rc.frame(ms(2400), true, true, 0, budget), None);
         // Big-but-lossless frames (too big for 90 Hz) keep it at 60.
-        assert_eq!(rc.frame(ms(5000), true, false, budget(90_000), budget), None);
+        assert_eq!(
+            rc.frame(ms(5000), true, false, budget(90_000), budget),
+            None
+        );
         assert_eq!(rc.tick(ms(7000), true), None);
         // Small frames for 3 s (and 4 s since the switch): back up.
         assert_eq!(rc.frame(ms(6000), true, false, 1000, budget), None);

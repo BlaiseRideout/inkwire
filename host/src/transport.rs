@@ -25,7 +25,8 @@ impl Link {
 }
 
 fn tcp(addr: SocketAddr, kind: &'static str) -> Result<Link> {
-    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).with_context(|| format!("connecting to {addr}"))?;
+    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .with_context(|| format!("connecting to {addr}"))?;
     s.set_nodelay(true)?;
     // Large socket buffers let a whole frame sit in the kernel while we encode the next.
     let _ = set_sndbuf(&s, 4 << 20);
@@ -53,12 +54,23 @@ fn set_sndbuf(s: &TcpStream, bytes: i32) -> std::io::Result<()> {
             std::mem::size_of::<i32>() as libc::socklen_t,
         )
     };
-    if r != 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    if r != 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn connect_tcp(target: &str) -> Result<Link> {
-    let target = if target.contains(':') { target.to_string() } else { format!("{target}:{}", crate::proto::DEFAULT_PORT) };
-    let addr = target.to_socket_addrs()?.next().context("address did not resolve")?;
+    let target = if target.contains(':') {
+        target.to_string()
+    } else {
+        format!("{target}:{}", crate::proto::DEFAULT_PORT)
+    };
+    let addr = target
+        .to_socket_addrs()?
+        .next()
+        .context("address did not resolve")?;
     tcp(addr, "tcp")
 }
 
@@ -91,7 +103,10 @@ fn adb_server_addr() -> SocketAddr {
     {
         return a;
     }
-    let port = std::env::var("ANDROID_ADB_SERVER_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(5037);
+    let port = std::env::var("ANDROID_ADB_SERVER_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(5037);
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
@@ -111,9 +126,15 @@ fn adb_open() -> Result<TcpStream> {
                 *last = Some(std::time::Instant::now());
             }
             info!("starting the adb server");
-            let ok = Command::new("adb").arg("start-server").status().map(|s| s.success()).unwrap_or(false);
+            let ok = Command::new("adb")
+                .arg("start-server")
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
             if !ok {
-                bail!("adb server not running and `adb start-server` failed (is android-tools installed?)");
+                bail!(
+                    "adb server not running and `adb start-server` failed (is android-tools installed?)"
+                );
             }
             Ok(TcpStream::connect_timeout(&addr, Duration::from_secs(2))?)
         }
@@ -128,7 +149,10 @@ fn adb_send(s: &mut TcpStream, req: &str) -> Result<()> {
     match &status {
         b"OKAY" => Ok(()),
         b"FAIL" => bail!("adb: {}", adb_read_string(s).unwrap_or_default()),
-        _ => bail!("adb: unexpected reply {:?}", String::from_utf8_lossy(&status)),
+        _ => bail!(
+            "adb: unexpected reply {:?}",
+            String::from_utf8_lossy(&status)
+        ),
     }
 }
 
@@ -150,7 +174,9 @@ fn adb_usb_devices() -> Result<Vec<String>> {
     Ok(adb_read_string(&mut s)?
         .lines()
         .filter_map(|l| l.split_once('\t'))
-        .filter(|(serial, state)| *state == "device" && !serial.contains(':') && !serial.contains("._adb-tls"))
+        .filter(|(serial, state)| {
+            *state == "device" && !serial.contains(':') && !serial.contains("._adb-tls")
+        })
         .map(|(serial, _)| serial.to_string())
         .collect())
 }
@@ -172,7 +198,8 @@ pub fn connect_adb(serial: Option<&str>, port: u16) -> Result<Link> {
         Some(id) => adb_send(&mut s, &format!("host:transport:{id}"))?,
         None => adb_send(&mut s, "host:transport-usb")?,
     }
-    adb_send(&mut s, &format!("tcp:{port}")).with_context(|| format!("opening port {port} on the tablet"))?;
+    adb_send(&mut s, &format!("tcp:{port}"))
+        .with_context(|| format!("opening port {port} on the tablet"))?;
     s.set_read_timeout(None)?;
     s.set_nodelay(true)?;
     let _ = set_sndbuf(&s, 4 << 20);

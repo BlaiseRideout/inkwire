@@ -18,7 +18,9 @@ pub(crate) fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        })
 }
 
 pub fn desktop_entry_path() -> PathBuf {
@@ -30,7 +32,11 @@ pub fn desktop_entry_path() -> PathBuf {
 fn hyprland_conf() -> PathBuf {
     let dir = config_dir().join("hypr");
     let lua = dir.join("hyprland.lua");
-    if lua.exists() { lua } else { dir.join("hyprland.conf") }
+    if lua.exists() {
+        lua
+    } else {
+        dir.join("hyprland.conf")
+    }
 }
 
 fn is_lua(conf: &Path) -> bool {
@@ -39,10 +45,11 @@ fn is_lua(conf: &Path) -> bool {
 
 /// Does a command word run XDG autostart entries?
 fn runs_autostart(text: &str) -> bool {
-    text.split(|c: char| !(c.is_alphanumeric() || "-_./".contains(c))).any(|w| {
-        let w = w.rsplit('/').next().unwrap_or(w);
-        w == "dex" || w == "uwsm" || w.contains("xdg-autostart")
-    })
+    text.split(|c: char| !(c.is_alphanumeric() || "-_./".contains(c)))
+        .any(|w| {
+            let w = w.rsplit('/').next().unwrap_or(w);
+            w == "dex" || w == "uwsm" || w.contains("xdg-autostart")
+        })
 }
 
 pub fn is_enabled() -> bool {
@@ -100,17 +107,24 @@ fn hyprland_runs_xdg_autostart(conf: &Path) -> bool {
         if seen.contains(&f) || seen.len() > 64 {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        let Ok(text) = std::fs::read_to_string(&f) else {
+            continue;
+        };
         let dir = f.parent().map(Path::to_path_buf).unwrap_or_default();
         seen.push(f);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("").trim();
-            let Some((key, val)) = line.split_once('=') else { continue };
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
             let (key, val) = (key.trim(), val.trim());
             if key.starts_with("exec") && runs_autostart(val) {
                 return true;
             } else if key == "source" && !val.contains('*') {
-                let p = val.strip_prefix("~/").map(|r| PathBuf::from(&home).join(r)).unwrap_or_else(|| dir.join(val));
+                let p = val
+                    .strip_prefix("~/")
+                    .map(|r| PathBuf::from(&home).join(r))
+                    .unwrap_or_else(|| dir.join(val));
                 todo.push(p);
             }
         }
@@ -124,7 +138,9 @@ fn lua_runs_xdg_autostart(conf: &Path) -> bool {
     let mut todo = vec![conf.parent().map(Path::to_path_buf).unwrap_or_default()];
     let mut files = 0;
     while let Some(d) = todo.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.is_dir() {
@@ -133,8 +149,13 @@ fn lua_runs_xdg_autostart(conf: &Path) -> bool {
                 }
             } else if is_lua(&p) && files < 256 {
                 files += 1;
-                let Ok(text) = std::fs::read_to_string(&p) else { continue };
-                if text.lines().any(|l| runs_autostart(l.split("--").next().unwrap_or(""))) {
+                let Ok(text) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                if text
+                    .lines()
+                    .any(|l| runs_autostart(l.split("--").next().unwrap_or("")))
+                {
                     return true;
                 }
             }
@@ -148,14 +169,15 @@ fn lua_runs_xdg_autostart(conf: &Path) -> bool {
 fn set_hyprland(conf: &Path, enabled: bool, exe: &str) -> Result<()> {
     let target = std::fs::canonicalize(conf)?;
     let text = std::fs::read_to_string(&target)?;
-    let mut kept: Vec<&str> = text.lines().filter(|l| !l.trim_end().ends_with(MARK)).collect();
+    let mut kept: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim_end().ends_with(MARK))
+        .collect();
     let had = kept.len() != text.lines().count();
     let enabled = enabled && !hyprland_runs_xdg_autostart(conf);
     if enabled {
         let line = if is_lua(conf) {
-            format!(
-                "hl.on(\"hyprland.start\", function() hl.exec_cmd({exe:?}) end)  -- {MARK}"
-            )
+            format!("hl.on(\"hyprland.start\", function() hl.exec_cmd({exe:?}) end)  -- {MARK}")
         } else {
             format!("exec-once = {exe}  # {MARK}")
         };
@@ -176,14 +198,20 @@ fn set_hyprland(conf: &Path, enabled: bool, exe: &str) -> Result<()> {
 /// another inkwire-host already holds it.
 pub fn single_instance() -> Option<std::fs::File> {
     use std::os::fd::AsRawFd;
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let f = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("inkwire-host.lock"))
         .ok()?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { Some(f) } else { None }
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        Some(f)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -206,7 +234,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), orig);
 
         // With dex in a sourced file, the XDG entry is enough: no edit.
-        std::fs::write(dir.join("autostart.conf"), "exec-once = /usr/bin/dex -a -s ~/.config/autostart\n").unwrap();
+        std::fs::write(
+            dir.join("autostart.conf"),
+            "exec-once = /usr/bin/dex -a -s ~/.config/autostart\n",
+        )
+        .unwrap();
         std::fs::write(&conf, format!("{orig}source = autostart.conf\n")).unwrap();
         set_hyprland(&conf, true, "/usr/bin/inkwire-host").unwrap();
         assert!(!std::fs::read_to_string(&conf).unwrap().contains(MARK));
@@ -220,14 +252,27 @@ mod tests {
         let conf = dir.join("hyprland.lua");
         let orig = "require(\"conf.binds\")\n-- dex -a would go here\n";
         std::fs::write(&conf, orig).unwrap();
-        std::fs::write(dir.join("conf/binds.lua"), "hl.bind(\"SUPER + Q\", hl.dsp.exec_cmd(\"foot\"))\n").unwrap();
+        std::fs::write(
+            dir.join("conf/binds.lua"),
+            "hl.bind(\"SUPER + Q\", hl.dsp.exec_cmd(\"foot\"))\n",
+        )
+        .unwrap();
         set_hyprland(&conf, true, "/usr/bin/inkwire-host").unwrap();
         let on = std::fs::read_to_string(&conf).unwrap();
-        assert!(on.contains("hl.on(\"hyprland.start\", function() hl.exec_cmd(\"/usr/bin/inkwire-host\") end)"), "{on}");
+        assert!(
+            on.contains(
+                "hl.on(\"hyprland.start\", function() hl.exec_cmd(\"/usr/bin/inkwire-host\") end)"
+            ),
+            "{on}"
+        );
         set_hyprland(&conf, false, "/usr/bin/inkwire-host").unwrap();
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), orig);
         // dex started from a required module: leave the config alone.
-        std::fs::write(dir.join("conf/autostart.lua"), "hl.on(\"hyprland.start\", function() hl.exec_cmd(\"dex -a\") end)\n").unwrap();
+        std::fs::write(
+            dir.join("conf/autostart.lua"),
+            "hl.on(\"hyprland.start\", function() hl.exec_cmd(\"dex -a\") end)\n",
+        )
+        .unwrap();
         set_hyprland(&conf, true, "/usr/bin/inkwire-host").unwrap();
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), orig);
         std::fs::remove_dir_all(&dir).unwrap();
