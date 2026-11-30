@@ -39,12 +39,12 @@ impl ksni::Tray for Tray {
             .map(|px| glyph(px, alpha))
             .collect()
     }
+    // Always Active: Passive tells hosts the item may be hidden, and Noctalia
+    // (hide_passive) and Waybar (show-passive-items = false) hide it by
+    // default. The tray is how a session is started, so it must stay
+    // visible while idle; the dimmed glyph already shows "no tablet".
     fn status(&self) -> ksni::Status {
-        if self.status.connected {
-            ksni::Status::Active
-        } else {
-            ksni::Status::Passive
-        }
+        ksni::Status::Active
     }
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
