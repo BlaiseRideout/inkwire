@@ -593,6 +593,19 @@ static void test_copy(VkContext &ctx) {
     info.panel_height = 64;
     SessionCallbacks cb;
     Session session(&ctx, info, cb);
+    // The screen copy is updated from damage only after the first frame; it
+    // must always equal the canvas.
+    OffscreenTarget screen;
+    CHECK(screen.create(&ctx, 128, 64));
+    session.set_target(&screen);
+    auto screen_matches_canvas = [&] {
+        std::vector<uint8_t> c, o;
+        CHECK(session.compositor()->read_canvas(c));
+        CHECK(screen.read(o));
+        for (size_t i = 0; i < c.size(); i += 4)
+            if (c[i] != o[i + 2] || c[i + 1] != o[i + 1] || c[i + 2] != o[i]) return false;  // RGBA vs BGRA
+        return true;
+    };
     std::thread client([&] { session.run_primary(sv[0]); });
     FakeHost host(sv[1]);
     std::vector<uint8_t> p;
@@ -610,6 +623,7 @@ static void test_copy(VkContext &ctx) {
         }
     host.send_frame(1, 1, {FakeHost::tile_msg(0, 0, 128, 64, INKW_ENC_RAW, grad)});
     CHECK(host.expect(INKW_FRAME_ACK, p));
+    CHECK(screen_matches_canvas());
     // Frame 2: COPY 0,0 96x64 right by 32 (overlapping), then a tile on the
     // exposed strip x 0..32.
     inkw_frame_begin fb{2, 1, 0, 1};
@@ -627,10 +641,19 @@ static void test_copy(VkContext &ctx) {
     CHECK(at(5, 3)[0] == 200);                        // exposed strip, new tile
     CHECK(at(32, 10)[0] == 0 && at(32, 10)[1] == 10);  // moved from x 0
     CHECK(at(100, 20)[0] == 68 && at(127, 63)[0] == 95 && at(127, 63)[1] == 63);
+    CHECK(screen_matches_canvas());
+    // Frame 3: one small LZ4 tile at an odd offset (packed RGB unpack on the GPU).
+    host.send_frame(3, 1, {FakeHost::tile_msg(37, 11, 13, 7, INKW_ENC_LZ4, solid_rgb(13, 7, 1, 2, 250))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    CHECK(session.compositor()->read_canvas(px));
+    CHECK(at(37, 11)[2] == 250 && at(49, 17)[0] == 1 && at(50, 17)[2] != 250 && at(37, 18)[2] != 250);
+    CHECK(screen_matches_canvas());
+    session.set_target(nullptr);
     ::shutdown(sv[1], SHUT_RDWR);
     client.join();
     close(sv[0]);
     close(sv[1]);
+    screen.destroy();
     std::printf("copy ok\n");
 }
 

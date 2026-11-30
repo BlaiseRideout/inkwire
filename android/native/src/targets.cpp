@@ -79,6 +79,7 @@ bool SwapchainTarget::build() {
     vkGetSwapchainImagesKHR(ctx_->device, swapchain_, &n, nullptr);
     images_.resize(n);
     vkGetSwapchainImagesKHR(ctx_->device, swapchain_, &n, images_.data());
+    generation_ = next_target_generation();
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (auto s : acquire_sems_) vkDestroySemaphore(ctx_->device, s, nullptr);
     for (auto s : render_sems_) vkDestroySemaphore(ctx_->device, s, nullptr);
@@ -129,6 +130,7 @@ bool SwapchainTarget::acquire(TargetImage &out) {
     out.signal = render_sems_[index];
     out.final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     out.index = index;
+    out.generation = generation_;
     return true;
 }
 
@@ -149,6 +151,7 @@ bool SwapchainTarget::present(VkQueue queue, const TargetImage &img) {
 
 bool OffscreenTarget::create(VkContext *ctx, uint32_t w, uint32_t h) {
     ctx_ = ctx;
+    generation_ = next_target_generation();
     return img_.create(*ctx, w, h, VK_FORMAT_B8G8R8A8_UNORM,
                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, false);
 }
@@ -161,6 +164,7 @@ bool OffscreenTarget::acquire(TargetImage &out) {
     out.image = img_.image;
     out.extent = {img_.width, img_.height};
     out.final_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    out.generation = generation_;
     return true;
 }
 

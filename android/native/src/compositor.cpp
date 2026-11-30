@@ -1,10 +1,18 @@
 #include "inkwire/compositor.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include "inkwire/log.h"
+#include "../shaders/unpack_rgb.spv.h"
 
 namespace inkwire {
+
+uint64_t next_target_generation() {
+    static std::atomic<uint64_t> g{0};
+    return ++g;
+}
 
 static constexpr VkFormat kCanvasFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
@@ -25,6 +33,10 @@ bool Compositor::init(VkContext *ctx, uint32_t width, uint32_t height) {
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         if (vkCreateFence(ctx->device, &fci, nullptr, &s.fence) != VK_SUCCESS) return false;
     }
+    if (!create_unpack_pipeline()) {
+        MV_LOGE("unpack pipeline creation failed");
+        return false;
+    }
     return create_canvas(width, height);
 }
 
@@ -34,11 +46,17 @@ bool Compositor::create_canvas(uint32_t w, uint32_t h) {
                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
         return false;
-    // Staging starts at one full frame; grows on demand.
+    // Staging starts at one full frame of packed RGB; grows on demand.
     for (auto &s : slots_) {
         s.staging.destroy(*ctx_);
-        if (!s.staging.create(*ctx_, VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true))
+        if (!s.staging.create(*ctx_, VkDeviceSize(w) * h * 3 + 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true))
             return false;
+    }
+    {
+        // Every target image must be fully redrawn from the new canvas.
+        std::lock_guard<std::mutex> pl(present_mu_);
+        history_.clear();
+        image_frame_.clear();
     }
     MV_LOGI("canvas %ux%u", w, h);
     return true;
@@ -53,7 +71,8 @@ bool Compositor::resize(uint32_t width, uint32_t height) {
             vkEndCommandBuffer(s.cmd);
             s.recording = false;
         }
-        s.copies.clear();
+        s.uploads.clear();
+        s.damage.clear();
         s.used = 0;
         s.has_gpu_work = false;
     }
@@ -71,6 +90,14 @@ void Compositor::destroy() {
     }
     if (pool_) vkDestroyCommandPool(ctx_->device, pool_, nullptr);
     pool_ = VK_NULL_HANDLE;
+    if (unpack_pool_) vkDestroyDescriptorPool(ctx_->device, unpack_pool_, nullptr);
+    if (unpack_pipeline_) vkDestroyPipeline(ctx_->device, unpack_pipeline_, nullptr);
+    if (unpack_layout_) vkDestroyPipelineLayout(ctx_->device, unpack_layout_, nullptr);
+    if (unpack_set_layout_) vkDestroyDescriptorSetLayout(ctx_->device, unpack_set_layout_, nullptr);
+    unpack_pool_ = VK_NULL_HANDLE;
+    unpack_pipeline_ = VK_NULL_HANDLE;
+    unpack_layout_ = VK_NULL_HANDLE;
+    unpack_set_layout_ = VK_NULL_HANDLE;
     canvas_.destroy(*ctx_);
     scratch_.destroy(*ctx_);
     ctx_ = nullptr;
@@ -113,8 +140,96 @@ bool Compositor::begin_cmd(Slot &s) {
                              VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
         canvas_cleared_ = true;
+        s.full_damage = true;
     }
     return true;
+}
+
+bool Compositor::create_unpack_pipeline() {
+    VkDevice d = ctx_->device;
+    VkDescriptorSetLayoutBinding b[2]{};
+    b[0].binding = 0;
+    b[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    b[0].descriptorCount = 1;
+    b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    b[1].binding = 1;
+    b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    b[1].descriptorCount = 1;
+    b[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 2;
+    lci.pBindings = b;
+    if (vkCreateDescriptorSetLayout(d, &lci, nullptr, &unpack_set_layout_) != VK_SUCCESS) return false;
+    VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &unpack_set_layout_;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pr;
+    if (vkCreatePipelineLayout(d, &pli, nullptr, &unpack_layout_) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = sizeof(unpack_rgb_spv);
+    smi.pCode = unpack_rgb_spv;
+    VkShaderModule mod;
+    if (vkCreateShaderModule(d, &smi, nullptr, &mod) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = mod;
+    cpi.stage.pName = "main";
+    cpi.layout = unpack_layout_;
+    VkResult r = vkCreateComputePipelines(d, VK_NULL_HANDLE, 1, &cpi, nullptr, &unpack_pipeline_);
+    vkDestroyShaderModule(d, mod, nullptr);
+    if (r != VK_SUCCESS) return false;
+    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSlots},
+                                     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSlots}};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = kSlots;
+    dpi.poolSizeCount = 2;
+    dpi.pPoolSizes = sizes;
+    if (vkCreateDescriptorPool(d, &dpi, nullptr, &unpack_pool_) != VK_SUCCESS) return false;
+    for (auto &sl : slots_) {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = unpack_pool_;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &unpack_set_layout_;
+        if (vkAllocateDescriptorSets(d, &ai, &sl.set) != VK_SUCCESS) return false;
+    }
+    return true;
+}
+
+// Expands this frame's packed RGB tiles into the canvas, one small dispatch per
+// tile (a few hundred dispatches cost microseconds; one grid over mixed tile
+// sizes would waste most of its workgroups).
+void Compositor::record_uploads(Slot &s) {
+    if (s.uploads.empty()) return;
+    if (s.set_buffer != s.staging.buffer || s.set_view != canvas_.view) {
+        // Safe: this slot's previous submission finished (fence waited in acquire_slot).
+        VkDescriptorBufferInfo bi{s.staging.buffer, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo ii{VK_NULL_HANDLE, canvas_.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        w[0].dstSet = s.set;
+        w[0].dstBinding = 0;
+        w[0].descriptorCount = 1;
+        w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w[0].pBufferInfo = &bi;
+        w[1].dstSet = s.set;
+        w[1].dstBinding = 1;
+        w[1].descriptorCount = 1;
+        w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w[1].pImageInfo = &ii;
+        vkUpdateDescriptorSets(ctx_->device, 2, w, 0, nullptr);
+        s.set_buffer = s.staging.buffer;
+        s.set_view = canvas_.view;
+    }
+    VkCommandBuffer cmd = s.cmd;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, unpack_pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, unpack_layout_, 0, 1, &s.set, 0, nullptr);
+    for (const Slot::Upload &u : s.uploads) {
+        uint32_t pc[5] = {uint32_t(u.offset), u.x, u.y, u.w, u.h};
+        vkCmdPushConstants(cmd, unpack_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        vkCmdDispatch(cmd, (u.w + 7) / 8, (u.h + 7) / 8, 1);
+    }
 }
 
 Compositor::Slot *Compositor::acquire_slot() {
@@ -125,33 +240,30 @@ Compositor::Slot *Compositor::acquire_slot() {
     next_slot_ = (next_slot_ + 1) % kSlots;
     vkWaitForFences(ctx_->device, 1, &s.fence, VK_TRUE, UINT64_MAX);
     s.used = 0;
-    s.copies.clear();
+    s.uploads.clear();
+    s.damage.clear();
+    s.full_damage = false;
     s.has_gpu_work = false;
     if (!begin_cmd(s)) return nullptr;
     return &s;
 }
 
-uint8_t *Compositor::Slot::alloc_rgbx(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    VkDeviceSize bytes = VkDeviceSize(w) * h * 4;
-    VkDeviceSize off = (used + 15) & ~VkDeviceSize(15);  // texel-size aligned
-    if (off + bytes > staging.size) {
+uint8_t *Compositor::Slot::alloc_rgb(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    VkDeviceSize bytes = VkDeviceSize(w) * h * 3;
+    VkDeviceSize off = (used + 15) & ~VkDeviceSize(15);  // the shader reads 32-bit words
+    // +4: the shader may read one word past a tile's last pixel.
+    if (off + bytes + 4 > staging.size) {
         // Grow: the slot's fence was waited in acquire_slot, so the old buffer
         // is idle. Keep already-written bytes.
         Buffer bigger;
-        VkDeviceSize nsize = (off + bytes) * 3 / 2;
-        if (!bigger.create(*owner->ctx_, nsize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true)) return nullptr;
+        VkDeviceSize nsize = (off + bytes + 4) * 3 / 2;
+        if (!bigger.create(*owner->ctx_, nsize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)) return nullptr;
         std::memcpy(bigger.mapped, staging.mapped, size_t(used));
         staging.destroy(*owner->ctx_);
         staging = bigger;
     }
-    VkBufferImageCopy c{};
-    c.bufferOffset = off;
-    c.bufferRowLength = w;
-    c.bufferImageHeight = h;
-    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    c.imageOffset = {int32_t(x), int32_t(y), 0};
-    c.imageExtent = {w, h, 1};
-    copies.push_back(c);
+    uploads.push_back({off, x, y, w, h});
+    add_damage(x, y, w, h);
     used = off + bytes;
     return static_cast<uint8_t *>(staging.mapped) + off;
 }
@@ -159,6 +271,7 @@ uint8_t *Compositor::Slot::alloc_rgbx(uint32_t x, uint32_t y, uint32_t w, uint32
 void Compositor::record_copy(Slot *s, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, int32_t dx, int32_t dy) {
     if (!s || !w || !h) return;
     VkCommandBuffer cmd = s->cmd;
+    s->has_gpu_work = true;
     if (scratch_.width != canvas_.width || scratch_.height != canvas_.height) {
         scratch_.destroy(*ctx_);
         if (!scratch_.create(*ctx_, canvas_.width, canvas_.height, kCanvasFormat,
@@ -196,6 +309,7 @@ void Compositor::record_copy(Slot *s, uint32_t sx, uint32_t sy, uint32_t w, uint
                          0, nullptr);
     c.srcOffset = {0, 0, 0};
     c.dstOffset = {int32_t(sx) + dx, int32_t(sy) + dy, 0};
+    s->add_damage(uint32_t(int32_t(sx) + dx), uint32_t(int32_t(sy) + dy), w, h);
     vkCmdCopyImage(cmd, scratch_.image, VK_IMAGE_LAYOUT_GENERAL, canvas_.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
     // Later updates in this frame (PyroWave compute writes, tile uploads) land on top.
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -209,9 +323,49 @@ void Compositor::record_copy(Slot *s, uint32_t sx, uint32_t sy, uint32_t w, uint
 void Compositor::canvas_write_barrier(VkCommandBuffer cmd) {
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
+                         0, nullptr);
+}
+
+void Compositor::record_present_damage(VkCommandBuffer cmd, const TargetImage &t,
+                                       const std::vector<VkRect2D> &rects) {
+    if (rects.empty()) return;  // the image already shows the current canvas
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    ib.srcAccessMask = 0;
+    ib.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ib.oldLayout = t.final_layout;  // keep the earlier frame it holds
+    ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = t.image;
+    ib.subresourceRange = range;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &ib);
+    std::vector<VkImageBlit> blits;
+    blits.reserve(rects.size());
+    for (const VkRect2D &r : rects) {
+        VkImageBlit b{};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.dstSubresource = b.srcSubresource;
+        b.srcOffsets[0] = {r.offset.x, r.offset.y, 0};
+        b.srcOffsets[1] = {r.offset.x + int32_t(r.extent.width), r.offset.y + int32_t(r.extent.height), 1};
+        b.dstOffsets[0] = b.srcOffsets[0];
+        b.dstOffsets[1] = b.srcOffsets[1];
+        blits.push_back(b);
+    }
+    // 1:1 nearest blit: a copy that also handles RGBA canvas -> BGRA swapchain.
+    vkCmdBlitImage(cmd, canvas_.image, VK_IMAGE_LAYOUT_GENERAL, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   uint32_t(blits.size()), blits.data(), VK_FILTER_NEAREST);
+    ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ib.dstAccessMask = t.final_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ? 0 : VK_ACCESS_TRANSFER_READ_BIT;
+    ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ib.newLayout = t.final_layout;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         t.final_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+                                                                           : VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &ib);
 }
 
 void Compositor::record_present_blit(VkCommandBuffer cmd, const TargetImage &t) {
@@ -270,21 +424,59 @@ void Compositor::record_present_blit(VkCommandBuffer cmd, const TargetImage &t) 
 bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns) {
     if (!s) return false;
     VkCommandBuffer cmd = s->cmd;
-    if (s->has_gpu_work) canvas_write_barrier(cmd);
-    if (!s->copies.empty())
-        vkCmdCopyBufferToImage(cmd, s->staging.buffer, canvas_.image, VK_IMAGE_LAYOUT_GENERAL,
-                               uint32_t(s->copies.size()), s->copies.data());
-    if (!s->copies.empty()) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
-    }
+    if (s->has_gpu_work && !s->uploads.empty()) canvas_write_barrier(cmd);  // PyroWave/COPY, then tiles
+    record_uploads(*s);
+    if (s->has_gpu_work || !s->uploads.empty()) canvas_write_barrier(cmd);  // canvas writes -> present reads
 
+    // Present: copy only what changed since the acquired image last showed the
+    // canvas (its age), or everything when that is unknown.
+    std::lock_guard<std::mutex> pl(present_mu_);
+    const uint64_t frame = ++frame_;
+    history_.push_back({frame, s->full_damage, std::move(s->damage)});
+    s->damage.clear();
+    if (history_.size() > kHistory) history_.erase(history_.begin());
     TargetImage t;
     bool have_target = target && target->acquire(t);
-    if (have_target) record_present_blit(cmd, t);
+    if (have_target) {
+        if (t.generation != target_generation_) {
+            target_generation_ = t.generation;
+            image_frame_.clear();
+        }
+        if (image_frame_.size() <= t.index) image_frame_.resize(t.index + 1, 0);
+        const uint64_t last = image_frame_[t.index];
+        bool full = last == 0 || t.extent.width != canvas_.width || t.extent.height != canvas_.height ||
+                    history_.front().frame > last + 1;
+        std::vector<VkRect2D> rects;
+        for (size_t i = 0; !full && i < history_.size(); i++) {
+            const FrameDamage &h = history_[i];
+            if (h.frame <= last) continue;
+            if (h.full) full = true;
+            for (const VkRect2D &r : h.rects) {
+                // Clip to the canvas (callers pass in-bounds rects; be safe).
+                int32_t x0 = std::max(r.offset.x, 0), y0 = std::max(r.offset.y, 0);
+                int32_t x1 = std::min(r.offset.x + int32_t(r.extent.width), int32_t(canvas_.width));
+                int32_t y1 = std::min(r.offset.y + int32_t(r.extent.height), int32_t(canvas_.height));
+                if (x1 > x0 && y1 > y0) rects.push_back({{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}});
+            }
+        }
+        if (!full && rects.size() > kMaxPresentRects) {
+            // Many small rects: one bounding box is cheaper to record and still
+            // usually far smaller than the whole canvas.
+            int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = 0, y1 = 0;
+            for (const VkRect2D &r : rects) {
+                x0 = std::min(x0, r.offset.x);
+                y0 = std::min(y0, r.offset.y);
+                x1 = std::max(x1, r.offset.x + int32_t(r.extent.width));
+                y1 = std::max(y1, r.offset.y + int32_t(r.extent.height));
+            }
+            rects.assign(1, {{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}});
+        }
+        if (full)
+            record_present_blit(cmd, t);
+        else
+            record_present_damage(cmd, t, rects);
+        image_frame_[t.index] = frame;
+    }
     vkEndCommandBuffer(cmd);
     s->recording = false;
 

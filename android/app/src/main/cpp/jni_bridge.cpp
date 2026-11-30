@@ -4,6 +4,7 @@
 // blocks while it receives, decodes and presents frames. The UI thread calls
 // nativeSetSurface on SurfaceHolder callbacks and nativeSend for input.
 #include <android/native_window_jni.h>
+#include <dlfcn.h>
 #include <jni.h>
 #include <unistd.h>
 
@@ -43,6 +44,45 @@ struct App {
 };
 
 App *from(jlong h) { return reinterpret_cast<App *>(h); }
+
+// Android's performance hint API (ADPF, API 33+), looked up at runtime because
+// minSdk is 29. Telling the scheduler how long each frame's work takes against
+// the frame interval lets it move the receive thread to a big core and raise
+// clocks before frames run late, which matters on a weak SoC.
+class PerfHint {
+public:
+    explicit PerfHint(int32_t tid) {
+        void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return;
+        auto get = reinterpret_cast<void *(*)()>(dlsym(lib, "APerformanceHint_getManager"));
+        auto create = reinterpret_cast<void *(*)(void *, const int32_t *, size_t, int64_t)>(
+            dlsym(lib, "APerformanceHint_createSession"));
+        update_ = reinterpret_cast<int (*)(void *, int64_t)>(dlsym(lib, "APerformanceHint_updateTargetWorkDuration"));
+        report_ = reinterpret_cast<int (*)(void *, int64_t)>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+        close_ = reinterpret_cast<void (*)(void *)>(dlsym(lib, "APerformanceHint_closeSession"));
+        if (!get || !create || !update_ || !report_ || !close_) return;
+        void *mgr = get();
+        if (mgr) session_ = create(mgr, &tid, 1, 11111111);  // 90 Hz until CONFIGURE says otherwise
+        if (session_) MV_LOGI("performance hint session active");
+    }
+    PerfHint(const PerfHint &) = delete;
+    PerfHint &operator=(const PerfHint &) = delete;
+    ~PerfHint() {
+        if (session_) close_(session_);
+    }
+    void set_refresh(uint32_t mhz) {
+        if (session_ && mhz) update_(session_, int64_t(1000000000000ull / mhz));
+    }
+    void report(uint64_t ns) {
+        if (session_ && ns) report_(session_, int64_t(ns));
+    }
+
+private:
+    void *session_ = nullptr;
+    int (*update_)(void *, int64_t) = nullptr;
+    int (*report_)(void *, int64_t) = nullptr;
+    void (*close_)(void *) = nullptr;
+};
 
 JNIEnv *env_for(JavaVM *vm, bool *attached) {
     JNIEnv *env = nullptr;
@@ -186,6 +226,8 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
 
     Session *self = nullptr;
     SessionCallbacks cb;
+    PerfHint hint{int32_t(gettid())};  // run_primary runs on this thread
+    cb.on_frame_work = [&hint](uint64_t ns) { hint.report(ns); };
     cb.on_configure = [&, vm, bridge, on_configure](uint32_t w, uint32_t hh, uint32_t r) {
         {
             // Handshake done on this stream: it takes over the screen.
@@ -201,6 +243,7 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
                 MV_LOGI("new connection took over the session");
             }
         }
+        hint.set_refresh(r);
         bool att;
         JNIEnv *e = env_for(vm, &att);
         e->CallVoidMethod(bridge, on_configure, jint(w), jint(hh), jint(r));
@@ -221,7 +264,10 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
         e->CallVoidMethod(bridge, m, jint(v));
         if (att) vm->DetachCurrentThread();
     };
-    cb.on_refresh = [=](uint32_t mhz) { call_int(on_refresh, int(mhz)); };
+    cb.on_refresh = [=, &hint](uint32_t mhz) {
+        hint.set_refresh(mhz);  // the host's stream rate sets the frame budget
+        call_int(on_refresh, int(mhz));
+    };
     cb.on_preset = [=](uint8_t v) {
         {
             std::lock_guard<std::mutex> lock(a->mu);

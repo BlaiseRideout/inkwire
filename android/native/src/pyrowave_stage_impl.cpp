@@ -145,6 +145,7 @@ public:
                              int32_t(r.x), int32_t(r.y), int32_t(r.w), int32_t(r.h)};
             vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
             vkCmdDispatch(cmd, (r.w + 7) / 8, (r.h + 7) / 8, 1);
+            slot->add_damage(x + r.x, y + r.y, r.w, r.h);
         }
         slot->has_gpu_work = true;
         return true;

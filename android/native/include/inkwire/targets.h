@@ -31,6 +31,7 @@ private:
     VkPresentModeKHR mode_ = VK_PRESENT_MODE_FIFO_KHR;
     VkExtent2D extent_{};
     std::vector<VkImage> images_;
+    uint64_t generation_ = 0;
     std::vector<VkSemaphore> acquire_sems_;  // ring, size images+1
     std::vector<VkSemaphore> render_sems_;   // per image
     uint32_t acquire_idx_ = 0;
@@ -51,6 +52,7 @@ private:
     VkContext *ctx_ = nullptr;
     Image img_;
     int presents_ = 0;
+    uint64_t generation_ = 0;
 };
 
 }  // namespace inkwire
