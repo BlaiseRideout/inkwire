@@ -60,7 +60,10 @@ fn looks_android(d: &nusb::DeviceInfo) -> bool {
 }
 
 fn list() -> Vec<nusb::DeviceInfo> {
-    nusb::list_devices().wait().map(|it| it.collect()).unwrap_or_default()
+    nusb::list_devices()
+        .wait()
+        .map(|it| it.collect())
+        .unwrap_or_default()
 }
 
 /// Android devices that could be switched to accessory mode.
@@ -85,27 +88,36 @@ pub fn candidates() -> Vec<Candidate> {
 pub fn available(paired: &[String]) -> bool {
     list().iter().any(|d| {
         is_accessory(d.vendor_id(), d.product_id())
-            || (looks_android(d) && d.serial_number().is_some_and(|s| paired.iter().any(|p| p == s)))
+            || (looks_android(d)
+                && d.serial_number()
+                    .is_some_and(|s| paired.iter().any(|p| p == s)))
     })
 }
 
 /// Connect over AOA: use a device already in accessory mode, else switch a
 /// paired one (by USB serial) and wait for it to come back.
 pub fn connect(paired: &[String]) -> Result<Link> {
-    if let Some(d) = list().into_iter().find(|d| is_accessory(d.vendor_id(), d.product_id())) {
+    if let Some(d) = list()
+        .into_iter()
+        .find(|d| is_accessory(d.vendor_id(), d.product_id()))
+    {
         return open_accessory(&d);
     }
-    let Some(d) = list()
-        .into_iter()
-        .find(|d| looks_android(d) && d.serial_number().is_some_and(|s| paired.iter().any(|p| p == s)))
-    else {
+    let Some(d) = list().into_iter().find(|d| {
+        looks_android(d)
+            && d.serial_number()
+                .is_some_and(|s| paired.iter().any(|p| p == s))
+    }) else {
         bail!("no paired tablet on USB");
     };
     switch_to_accessory(&d)?;
     let deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
-        if let Some(d) = list().into_iter().find(|d| is_accessory(d.vendor_id(), d.product_id())) {
+        if let Some(d) = list()
+            .into_iter()
+            .find(|d| is_accessory(d.vendor_id(), d.product_id()))
+        {
             // Give udev a moment to apply permissions to the new node.
             std::thread::sleep(Duration::from_millis(300));
             return open_accessory(&d);
@@ -116,7 +128,9 @@ pub fn connect(paired: &[String]) -> Result<Link> {
 
 fn hint(e: nusb::Error) -> anyhow::Error {
     if e.kind() == nusb::ErrorKind::PermissionDenied {
-        anyhow::anyhow!("{e}: no permission to open the tablet's USB device (run `install.sh --usb` to add the udev rule)")
+        anyhow::anyhow!(
+            "{e}: no permission to open the tablet's USB device (run `install.sh --usb` to add the udev rule)"
+        )
     } else {
         e.into()
     }
@@ -127,41 +141,76 @@ fn switch_to_accessory(info: &nusb::DeviceInfo) -> Result<()> {
     let t = Duration::from_millis(1000);
     let proto = dev
         .control_in(
-            ControlIn { control_type: ControlType::Vendor, recipient: Recipient::Device, request: GET_PROTOCOL, value: 0, index: 0, length: 2 },
+            ControlIn {
+                control_type: ControlType::Vendor,
+                recipient: Recipient::Device,
+                request: GET_PROTOCOL,
+                value: 0,
+                index: 0,
+                length: 2,
+            },
             t,
         )
         .wait()
         .context("AOA GET_PROTOCOL")?;
-    let version = proto.first().copied().unwrap_or(0) as u16 | (proto.get(1).copied().unwrap_or(0) as u16) << 8;
+    let version = proto.first().copied().unwrap_or(0) as u16
+        | (proto.get(1).copied().unwrap_or(0) as u16) << 8;
     if version < 1 {
         bail!("device doesn't support Android Open Accessory");
     }
-    for (i, s) in [MANUFACTURER, MODEL, DESCRIPTION, VERSION, URI, ""].iter().enumerate() {
+    for (i, s) in [MANUFACTURER, MODEL, DESCRIPTION, VERSION, URI, ""]
+        .iter()
+        .enumerate()
+    {
         let mut data = s.as_bytes().to_vec();
         data.push(0);
         dev.control_out(
-            ControlOut { control_type: ControlType::Vendor, recipient: Recipient::Device, request: SEND_STRING, value: 0, index: i as u16, data: &data },
+            ControlOut {
+                control_type: ControlType::Vendor,
+                recipient: Recipient::Device,
+                request: SEND_STRING,
+                value: 0,
+                index: i as u16,
+                data: &data,
+            },
             t,
         )
         .wait()
         .with_context(|| format!("AOA SEND_STRING {i}"))?;
     }
-    dev.control_out(ControlOut { control_type: ControlType::Vendor, recipient: Recipient::Device, request: START, value: 0, index: 0, data: &[] }, t)
-        .wait()
-        .context("AOA START")?;
-    info!("switched {} to accessory mode (AOA v{version})", info.product_string().unwrap_or("the tablet"));
+    dev.control_out(
+        ControlOut {
+            control_type: ControlType::Vendor,
+            recipient: Recipient::Device,
+            request: START,
+            value: 0,
+            index: 0,
+            data: &[],
+        },
+        t,
+    )
+    .wait()
+    .context("AOA START")?;
+    info!(
+        "switched {} to accessory mode (AOA v{version})",
+        info.product_string().unwrap_or("the tablet")
+    );
     Ok(())
 }
 
 fn open_accessory(info: &nusb::DeviceInfo) -> Result<Link> {
     let dev = info.open().wait().map_err(hint)?;
-    let cfg = dev.active_configuration().context("reading the accessory's configuration")?;
+    let cfg = dev
+        .active_configuration()
+        .context("reading the accessory's configuration")?;
     // The accessory interface: the first one with a bulk IN and a bulk OUT endpoint.
     let mut found = None;
     for intf in cfg.interfaces() {
         for alt in intf.alt_settings() {
             let bulk = |dir: Direction| {
-                alt.endpoints().find(|e| e.transfer_type() == TransferType::Bulk && e.direction() == dir).map(|e| e.address())
+                alt.endpoints()
+                    .find(|e| e.transfer_type() == TransferType::Bulk && e.direction() == dir)
+                    .map(|e| e.address())
             };
             if let (Some(i), Some(o)) = (bulk(Direction::In), bulk(Direction::Out)) {
                 found = Some((intf.interface_number(), i, o));
@@ -174,7 +223,10 @@ fn open_accessory(info: &nusb::DeviceInfo) -> Result<Link> {
     }
     let (num, ep_in, ep_out) = found.context("accessory has no bulk endpoints")?;
     let intf = dev.detach_and_claim_interface(num).wait().map_err(hint)?;
-    debug!("AOA interface {num}: in {ep_in:#04x} out {ep_out:#04x}, speed {:?}", dev.speed());
+    debug!(
+        "AOA interface {num}: in {ep_in:#04x} out {ep_out:#04x}, speed {:?}",
+        dev.speed()
+    );
     let reader = intf
         .endpoint::<Bulk, In>(ep_in)?
         .reader(16 * 1024)
@@ -186,10 +238,21 @@ fn open_accessory(info: &nusb::DeviceInfo) -> Result<Link> {
         .with_num_transfers(4)
         .with_write_timeout(Duration::from_millis(250));
     let stop = Arc::new(AtomicBool::new(false));
-    info!("connected over USB accessory ({:?} speed)", dev.speed().map(|s| format!("{s:?}")).unwrap_or_else(|| "unknown".into()));
+    info!(
+        "connected over USB accessory ({:?} speed)",
+        dev.speed()
+            .map(|s| format!("{s:?}"))
+            .unwrap_or_else(|| "unknown".into())
+    );
     Ok(Link {
-        reader: Box::new(StopRead { inner: reader, stop: stop.clone() }),
-        writer: Box::new(StopWrite { inner: writer, stop: stop.clone() }),
+        reader: Box::new(StopRead {
+            inner: reader,
+            stop: stop.clone(),
+        }),
+        writer: Box::new(StopWrite {
+            inner: writer,
+            stop: stop.clone(),
+        }),
         kind: "aoa",
         shutdown: Box::new(move || stop.store(true, Ordering::SeqCst)),
     })
@@ -222,7 +285,10 @@ struct StopWrite {
 }
 
 impl StopWrite {
-    fn retry<T>(&mut self, mut f: impl FnMut(&mut nusb::io::EndpointWrite<Bulk>) -> std::io::Result<T>) -> std::io::Result<T> {
+    fn retry<T>(
+        &mut self,
+        mut f: impl FnMut(&mut nusb::io::EndpointWrite<Bulk>) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return Err(std::io::ErrorKind::BrokenPipe.into());

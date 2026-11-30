@@ -3,6 +3,7 @@ pub mod autostart;
 pub mod capture;
 pub mod compositor;
 pub mod encoder;
+pub mod gbm;
 pub mod gestures;
 pub mod input;
 pub mod proto;

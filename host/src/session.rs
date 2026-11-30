@@ -1,11 +1,13 @@
 //! One host session: handshake, video loop with flow control, input handling.
 
 use crate::capture::Capturer;
+use crate::compositor::{self, OutputSpec, VirtualOutput};
 use crate::encoder::{Encoder, Update};
 use crate::input::{self, Geometry, Injector};
-use crate::proto::{self, Buf, Configure, FrameAck, HelloDevice, Key, Pen, Touch, TileHeader, codec, msg};
+use crate::proto::{
+    self, Buf, Configure, FrameAck, HelloDevice, Key, Pen, TileHeader, Touch, codec, msg,
+};
 use crate::pyrowave;
-use crate::compositor::{self, OutputSpec, VirtualOutput};
 use crate::transport::Link;
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
@@ -96,7 +98,10 @@ impl Control {
             p.push(serial.to_string());
             crate::settings::set_aoa_paired(&p);
         }
-        self.aoa_candidates.lock().unwrap().retain(|c| c.serial != serial);
+        self.aoa_candidates
+            .lock()
+            .unwrap()
+            .retain(|c| c.serial != serial);
     }
 
     /// Change the preset from the desktop (tray): save it and tell the tablet.
@@ -135,7 +140,12 @@ pub struct OldLink {
 
 impl OldLink {
     fn retire(self) {
-        let _ = send(&self.writer, msg::BYE, 0, &proto::encode_bye(proto::bye::REPLACED, "switched link"));
+        let _ = send(
+            &self.writer,
+            msg::BYE,
+            0,
+            &proto::encode_bye(proto::bye::REPLACED, "switched link"),
+        );
         (self.shutdown)();
     }
 }
@@ -241,32 +251,71 @@ pub struct SessionArgs<'a> {
 
 /// Run one connection. `desk` is reused if it matches the negotiated mode.
 /// `wifi_addrs` is updated from the device's HELLO.
-pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Option<OldLink>, wifi_addrs: &mut Vec<String>) -> Result<(End, Option<OldLink>)> {
+pub fn run(
+    link: Link,
+    a: &SessionArgs,
+    desk: &mut Option<Desk>,
+    previous: Option<OldLink>,
+    wifi_addrs: &mut Vec<String>,
+) -> Result<(End, Option<OldLink>)> {
     let opts = a.opts;
     let is_usb = link.is_usb();
-    let Link { mut reader, writer, kind, shutdown } = link;
+    let Link {
+        mut reader,
+        writer,
+        kind,
+        shutdown,
+    } = link;
     let shutdown: Arc<dyn Fn() + Send + Sync> = Arc::from(shutdown);
     let writer: Writer = Arc::new(Mutex::new(BufWriter::with_capacity(1 << 20, writer)));
 
     // ---- handshake (bounded by the link timeout)
-    let m = with_deadline(&shutdown, Duration::from_millis(proto::LINK_TIMEOUT_MS * 2), || proto::read_msg(&mut reader)).context("waiting for HELLO_DEVICE")?;
+    let m = with_deadline(
+        &shutdown,
+        Duration::from_millis(proto::LINK_TIMEOUT_MS * 2),
+        || proto::read_msg(&mut reader),
+    )
+    .context("waiting for HELLO_DEVICE")?;
     if m.ty != msg::HELLO_DEVICE {
         bail!("expected HELLO_DEVICE, got 0x{:04x}", m.ty);
     }
     let dev = HelloDevice::decode(&m.payload)?;
     info!(
         "device: {} ({}) panel {}x{} refresh {:?} codecs {:#x} input {:#x} wifi {:?}",
-        dev.name, dev.app_version, dev.panel_width, dev.panel_height, dev.refresh_mhz, dev.codecs, dev.input_caps, dev.wifi_addrs
+        dev.name,
+        dev.app_version,
+        dev.panel_width,
+        dev.panel_height,
+        dev.refresh_mhz,
+        dev.codecs,
+        dev.input_caps,
+        dev.wifi_addrs
     );
     if dev.major != proto::PROTO_MAJOR {
-        let _ = send(&writer, msg::BYE, 0, &proto::encode_bye(proto::bye::VERSION, "protocol major version mismatch"));
-        warn!("device speaks protocol {}.{}, we speak {}.{}", dev.major, dev.minor, proto::PROTO_MAJOR, proto::PROTO_MINOR);
+        let _ = send(
+            &writer,
+            msg::BYE,
+            0,
+            &proto::encode_bye(proto::bye::VERSION, "protocol major version mismatch"),
+        );
+        warn!(
+            "device speaks protocol {}.{}, we speak {}.{}",
+            dev.major,
+            dev.minor,
+            proto::PROTO_MAJOR,
+            proto::PROTO_MINOR
+        );
         return Ok((End::Rejected, previous));
     }
     if !dev.wifi_addrs.is_empty() {
         *wifi_addrs = dev.wifi_addrs.clone();
     }
-    send(&writer, msg::HELLO_HOST, 0, &proto::encode_hello_host(&hostname(), env!("CARGO_PKG_VERSION"), &a.session_id))?;
+    send(
+        &writer,
+        msg::HELLO_HOST,
+        0,
+        &proto::encode_hello_host(&hostname(), env!("CARGO_PKG_VERSION"), &a.session_id),
+    )?;
     // The new stream is up: retire the one it replaces.
     if let Some(old) = previous {
         info!("switching link: retiring previous stream");
@@ -274,18 +323,28 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
     }
 
     let (width, height) = opts.size.unwrap_or((dev.panel_width, dev.panel_height));
-    let max_mhz = opts.max_refresh.map(|h| (h * 1000.0) as u32).unwrap_or(u32::MAX);
+    let max_mhz = opts
+        .max_refresh
+        .map(|h| (h * 1000.0) as u32)
+        .unwrap_or(u32::MAX);
     let refresh_mhz = target_refresh(&dev.refresh_mhz, max_mhz);
 
     // ---- desk: reuse across reconnects if the size is unchanged (the
     // refresh is changed in place)
     let key = (width, height, refresh_mhz);
-    if desk.as_ref().is_some_and(|d| (d.key.0, d.key.1) != (width, height)) {
+    if desk
+        .as_ref()
+        .is_some_and(|d| (d.key.0, d.key.1) != (width, height))
+    {
         info!("display mode changed; recreating the virtual output");
         *desk = None;
     }
     let device_pyro = dev.codecs & (codec::PYROWAVE_420 | codec::PYROWAVE_444) != 0;
-    let chroma444 = if opts.chroma444 { dev.codecs & codec::PYROWAVE_444 != 0 } else { dev.codecs & codec::PYROWAVE_420 == 0 };
+    let chroma444 = if opts.chroma444 {
+        dev.codecs & codec::PYROWAVE_444 != 0
+    } else {
+        dev.codecs & codec::PYROWAVE_420 == 0
+    };
     if desk.is_none() {
         *desk = Some(new_desk(opts, &dev, key, device_pyro, chroma444)?);
     }
@@ -300,7 +359,11 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
     }
     let mut codecs = codec::TILE_LZ4 | codec::TILE_RAW;
     if d.enc.has_pyro() {
-        codecs |= if chroma444 { codec::PYROWAVE_444 } else { codec::PYROWAVE_420 };
+        codecs |= if chroma444 {
+            codec::PYROWAVE_444
+        } else {
+            codec::PYROWAVE_420
+        };
     }
 
     // ---- reader thread (acks, clock, input)
@@ -308,15 +371,19 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
     shared.last_rx_us.store(proto::now_us(), Ordering::SeqCst);
     shared.peer_preset.store(u32::MAX, Ordering::SeqCst);
     let reader_shared = shared.clone();
-    let recognizer = opts.gestures.then(|| crate::gestures::Recognizer::new(opts.gesture_cfg.clone()));
+    let recognizer = opts
+        .gestures
+        .then(|| crate::gestures::Recognizer::new(opts.gesture_cfg.clone()));
     let inj = d.inj.clone();
-    let reader_thread = std::thread::Builder::new().name("inkwire-rx".into()).spawn(move || {
-        let r = reader_loop(&mut reader, &reader_shared, &inj, recognizer);
-        reader_shared.closed.store(true, Ordering::SeqCst);
-        reader_shared.ack_cv.notify_all();
-        reader_shared.pong_cv.notify_all();
-        r
-    })?;
+    let reader_thread = std::thread::Builder::new()
+        .name("inkwire-rx".into())
+        .spawn(move || {
+            let r = reader_loop(&mut reader, &reader_shared, &inj, recognizer);
+            reader_shared.closed.store(true, Ordering::SeqCst);
+            reader_shared.ack_cv.notify_all();
+            reader_shared.pong_cv.notify_all();
+            r
+        })?;
 
     // ---- heartbeat: ping every second, drop the link after 3 s of silence
     {
@@ -334,9 +401,13 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
                 }
                 for _ in 0..10 {
                     std::thread::sleep(Duration::from_millis(proto::PING_INTERVAL_MS / 10));
-                    let silent = proto::now_us().saturating_sub(s.last_rx_us.load(Ordering::SeqCst));
+                    let silent =
+                        proto::now_us().saturating_sub(s.last_rx_us.load(Ordering::SeqCst));
                     if silent > proto::LINK_TIMEOUT_MS * 1000 {
-                        warn!("no data from the tablet for {} ms; dropping the link", silent / 1000);
+                        warn!(
+                            "no data from the tablet for {} ms; dropping the link",
+                            silent / 1000
+                        );
                         s.closed.store(true, Ordering::SeqCst);
                         s.ack_cv.notify_all();
                         s.pong_cv.notify_all();
@@ -360,10 +431,17 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         }),
     };
     shared.link_bps.store(link_bps as u64, Ordering::SeqCst);
-    shared.link_fixed.store(opts.link_mbps.is_some(), Ordering::SeqCst);
+    shared
+        .link_fixed
+        .store(opts.link_mbps.is_some(), Ordering::SeqCst);
     let budget_at = |bps: u64, mhz: u32| (bps as f64 / 8.0 / (mhz as f64 / 1000.0) * 0.85) as usize;
     let mut budget = budget_at(link_bps as u64, refresh_mhz);
-    info!("link {kind}: {:.0} Mbit/s → {} KiB per frame at {:.2} Hz", link_bps / 1e6, budget / 1024, refresh_mhz as f64 / 1000.0);
+    info!(
+        "link {kind}: {:.0} Mbit/s → {} KiB per frame at {:.2} Hz",
+        link_bps / 1e6,
+        budget / 1024,
+        refresh_mhz as f64 / 1000.0
+    );
 
     let cfg = Configure {
         config_id: 1,
@@ -373,19 +451,38 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         codecs,
         tile_size: 64,
         color: 0,
-        scale_mode: if (width, height) == (dev.panel_width, dev.panel_height) { 0 } else { 1 },
+        scale_mode: if (width, height) == (dev.panel_width, dev.panel_height) {
+            0
+        } else {
+            1
+        },
         link_budget_kbps: (link_bps / 1000.0) as u32,
     };
     send(&writer, msg::CONFIGURE, 0, &cfg.encode())?;
-    let preset_of = |q: bool| if q { proto::preset::QUALITY } else { proto::preset::RESPONSIVENESS };
+    let preset_of = |q: bool| {
+        if q {
+            proto::preset::QUALITY
+        } else {
+            proto::preset::RESPONSIVENESS
+        }
+    };
     let mut sent_gen = a.ctl.prefer_gen.load(Ordering::SeqCst);
-    send(&writer, msg::PREFERENCES, 0, &proto::encode_preferences(preset_of(a.ctl.prefer_quality.load(Ordering::SeqCst))))?;
+    send(
+        &writer,
+        msg::PREFERENCES,
+        0,
+        &proto::encode_preferences(preset_of(a.ctl.prefer_quality.load(Ordering::SeqCst))),
+    )?;
     let link_name = if is_usb { "USB" } else { "Wi-Fi" };
     a.ctl.set_status(|s| {
         s.connected = true;
         s.link = format!("{link_name} ({:.0} Mbit/s)", link_bps / 1e6);
         s.device = dev.name.clone();
-        s.detail = format!("{width}x{height} @ {:.0} Hz on {}", refresh_mhz as f64 / 1000.0, d.vout.name);
+        s.detail = format!(
+            "{width}x{height} @ {:.0} Hz on {}",
+            refresh_mhz as f64 / 1000.0,
+            d.vout.name
+        );
     });
 
     // ---- video loop
@@ -408,12 +505,22 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         }
         if a.ctl.end.swap(false, Ordering::SeqCst) {
             info!("ending the session (requested on the desktop)");
-            let _ = send(&writer, msg::BYE, 0, &proto::encode_bye(proto::bye::USER, "session ended on the desktop"));
+            let _ = send(
+                &writer,
+                msg::BYE,
+                0,
+                &proto::encode_bye(proto::bye::USER, "session ended on the desktop"),
+            );
             break End::UserEnded;
         }
         if a.ctl.suspend.load(Ordering::SeqCst) {
             info!("desktop is suspending");
-            let _ = send(&writer, msg::BYE, 0, &proto::encode_bye(proto::bye::HOST_SUSPEND, "desktop is going to sleep"));
+            let _ = send(
+                &writer,
+                msg::BYE,
+                0,
+                &proto::encode_bye(proto::bye::HOST_SUSPEND, "desktop is going to sleep"),
+            );
             a.ctl.suspend_handled.store(true, Ordering::SeqCst);
             break End::Suspended;
         }
@@ -424,7 +531,13 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
             if better(kind) {
                 info!("a faster link to the tablet is available; switching to it");
                 // Keep this stream open until the USB handshake succeeds.
-                let old = OldLink { writer: writer.clone(), shutdown: Box::new({ let s = shutdown.clone(); move || s() }) };
+                let old = OldLink {
+                    writer: writer.clone(),
+                    shutdown: Box::new({
+                        let s = shutdown.clone();
+                        move || s()
+                    }),
+                };
                 shared.closed.store(true, Ordering::SeqCst);
                 let _ = reader_thread.join();
                 a.ctl.set_status(|s| s.connected = false);
@@ -432,7 +545,12 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
             }
         }
         if stats_t.elapsed() >= Duration::from_secs(1) {
-            let ctx = ReportCtx { link: link_name, refresh_mhz: cur_mhz, lossy: d.enc.lossy_tiles(), log: opts.stats_log };
+            let ctx = ReportCtx {
+                link: link_name,
+                refresh_mhz: cur_mhz,
+                lossy: d.enc.lossy_tiles(),
+                log: opts.stats_log,
+            };
             report(&shared, &writer, a.ctl, &mut acc, stats_t.elapsed(), &ctx);
             stats_t = Instant::now();
         }
@@ -440,16 +558,26 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         if let Some(m) = shared.display_modes.lock().unwrap().take() {
             modes = m;
             let t = target_refresh(&modes, max_mhz);
-            info!("tablet refresh setting changed: now {:.2} Hz (modes {modes:?})", t as f64 / 1000.0);
+            info!(
+                "tablet refresh setting changed: now {:.2} Hz (modes {modes:?})",
+                t as f64 / 1000.0
+            );
             rc = crate::rate::RateCtl::new(&modes, t, Instant::now());
             target_mhz = t;
         }
         let panel = shared.device_refresh_mhz.load(Ordering::SeqCst);
         if panel != 0 && panel != last_panel {
             last_panel = panel;
-            let t = if panel <= max_mhz.saturating_add(500) { panel } else { target_refresh(&modes, max_mhz) };
+            let t = if panel <= max_mhz.saturating_add(500) {
+                panel
+            } else {
+                target_refresh(&modes, max_mhz)
+            };
             if t.abs_diff(target_mhz) >= 500 {
-                info!("tablet panel now runs at {:.2} Hz; following it", panel as f64 / 1000.0);
+                info!(
+                    "tablet panel now runs at {:.2} Hz; following it",
+                    panel as f64 / 1000.0
+                );
                 rc = crate::rate::RateCtl::new(&modes, t, Instant::now());
                 target_mhz = t;
             }
@@ -457,18 +585,30 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         let peer = shared.peer_preset.swap(u32::MAX, Ordering::SeqCst);
         if peer != u32::MAX {
             let q = peer == proto::preset::QUALITY as u32;
-            info!("tablet set the preset to prefer {}", if q { "quality" } else { "responsiveness" });
+            info!(
+                "tablet set the preset to prefer {}",
+                if q { "quality" } else { "responsiveness" }
+            );
             a.ctl.prefer_quality.store(q, Ordering::SeqCst);
             crate::settings::set_prefer_quality(q);
         }
         let g = a.ctl.prefer_gen.load(Ordering::SeqCst);
         if g != sent_gen {
             sent_gen = g;
-            let _ = send(&writer, msg::PREFERENCES, 0, &proto::encode_preferences(preset_of(a.ctl.prefer_quality.load(Ordering::SeqCst))));
+            let _ = send(
+                &writer,
+                msg::PREFERENCES,
+                0,
+                &proto::encode_preferences(preset_of(a.ctl.prefer_quality.load(Ordering::SeqCst))),
+            );
         }
         let prefer_quality = a.ctl.prefer_quality.load(Ordering::SeqCst);
         let mut want = rc.tick(Instant::now(), prefer_quality);
-        let mut why = if prefer_quality { "prefer quality: frames fit again" } else { "prefer responsiveness" };
+        let mut why = if prefer_quality {
+            "prefer quality: frames fit again"
+        } else {
+            "prefer responsiveness"
+        };
         if want.is_none() && rc.current() != cur_mhz {
             want = Some(rc.current());
             why = "tablet's refresh setting";
@@ -480,16 +620,25 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         budget = budget_at(bps, cur_mhz);
         a.ctl.set_status(|s| {
             s.link = format!("{link_name} ({:.0} Mbit/s)", bps as f64 / 1e6);
-            s.detail = format!("{width}x{height} @ {:.0} Hz on {}", cur_mhz as f64 / 1000.0, d.vout.name);
+            s.detail = format!(
+                "{width}x{height} @ {:.0} Hz on {}",
+                cur_mhz as f64 / 1000.0,
+                d.vout.name
+            );
         });
 
         // Flow control: wait until fewer than max_in_flight frames are unacked.
         // Not capturing meanwhile lets the compositor accumulate damage.
         {
             let g = shared.ack_lock.lock().unwrap();
-            let busy = frame_id.wrapping_sub(shared.last_ack.load(Ordering::SeqCst)) >= opts.max_in_flight || shared.paused.load(Ordering::SeqCst);
+            let busy = frame_id.wrapping_sub(shared.last_ack.load(Ordering::SeqCst))
+                >= opts.max_in_flight
+                || shared.paused.load(Ordering::SeqCst);
             if busy {
-                let _ = shared.ack_cv.wait_timeout(g, Duration::from_millis(100)).unwrap();
+                let _ = shared
+                    .ack_cv
+                    .wait_timeout(g, Duration::from_millis(100))
+                    .unwrap();
                 continue;
             }
         }
@@ -540,7 +689,8 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         frame_id = frame_id.wrapping_add(1);
         last_frame = Instant::now();
         let send_us = proto::now_us();
-        let bytes = match write_frame(&writer, frame_id, cfg.config_id, capture_us, full, &updates) {
+        let bytes = match write_frame(&writer, frame_id, cfg.config_id, capture_us, full, &updates)
+        {
             Ok(b) => b,
             Err(e) => {
                 debug!("write failed: {e:#}");
@@ -557,8 +707,16 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         }
         let over = !full && (st.pyro_bytes > 0 || bytes as usize > budget);
         let bps = shared.link_bps.load(Ordering::SeqCst);
-        if let Some(new) = rc.frame(Instant::now(), prefer_quality, over, bytes as usize, |m| budget_at(bps, m)) {
-            switch_refresh(&writer, d, &mut cur_mhz, new, "prefer quality: lossless doesn't fit");
+        if let Some(new) = rc.frame(Instant::now(), prefer_quality, over, bytes as usize, |m| {
+            budget_at(bps, m)
+        }) {
+            switch_refresh(
+                &writer,
+                d,
+                &mut cur_mhz,
+                new,
+                "prefer quality: lossless doesn't fit",
+            );
         }
         acc.frames += 1;
         acc.bytes += bytes;
@@ -567,7 +725,15 @@ pub fn run(link: Link, a: &SessionArgs, desk: &mut Option<Desk>, previous: Optio
         acc.copies += (st.copied_px > 0) as u64;
         acc.send_us += proto::now_us() - capture_us - st.encode_us;
         acc.queued_us += proto::now_us() - capture_us;
-        debug!("frame {frame_id}: {} updates, {} B, tiles {} pyro {} refine {} enc {}us", updates.len(), bytes, st.changed_tiles, st.pyro_bytes, st.refine_bytes, st.encode_us);
+        debug!(
+            "frame {frame_id}: {} updates, {} B, tiles {} pyro {} refine {} enc {}us",
+            updates.len(),
+            bytes,
+            st.changed_tiles,
+            st.pyro_bytes,
+            st.refine_bytes,
+            st.encode_us
+        );
     };
     a.ctl.set_status(|s| s.connected = false);
     shared.closed.store(true, Ordering::SeqCst);
@@ -588,7 +754,13 @@ fn target_refresh(modes: &[u32], max_mhz: u32) -> u32 {
     let cap = max_mhz.saturating_add(500);
     match modes.first() {
         Some(&r) if r <= cap => r,
-        _ => modes.iter().copied().filter(|r| *r <= cap).max().or(modes.iter().copied().min()).unwrap_or(60_000),
+        _ => modes
+            .iter()
+            .copied()
+            .filter(|r| *r <= cap)
+            .max()
+            .or(modes.iter().copied().min())
+            .unwrap_or(60_000),
     }
 }
 
@@ -598,7 +770,11 @@ fn switch_refresh(writer: &Writer, d: &mut Desk, cur: &mut u32, new: u32, why: &
     if new == *cur {
         return;
     }
-    info!("refresh {:.0} → {:.0} Hz ({why})", *cur as f64 / 1000.0, new as f64 / 1000.0);
+    info!(
+        "refresh {:.0} → {:.0} Hz ({why})",
+        *cur as f64 / 1000.0,
+        new as f64 / 1000.0
+    );
     let _ = send(writer, msg::SET_REFRESH, 0, &proto::encode_set_refresh(new));
     if let Err(e) = d.vout.set_refresh(new) {
         warn!("could not change the virtual monitor's refresh: {e:#}");
@@ -612,18 +788,29 @@ fn switch_refresh(writer: &Writer, d: &mut Desk, cur: &mut u32, new: u32, why: &
 /// falls slowly, so a faster link (e.g. USB 3) is picked up mid-session.
 fn update_throughput(shared: &Shared, a: &FrameAck) {
     const MIN_BYTES: u64 = 128 * 1024;
-    let Some((rtt, offset)) = shared.clock.lock().unwrap().best() else { return };
+    let Some((rtt, offset)) = shared.clock.lock().unwrap().best() else {
+        return;
+    };
     let recv_host = (a.received_us as i64 - offset).max(0) as u64;
     let prev = shared.prev_recv_host_us.swap(recv_host, Ordering::SeqCst);
     let mut q = shared.sent.lock().unwrap();
-    while q.front().is_some_and(|f| f.0 != a.frame_id && a.frame_id.wrapping_sub(f.0) < u32::MAX / 2) {
+    while q
+        .front()
+        .is_some_and(|f| f.0 != a.frame_id && a.frame_id.wrapping_sub(f.0) < u32::MAX / 2)
+    {
         q.pop_front();
     }
-    let Some((_, send_us, bytes, capture_us)) = q.pop_front() else { return };
+    let Some((_, send_us, bytes, capture_us)) = q.pop_front() else {
+        return;
+    };
     drop(q);
     if a.presented_us != 0 {
         let present_host = (a.presented_us as i64 - offset).max(0) as u64;
-        shared.present_lat.lock().unwrap().add(present_host.saturating_sub(capture_us));
+        shared
+            .present_lat
+            .lock()
+            .unwrap()
+            .add(present_host.saturating_sub(capture_us));
     }
     if bytes < MIN_BYTES || shared.link_fixed.load(Ordering::SeqCst) {
         return;
@@ -647,12 +834,18 @@ fn link_end(shared: &Shared) -> End {
             End::UserEnded
         }
         Some(r) if r == proto::bye::VERSION || r == proto::bye::ERROR => End::Rejected,
-        _ => End::LinkLost { device_asleep: shared.paused.load(Ordering::SeqCst) },
+        _ => End::LinkLost {
+            device_asleep: shared.paused.load(Ordering::SeqCst),
+        },
     }
 }
 
 /// Run a blocking read with a deadline, shutting the link down if it expires.
-fn with_deadline<T>(shutdown: &Arc<dyn Fn() + Send + Sync>, d: Duration, f: impl FnOnce() -> Result<T>) -> Result<T> {
+fn with_deadline<T>(
+    shutdown: &Arc<dyn Fn() + Send + Sync>,
+    d: Duration,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let done = Arc::new(AtomicBool::new(false));
     let (dn, sh) = (done.clone(), shutdown.clone());
     std::thread::spawn(move || {
@@ -666,7 +859,13 @@ fn with_deadline<T>(shutdown: &Arc<dyn Fn() + Send + Sync>, d: Duration, f: impl
     r
 }
 
-fn new_desk(opts: &Options, dev: &HelloDevice, key: (u32, u32, u32), device_pyro: bool, chroma444: bool) -> Result<Desk> {
+fn new_desk(
+    opts: &Options,
+    dev: &HelloDevice,
+    key: (u32, u32, u32),
+    device_pyro: bool,
+    chroma444: bool,
+) -> Result<Desk> {
     let (width, height, refresh_mhz) = key;
     let pyro = if opts.pyrowave && device_pyro {
         match pyrowave::Device::open(opts.pyrowave_lib.as_deref()) {
@@ -685,8 +884,10 @@ fn new_desk(opts: &Options, dev: &HelloDevice, key: (u32, u32, u32), device_pyro
     let geo = Geometry {
         width,
         height,
-        width_mm: dev.physical_width_um as f32 / 1000.0 * (width as f32 / dev.panel_width.max(1) as f32),
-        height_mm: dev.physical_height_um as f32 / 1000.0 * (height as f32 / dev.panel_height.max(1) as f32),
+        width_mm: dev.physical_width_um as f32 / 1000.0
+            * (width as f32 / dev.panel_width.max(1) as f32),
+        height_mm: dev.physical_height_um as f32 / 1000.0
+            * (height as f32 / dev.panel_height.max(1) as f32),
     };
     let injector = if opts.no_input {
         None
@@ -703,10 +904,20 @@ fn new_desk(opts: &Options, dev: &HelloDevice, key: (u32, u32, u32), device_pyro
         }
     };
     let kind = compositor::detect()?;
-    let spec = OutputSpec { width, height, refresh_mhz, scale: opts.scale, position: opts.position };
+    let spec = OutputSpec {
+        width,
+        height,
+        refresh_mhz,
+        scale: opts.scale,
+        position: opts.position,
+    };
     let vout = VirtualOutput::create(kind, &spec, opts.output.as_deref())?;
     if injector.is_some() {
-        for (p, n) in [(input::PRODUCT_PEN, input::PEN_NAME), (input::PRODUCT_TOUCH, input::TOUCH_NAME), (input::PRODUCT_POINTER, input::POINTER_NAME)] {
+        for (p, n) in [
+            (input::PRODUCT_PEN, input::PEN_NAME),
+            (input::PRODUCT_TOUCH, input::TOUCH_NAME),
+            (input::PRODUCT_POINTER, input::POINTER_NAME),
+        ] {
             if let Err(e) = vout.map_input(&input::sway_identifier(p, n), n) {
                 warn!("could not map {n} to {}: {e:#}", vout.name);
             }
@@ -714,7 +925,13 @@ fn new_desk(opts: &Options, dev: &HelloDevice, key: (u32, u32, u32), device_pyro
     }
     let cap = Capturer::new(&vout.name, opts.paint_cursor, opts.force_wlr)?;
     let enc = Encoder::new(width, height, 64, pyro, chroma444);
-    Ok(Desk { key, cap, enc, inj: Arc::new(Mutex::new(injector)), vout })
+    Ok(Desk {
+        key,
+        cap,
+        enc,
+        inj: Arc::new(Mutex::new(injector)),
+        vout,
+    })
 }
 
 #[derive(Default)]
@@ -747,7 +964,11 @@ fn input_latency(shared: &Shared, t_dev: u64) {
     }
     if let Some((_, off)) = shared.clock.lock().unwrap().best() {
         let t_host = (t_dev as i64 - off).max(0) as u64;
-        shared.input_lat.lock().unwrap().add(proto::now_us().saturating_sub(t_host));
+        shared
+            .input_lat
+            .lock()
+            .unwrap()
+            .add(proto::now_us().saturating_sub(t_host));
     }
 }
 
@@ -785,18 +1006,27 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
         format!(
             "Frame rate: {:.0} fps sent{} (streaming at {:.0} Hz)",
             acc.frames as f64 / secs,
-            dev.as_ref().filter(|d| d.frames_presented > 0).map(|d| format!(", {} shown", d.frames_presented)).unwrap_or_default(),
+            dev.as_ref()
+                .filter(|d| d.frames_presented > 0)
+                .map(|d| format!(", {} shown", d.frames_presented))
+                .unwrap_or_default(),
             cx.refresh_mhz as f64 / 1000.0
         ),
         if present.n > 0 {
-            format!("Latency: capture to screen {:.1} ms avg, {:.1} ms max", ms(present.mean_us()), ms(present.max_us))
+            format!(
+                "Latency: capture to screen {:.1} ms avg, {:.1} ms max",
+                ms(present.mean_us()),
+                ms(present.max_us)
+            )
         } else {
             "Latency: capture to screen n/a (tablet doesn't report presents)".into()
         },
         format!(
             "Encode + send: {:.1} ms avg{}",
             ms(acc.queued_us / n),
-            dev.as_ref().map(|d| format!(", tablet decode {:.1} ms", ms(d.mean_decode_us as u64))).unwrap_or_default()
+            dev.as_ref()
+                .map(|d| format!(", tablet decode {:.1} ms", ms(d.mean_decode_us as u64)))
+                .unwrap_or_default()
         ),
         format!(
             "Compression: {} of {} frames PyroWave ({:.0}%), {} panned/scrolled losslessly, {} tiles waiting for lossless",
@@ -812,11 +1042,17 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
             cx.link,
             link_bps / 1e6,
             tx_bps * 100.0 / link_bps.max(1.0),
-            clock.map(|c| format!(", RTT {:.1} ms", ms(c.0))).unwrap_or_default()
+            clock
+                .map(|c| format!(", RTT {:.1} ms", ms(c.0)))
+                .unwrap_or_default()
         ),
     ];
     if input.n > 0 {
-        lines.push(format!("Input: tablet to desktop {:.1} ms avg, {:.1} ms max", ms(input.mean_us()), ms(input.max_us)));
+        lines.push(format!(
+            "Input: tablet to desktop {:.1} ms avg, {:.1} ms max",
+            ms(input.mean_us()),
+            ms(input.max_us)
+        ));
     }
     let line = lines.join(" | ");
     if cx.log {
@@ -828,11 +1064,26 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
     *acc = Acc::default();
 }
 
-fn write_frame(w: &Writer, frame_id: u32, config_id: u32, capture_us: u64, full: bool, updates: &[Update]) -> Result<u64> {
+fn write_frame(
+    w: &Writer,
+    frame_id: u32,
+    config_id: u32,
+    capture_us: u64,
+    full: bool,
+    updates: &[Update],
+) -> Result<u64> {
     let mut w = w.lock().unwrap();
     let mut b = Buf::with_capacity(20);
-    b.u32(frame_id).u32(config_id).u64(capture_us).u32(updates.len() as u32);
-    proto::write_msg(&mut *w, msg::FRAME_BEGIN, if full { proto::FRAME_FULL } else { 0 }, &b.0)?;
+    b.u32(frame_id)
+        .u32(config_id)
+        .u64(capture_us)
+        .u32(updates.len() as u32);
+    proto::write_msg(
+        &mut *w,
+        msg::FRAME_BEGIN,
+        if full { proto::FRAME_FULL } else { 0 },
+        &b.0,
+    )?;
     let mut bytes = 0u64;
     for u in updates {
         match u {
@@ -846,13 +1097,29 @@ fn write_frame(w: &Writer, frame_id: u32, config_id: u32, capture_us: u64, full:
             }
             Update::Copy { src, dx, dy } => {
                 let mut b = Buf::with_capacity(12);
-                b.u16(src.x as u16).u16(src.y as u16).u16(src.w as u16).u16(src.h as u16).u16(*dx as i16 as u16).u16(*dy as i16 as u16);
+                b.u16(src.x as u16)
+                    .u16(src.y as u16)
+                    .u16(src.w as u16)
+                    .u16(src.h as u16)
+                    .u16(*dx as i16 as u16)
+                    .u16(*dy as i16 as u16);
                 proto::write_msg(&mut *w, msg::COPY, 0, &b.0)?;
             }
-            Update::Pyro { rect, chroma, packets, mask } => {
+            Update::Pyro {
+                rect,
+                chroma,
+                packets,
+                mask,
+            } => {
                 let len = 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len();
                 let mut h = Buf::with_capacity(16);
-                h.u16(rect.x as u16).u16(rect.y as u16).u16(rect.w as u16).u16(rect.h as u16).u8(*chroma).bytes(&[0; 3]).u32(packets.len() as u32);
+                h.u16(rect.x as u16)
+                    .u16(rect.y as u16)
+                    .u16(rect.w as u16)
+                    .u16(rect.h as u16)
+                    .u8(*chroma)
+                    .bytes(&[0; 3])
+                    .u32(packets.len() as u32);
                 w.write_all(&proto::header(msg::PYROWAVE, 0, len))?;
                 w.write_all(&h.0)?;
                 for p in packets {
@@ -890,7 +1157,11 @@ fn probe_throughput(w: &Writer, shared: &Shared) -> Result<f64> {
         if shared.closed.load(Ordering::SeqCst) || Instant::now() > deadline {
             bail!("no PONG");
         }
-        c = shared.pong_cv.wait_timeout(c, Duration::from_millis(200)).unwrap().0;
+        c = shared
+            .pong_cv
+            .wait_timeout(c, Duration::from_millis(200))
+            .unwrap()
+            .0;
     }
     let dt = (proto::now_us() - t0) as f64 / 1e6;
     Ok(TOTAL as f64 * 8.0 / dt)
@@ -965,9 +1236,10 @@ fn reader_loop(
                 }
                 pen_down = touching;
                 if let Some(i) = inj.lock().unwrap().as_mut()
-                    && let Err(e) = i.pen(&p) {
-                        warn!("pen inject: {e:#}");
-                    }
+                    && let Err(e) = i.pen(&p)
+                {
+                    warn!("pen inject: {e:#}");
+                }
                 input_latency(shared, t_dev);
             }
             msg::TOUCH => {
@@ -992,9 +1264,10 @@ fn reader_loop(
                     let actions = g.feed(&t);
                     perform(inj, actions);
                 } else if let Some(i) = inj.lock().unwrap().as_mut()
-                    && let Err(e) = i.touch(&t) {
-                        warn!("touch inject: {e:#}");
-                    }
+                    && let Err(e) = i.touch(&t)
+                {
+                    warn!("touch inject: {e:#}");
+                }
                 input_latency(shared, t_dev);
             }
             msg::KEY => {
@@ -1043,7 +1316,9 @@ fn reader_loop(
             msg::STATS => {
                 let st = proto::DeviceStats::decode(&m.payload)?;
                 let refresh = st.refresh_mhz;
-                if refresh != 0 && shared.device_refresh_mhz.swap(refresh, Ordering::SeqCst) != refresh {
+                if refresh != 0
+                    && shared.device_refresh_mhz.swap(refresh, Ordering::SeqCst) != refresh
+                {
                     info!("tablet display now at {:.2} Hz", refresh as f64 / 1000.0);
                 }
                 debug!("device stats: {st:?}");
@@ -1065,5 +1340,7 @@ fn reader_loop(
 const PROBE_SEQ: u32 = 0xFFFF_0000;
 
 fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "linux".into())
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "linux".into())
 }

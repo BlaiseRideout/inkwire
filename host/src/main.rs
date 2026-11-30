@@ -4,11 +4,11 @@ use inkwire_host::gestures::parse_combo;
 use inkwire_host::input::PanMode;
 use inkwire_host::session::{Control, End};
 use inkwire_host::{session, transport};
+use log::{error, info, warn};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
-use log::{error, info, warn};
 use std::time::Duration;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Via {
@@ -131,12 +131,18 @@ enum OnOff {
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
     let (w, h) = s.split_once('x').ok_or("expected WxH")?;
-    Ok((w.parse().map_err(|_| "bad width")?, h.parse().map_err(|_| "bad height")?))
+    Ok((
+        w.parse().map_err(|_| "bad width")?,
+        h.parse().map_err(|_| "bad height")?,
+    ))
 }
 
 fn parse_pos(s: &str) -> Result<(i32, i32), String> {
     let (x, y) = s.split_once(',').ok_or("expected X,Y")?;
-    Ok((x.parse().map_err(|_| "bad x")?, y.parse().map_err(|_| "bad y")?))
+    Ok((
+        x.parse().map_err(|_| "bad x")?,
+        y.parse().map_err(|_| "bad y")?,
+    ))
 }
 
 fn main() -> Result<()> {
@@ -187,7 +193,14 @@ fn main() -> Result<()> {
     if !matches!(a.via, Via::Adb | Via::Tcp) {
         watch_usb_candidates(ctl.clone());
     }
-    info!("prefer {}", if prefer_quality { "quality" } else { "responsiveness" });
+    info!(
+        "prefer {}",
+        if prefer_quality {
+            "quality"
+        } else {
+            "responsiveness"
+        }
+    );
     {
         let ctl = ctl.clone();
         inkwire_host::compositor::cleanup_on_signal(move || {
@@ -236,7 +249,12 @@ fn main() -> Result<()> {
                 grace_until = None;
                 session_id = new_session_id();
             } else {
-                ctl.set_status(|s| s.detail = format!("Reconnecting… (monitor kept {} s more)", (t - Instant::now()).as_secs()));
+                ctl.set_status(|s| {
+                    s.detail = format!(
+                        "Reconnecting… (monitor kept {} s more)",
+                        (t - Instant::now()).as_secs()
+                    )
+                });
             }
         }
         if ctl.end.swap(false, Ordering::SeqCst) && desk.is_some() {
@@ -250,15 +268,23 @@ fn main() -> Result<()> {
         // USB first (accessory mode, then adb); fall back to Wi-Fi addresses
         // the tablet told us about.
         let paired = paired_serials(&ctl, a.serial.as_deref());
-        let wifi_fallback = |e: anyhow::Error| if wifi.is_empty() { Err(e) } else { transport::connect_any_tcp(&wifi) };
+        let wifi_fallback = |e: anyhow::Error| {
+            if wifi.is_empty() {
+                Err(e)
+            } else {
+                transport::connect_any_tcp(&wifi)
+            }
+        };
         let link = match a.via {
             Via::Auto => {
                 let aoa = if inkwire_host::aoa::available(&paired) {
-                    inkwire_host::aoa::connect(&paired).inspect_err(|e| warn_once(&format!("USB accessory: {e:#}")))
+                    inkwire_host::aoa::connect(&paired)
+                        .inspect_err(|e| warn_once(&format!("USB accessory: {e:#}")))
                 } else {
                     Err(anyhow::anyhow!("no tablet in accessory mode"))
                 };
-                aoa.or_else(|_| transport::connect_adb(a.serial.as_deref(), a.port)).or_else(wifi_fallback)
+                aoa.or_else(|_| transport::connect_adb(a.serial.as_deref(), a.port))
+                    .or_else(wifi_fallback)
             }
             Via::Aoa => inkwire_host::aoa::connect(&paired).or_else(wifi_fallback),
             Via::Adb => transport::connect_adb(a.serial.as_deref(), a.port).or_else(wifi_fallback),
@@ -287,7 +313,9 @@ fn main() -> Result<()> {
             let paired = paired_serials(&ctl2, serial.as_deref());
             let aoa = !matches!(via, Via::Adb) && inkwire_host::aoa::available(&paired);
             match kind {
-                "tcp" => aoa || (!matches!(via, Via::Aoa) && transport::usb_available(serial.as_deref())),
+                "tcp" => {
+                    aoa || (!matches!(via, Via::Aoa) && transport::usb_available(serial.as_deref()))
+                }
                 "adb" => aoa,
                 _ => false,
             }
@@ -296,7 +324,11 @@ fn main() -> Result<()> {
             opts: &opts,
             ctl: &ctl,
             session_id,
-            better_link: if matches!(a.via, Via::Tcp) { None } else { Some(&better_link) },
+            better_link: if matches!(a.via, Via::Tcp) {
+                None
+            } else {
+                Some(&better_link)
+            },
         };
         let r = session::run(link, &args, &mut desk, old.take(), &mut wifi);
         let mut upgrading = false;
@@ -313,8 +345,15 @@ fn main() -> Result<()> {
             }
             Ok((End::LinkLost { device_asleep }, _)) => {
                 if desk.is_some() {
-                    let ms = if device_asleep { RECONNECT_SLEEP_MS } else { RECONNECT_MS };
-                    info!("link lost; keeping the monitor for {} s while reconnecting", ms / 1000);
+                    let ms = if device_asleep {
+                        RECONNECT_SLEEP_MS
+                    } else {
+                        RECONNECT_MS
+                    };
+                    info!(
+                        "link lost; keeping the monitor for {} s while reconnecting",
+                        ms / 1000
+                    );
                     grace_until = Some(Instant::now() + Duration::from_millis(ms));
                 }
             }
@@ -380,7 +419,10 @@ fn watch_usb_candidates(ctl: Arc<Control>) {
         .spawn(move || {
             loop {
                 let paired = ctl.aoa_paired.lock().unwrap().clone();
-                let c: Vec<_> = inkwire_host::aoa::candidates().into_iter().filter(|c| !paired.contains(&c.serial)).collect();
+                let c: Vec<_> = inkwire_host::aoa::candidates()
+                    .into_iter()
+                    .filter(|c| !paired.contains(&c.serial))
+                    .collect();
                 *ctl.aoa_candidates.lock().unwrap() = c;
                 std::thread::sleep(Duration::from_secs(2));
             }

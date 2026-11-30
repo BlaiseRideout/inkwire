@@ -99,7 +99,12 @@ impl VirtualOutput {
             Kind::Sway => sway::create(spec, existing)?,
             Kind::Hyprland => hypr::create(spec, existing)?,
         };
-        let vo = VirtualOutput { name: out.0, kind, created: out.1, spec: *spec };
+        let vo = VirtualOutput {
+            name: out.0,
+            kind,
+            created: out.1,
+            spec: *spec,
+        };
         if vo.created {
             *CLEANUP.lock().unwrap() = Some((kind, vo.name.clone()));
         }
@@ -152,7 +157,10 @@ mod sway {
     pub fn run(cmd: &str) -> Result<()> {
         let mut conn = Connection::new().context("connecting to Sway IPC")?;
         log::debug!("swaymsg {cmd}");
-        for r in conn.run_command(cmd).with_context(|| format!("sway IPC: {cmd}"))? {
+        for r in conn
+            .run_command(cmd)
+            .with_context(|| format!("sway IPC: {cmd}"))?
+        {
             r.with_context(|| format!("sway rejected: {cmd}"))?;
         }
         Ok(())
@@ -177,23 +185,49 @@ mod sway {
         let (x, y) = match spec.position {
             Some(p) => p,
             None => (
-                conn.get_outputs()?.iter().filter(|o| o.active && o.name != name).map(|o| o.rect.x + o.rect.width).max().unwrap_or(0),
+                conn.get_outputs()?
+                    .iter()
+                    .filter(|o| o.active && o.name != name)
+                    .map(|o| o.rect.x + o.rect.width)
+                    .max()
+                    .unwrap_or(0),
                 0,
             ),
         };
         let hz = spec.refresh_mhz as f64 / 1000.0;
         let r = (|| {
-            run(&format!("output {name} mode --custom {}x{}@{:.3}Hz", spec.width, spec.height, hz))?;
-            run(&format!("output {name} scale {} position {x} {y}", spec.scale))?;
+            run(&format!(
+                "output {name} mode --custom {}x{}@{:.3}Hz",
+                spec.width, spec.height, hz
+            ))?;
+            run(&format!(
+                "output {name} scale {} position {x} {y}",
+                spec.scale
+            ))?;
             run(&format!("output {name} enable"))?;
             // swaymsg reports success even when an output commit fails: verify.
-            let o = conn.get_outputs()?.into_iter().find(|o| o.name == name).context("virtual output vanished")?;
+            let o = conn
+                .get_outputs()?
+                .into_iter()
+                .find(|o| o.name == name)
+                .context("virtual output vanished")?;
             match o.current_mode {
                 Some(m) if m.width == spec.width as i32 && m.height == spec.height as i32 => {
-                    info!("virtual output {name} {}x{}@{:.2}Hz at {x},{y} (scale {})", m.width, m.height, m.refresh as f64 / 1000.0, spec.scale);
+                    info!(
+                        "virtual output {name} {}x{}@{:.2}Hz at {x},{y} (scale {})",
+                        m.width,
+                        m.height,
+                        m.refresh as f64 / 1000.0,
+                        spec.scale
+                    );
                     Ok(())
                 }
-                m => bail!("output {name} has mode {:?}, wanted {}x{}", m.map(|m| (m.width, m.height)), spec.width, spec.height),
+                m => bail!(
+                    "output {name} has mode {:?}, wanted {}x{}",
+                    m.map(|m| (m.width, m.height)),
+                    spec.width,
+                    spec.height
+                ),
             }
         })();
         if let Err(e) = r {
@@ -210,10 +244,18 @@ mod hypr {
     use super::*;
 
     fn socket() -> Result<PathBuf> {
-        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").context("HYPRLAND_INSTANCE_SIGNATURE not set")?;
+        let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+            .context("HYPRLAND_INSTANCE_SIGNATURE not set")?;
         let rt = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-        let p = PathBuf::from(&rt).join("hypr").join(&sig).join(".socket.sock");
-        if p.exists() { Ok(p) } else { Ok(PathBuf::from("/tmp/hypr").join(sig).join(".socket.sock")) }
+        let p = PathBuf::from(&rt)
+            .join("hypr")
+            .join(&sig)
+            .join(".socket.sock");
+        if p.exists() {
+            Ok(p)
+        } else {
+            Ok(PathBuf::from("/tmp/hypr").join(sig).join(".socket.sock"))
+        }
     }
 
     pub fn request(cmd: &str) -> Result<String> {
@@ -226,7 +268,11 @@ mod hypr {
     }
 
     pub fn ok(reply: String) -> Result<()> {
-        if reply.trim() == "ok" { Ok(()) } else { bail!("hyprland: {}", reply.trim()) }
+        if reply.trim() == "ok" {
+            Ok(())
+        } else {
+            bail!("hyprland: {}", reply.trim())
+        }
     }
 
     /// Quote a string as a Lua literal.
@@ -244,7 +290,8 @@ mod hypr {
             remember(lua);
             return Ok(());
         }
-        if t.contains("only supported with the lua") || t.to_lowercase().contains("unknown request") {
+        if t.contains("only supported with the lua") || t.to_lowercase().contains("unknown request")
+        {
             return ok(request(&format!("keyword {keyword}"))?);
         }
         bail!("hyprland: {t}")
@@ -252,8 +299,16 @@ mod hypr {
 
     /// `pos: None` leaves the position to the user's own rule for this
     /// output, if their config has one (else Hyprland's "auto").
-    fn set_monitor(name: &str, mode: &str, pos: Option<&str>, scale: f64, legacy_rule: &str) -> Result<()> {
-        let pos = pos.map(|p| format!(", position = {}", lua_str(p))).unwrap_or_default();
+    fn set_monitor(
+        name: &str,
+        mode: &str,
+        pos: Option<&str>,
+        scale: f64,
+        legacy_rule: &str,
+    ) -> Result<()> {
+        let pos = pos
+            .map(|p| format!(", position = {}", lua_str(p)))
+            .unwrap_or_default();
         let lua = format!(
             "hl.monitor({{ output = {}, mode = {}{pos}, scale = {} }})",
             lua_str(name),
@@ -265,11 +320,21 @@ mod hypr {
 
     pub fn set_refresh(name: &str, w: u32, h: u32, hz: f64, scale: f64) -> Result<()> {
         let mode = format!("{w}x{h}@{hz:.3}");
-        set_monitor(name, &mode, None, scale, &format!("{name},{mode},auto-right,{scale}"))
+        set_monitor(
+            name,
+            &mode,
+            None,
+            scale,
+            &format!("{name},{mode},auto-right,{scale}"),
+        )
     }
 
     pub fn set_device_output(dev: &str, output: &str) -> Result<()> {
-        let lua = format!("hl.device({{ name = {}, output = {} }})", lua_str(dev), lua_str(output));
+        let lua = format!(
+            "hl.device({{ name = {}, output = {} }})",
+            lua_str(dev),
+            lua_str(output)
+        );
         eval_or_keyword(&lua, &format!("device[{dev}]:output {output}"))
     }
 
@@ -288,7 +353,9 @@ mod hypr {
         v.push(lua.to_string());
         static WATCH: std::sync::Once = std::sync::Once::new();
         WATCH.call_once(|| {
-            let _ = std::thread::Builder::new().name("inkwire-hypr-events".into()).spawn(watch_reloads);
+            let _ = std::thread::Builder::new()
+                .name("inkwire-hypr-events".into())
+                .spawn(watch_reloads);
         });
     }
 
@@ -306,37 +373,61 @@ mod hypr {
     static MOVED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
     fn addr_of(a: &str) -> String {
-        if a.starts_with("0x") { a.to_string() } else { format!("0x{a}") }
+        if a.starts_with("0x") {
+            a.to_string()
+        } else {
+            format!("0x{a}")
+        }
     }
 
     /// A workspace as Hyprland's move takes it: its id for numbered ones,
     /// `name:` for named ones.
     fn ws_ref(name: &str) -> String {
-        if name.parse::<i64>().is_ok() || name.starts_with("name:") { name.to_string() } else { format!("name:{name}") }
+        if name.parse::<i64>().is_ok() || name.starts_with("name:") {
+            name.to_string()
+        } else {
+            format!("name:{name}")
+        }
     }
 
     fn dispatch_move(ws: &str, addr: &str) -> Result<()> {
         // Hyprland 0.55+ (Lua): `dispatch` evaluates hl.dispatch(<arg>).
         // Older versions take the classic dispatcher syntax.
-        let lua = format!("hl.dsp.window.move({{ workspace = {}, follow = false, window = {} }})", lua_str(ws), lua_str(&format!("address:{addr}")));
-        request(&format!("dispatch {lua}")).and_then(ok).or_else(|e| {
-            log::debug!("Lua dispatch failed ({e:#}); trying the classic dispatcher");
-            request(&format!("dispatch movetoworkspacesilent {ws},address:{addr}")).and_then(ok)
-        })
+        let lua = format!(
+            "hl.dsp.window.move({{ workspace = {}, follow = false, window = {} }})",
+            lua_str(ws),
+            lua_str(&format!("address:{addr}"))
+        );
+        request(&format!("dispatch {lua}"))
+            .and_then(ok)
+            .or_else(|e| {
+                log::debug!("Lua dispatch failed ({e:#}); trying the classic dispatcher");
+                request(&format!(
+                    "dispatch movetoworkspacesilent {ws},address:{addr}"
+                ))
+                .and_then(ok)
+            })
     }
 
     /// Before the tablet monitor goes: put moved windows back where they came
     /// from (else they'd follow its workspace to a monitor showing another one).
     pub fn return_tablet_apps() {
         let moved = std::mem::take(&mut *MOVED.lock().unwrap());
-        let Some(mon) = TABLET.lock().unwrap().clone() else { return };
-        let Some(mid) = monitor_id(&mon) else { return };
-        let clients: serde_json::Value = match request("j/clients").map(|s| serde_json::from_str(&s)) {
-            Ok(Ok(v)) => v,
-            _ => return,
+        let Some(mon) = TABLET.lock().unwrap().clone() else {
+            return;
         };
+        let Some(mid) = monitor_id(&mon) else { return };
+        let clients: serde_json::Value =
+            match request("j/clients").map(|s| serde_json::from_str(&s)) {
+                Ok(Ok(v)) => v,
+                _ => return,
+            };
         for (addr, origin) in moved {
-            let on_tablet = clients.as_array().into_iter().flatten().any(|c| c["address"] == addr.as_str() && c["monitor"].as_i64() == Some(mid));
+            let on_tablet = clients
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["address"] == addr.as_str() && c["monitor"].as_i64() == Some(mid));
             if !on_tablet {
                 continue;
             }
@@ -349,12 +440,19 @@ mod hypr {
 
     fn is_tablet_app(class: &str) -> bool {
         let c = class.to_lowercase();
-        crate::settings::tablet_apps().iter().any(|a| c.contains(a.as_str()))
+        crate::settings::tablet_apps()
+            .iter()
+            .any(|a| c.contains(a.as_str()))
     }
 
     fn move_to_tablet(address: &str, class: &str, origin: &str) {
-        let Some(mon) = TABLET.lock().unwrap().clone() else { return };
-        let ws = monitors().ok().and_then(|m| m.into_iter().find(|m| m["name"] == mon.as_str())).and_then(|m| m["activeWorkspace"]["id"].as_i64());
+        let Some(mon) = TABLET.lock().unwrap().clone() else {
+            return;
+        };
+        let ws = monitors()
+            .ok()
+            .and_then(|m| m.into_iter().find(|m| m["name"] == mon.as_str()))
+            .and_then(|m| m["activeWorkspace"]["id"].as_i64());
         let Some(ws) = ws else { return };
         let addr = addr_of(address);
         // Each window once (the open-window event and the initial sweep can
@@ -377,12 +475,15 @@ mod hypr {
         if crate::settings::tablet_apps().is_empty() {
             return;
         }
-        let clients: serde_json::Value = match request("j/clients").map(|s| serde_json::from_str(&s)) {
-            Ok(Ok(v)) => v,
-            _ => return,
-        };
+        let clients: serde_json::Value =
+            match request("j/clients").map(|s| serde_json::from_str(&s)) {
+                Ok(Ok(v)) => v,
+                _ => return,
+            };
         for c in clients.as_array().into_iter().flatten() {
-            let (Some(addr), Some(class)) = (c["address"].as_str(), c["class"].as_str()) else { continue };
+            let (Some(addr), Some(class)) = (c["address"].as_str(), c["class"].as_str()) else {
+                continue;
+            };
             if is_tablet_app(class) && c["monitor"].as_i64() != monitor_id(monitor) {
                 move_to_tablet(addr, class, c["workspace"]["name"].as_str().unwrap_or("1"));
             }
@@ -407,7 +508,11 @@ mod hypr {
                         if let Some(rest) = line.strip_prefix("openwindow>>") {
                             // ADDRESS,WORKSPACE,CLASS,TITLE
                             let mut f = rest.splitn(4, ',');
-                            let (addr, ws, class) = (f.next().unwrap_or(""), f.next().unwrap_or("1"), f.next().unwrap_or(""));
+                            let (addr, ws, class) = (
+                                f.next().unwrap_or(""),
+                                f.next().unwrap_or("1"),
+                                f.next().unwrap_or(""),
+                            );
                             if is_tablet_app(class) {
                                 move_to_tablet(addr, class, ws);
                             }
@@ -419,7 +524,9 @@ mod hypr {
                         if line.starts_with("configreloaded>>") {
                             let cmds = REAPPLY.lock().unwrap().clone();
                             if !cmds.is_empty() {
-                                info!("Hyprland config reloaded; applying the tablet monitor's rules again");
+                                info!(
+                                    "Hyprland config reloaded; applying the tablet monitor's rules again"
+                                );
                             }
                             for c in cmds {
                                 if let Err(e) = request(&format!("eval {c}")).and_then(ok) {
@@ -457,7 +564,10 @@ mod hypr {
         let user_pos = spec.position.map(|(x, y)| format!("{x}x{y}"));
         let pos = user_pos.clone().unwrap_or_else(|| "auto-right".into());
         let hz = spec.refresh_mhz as f64 / 1000.0;
-        let rule = format!("{name},{}x{}@{:.3},{pos},{}", spec.width, spec.height, hz, spec.scale);
+        let rule = format!(
+            "{name},{}x{}@{:.3},{pos},{}",
+            spec.width, spec.height, hz, spec.scale
+        );
         let mode = format!("{}x{}@{:.3}", spec.width, spec.height, hz);
         let r = set_monitor(&name, &mode, user_pos.as_deref(), spec.scale, &rule).and_then(|_| {
             // Monitor rules apply asynchronously, and a config reload meanwhile
@@ -467,11 +577,21 @@ mod hypr {
                     set_monitor(&name, &mode, user_pos.as_deref(), spec.scale, &rule)?;
                 }
                 if let Some(m) = monitors()?.into_iter().find(|m| m["name"] == name.as_str())
-                    && m["width"] == spec.width && m["height"] == spec.height {
-                        info!("virtual output {name} {}x{}@{:.2}Hz at {},{} (scale {})", spec.width, spec.height, m["refreshRate"].as_f64().unwrap_or(0.0), m["x"], m["y"], spec.scale);
-                        adopt_tablet_apps(&name);
-                        return Ok(());
-                    }
+                    && m["width"] == spec.width
+                    && m["height"] == spec.height
+                {
+                    info!(
+                        "virtual output {name} {}x{}@{:.2}Hz at {},{} (scale {})",
+                        spec.width,
+                        spec.height,
+                        m["refreshRate"].as_f64().unwrap_or(0.0),
+                        m["x"],
+                        m["y"],
+                        spec.scale
+                    );
+                    adopt_tablet_apps(&name);
+                    return Ok(());
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             bail!("Hyprland did not apply monitor rule {rule}")

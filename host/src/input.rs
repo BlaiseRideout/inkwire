@@ -5,8 +5,8 @@
 use crate::proto::{self, Pen, Touch};
 use anyhow::{Context, Result};
 use evdev::{
-    AbsInfo, AbsoluteAxisCode as Abs, AttributeSet, RelativeAxisCode as Rel, BusType, EventType, InputEvent, InputId, KeyCode, PropType, UinputAbsSetup,
-    uinput::VirtualDevice,
+    AbsInfo, AbsoluteAxisCode as Abs, AttributeSet, BusType, EventType, InputEvent, InputId,
+    KeyCode, PropType, RelativeAxisCode as Rel, UinputAbsSetup, uinput::VirtualDevice,
 };
 use std::collections::HashMap;
 
@@ -48,8 +48,16 @@ pub struct Geometry {
 
 impl Geometry {
     fn res(&self) -> (i32, i32) {
-        let rx = if self.width_mm > 0.0 { self.width as f32 * SUB / self.width_mm } else { SUB * 96.0 / 25.4 };
-        let ry = if self.height_mm > 0.0 { self.height as f32 * SUB / self.height_mm } else { SUB * 96.0 / 25.4 };
+        let rx = if self.width_mm > 0.0 {
+            self.width as f32 * SUB / self.width_mm
+        } else {
+            SUB * 96.0 / 25.4
+        };
+        let ry = if self.height_mm > 0.0 {
+            self.height as f32 * SUB / self.height_mm
+        } else {
+            SUB * 96.0 / 25.4
+        };
         (rx.round().max(1.0) as i32, ry.round().max(1.0) as i32)
     }
 }
@@ -96,12 +104,21 @@ impl Injector {
         };
 
         let mut pen_keys = AttributeSet::<KeyCode>::new();
-        for k in [KeyCode::BTN_TOOL_PEN, KeyCode::BTN_TOOL_RUBBER, KeyCode::BTN_TOUCH, KeyCode::BTN_STYLUS, KeyCode::BTN_STYLUS2, BTN_STYLUS3] {
+        for k in [
+            KeyCode::BTN_TOOL_PEN,
+            KeyCode::BTN_TOOL_RUBBER,
+            KeyCode::BTN_TOUCH,
+            KeyCode::BTN_STYLUS,
+            KeyCode::BTN_STYLUS2,
+            BTN_STYLUS3,
+        ] {
             pen_keys.insert(k);
         }
         // Tilt in degrees; libinput reads the resolution as units per radian.
         let pen = VirtualDevice::builder()
-            .context("opening /dev/uinput (are you in the 'input' group / is the udev rule installed?)")?
+            .context(
+                "opening /dev/uinput (are you in the 'input' group / is the udev rule installed?)",
+            )?
             .name(PEN_NAME)
             .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_PEN, 1))
             .with_properties(&direct)?
@@ -147,21 +164,44 @@ impl Injector {
             ptr_keys.insert(k);
         }
         let mut rel = AttributeSet::<Rel>::new();
-        for r in [Rel::REL_WHEEL, Rel::REL_HWHEEL, Rel::REL_WHEEL_HI_RES, Rel::REL_HWHEEL_HI_RES] {
+        for r in [
+            Rel::REL_WHEEL,
+            Rel::REL_HWHEEL,
+            Rel::REL_WHEEL_HI_RES,
+            Rel::REL_HWHEEL_HI_RES,
+        ] {
             rel.insert(r);
         }
         // Absolute pointer (like a VM "tablet" mouse): udev classifies it as a mouse
         // with absolute motion, which compositors map to an output.
         let pointer = VirtualDevice::builder()?
             .name(POINTER_NAME)
-            .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_POINTER, 1))
+            .input_id(InputId::new(
+                BusType::BUS_VIRTUAL,
+                VENDOR,
+                PRODUCT_POINTER,
+                1,
+            ))
             .with_keys(&ptr_keys)?
             .with_relative_axes(&rel)?
             .with_absolute_axis(&abs(Abs::ABS_X, 0, xmax, rx))?
             .with_absolute_axis(&abs(Abs::ABS_Y, 0, ymax, ry))?
             .build()?;
 
-        Ok(Injector { pen, touch, keys, pointer, pan_mode: PanMode::Middle, panning: false, wheel_rem: 0, geo, pen_tool: 0, pen_buttons: 0, slots: HashMap::new(), next_tracking_id: 1 })
+        Ok(Injector {
+            pen,
+            touch,
+            keys,
+            pointer,
+            pan_mode: PanMode::Middle,
+            panning: false,
+            wheel_rem: 0,
+            geo,
+            pen_tool: 0,
+            pen_buttons: 0,
+            slots: HashMap::new(),
+            next_tracking_id: 1,
+        })
     }
 
     fn xy(&self, x: f32, y: f32) -> (i32, i32) {
@@ -172,8 +212,18 @@ impl Injector {
 
     pub fn pen(&mut self, p: &Pen) -> Result<()> {
         let mut evs = Vec::with_capacity(12);
-        let tool_key = |t: u8| if t == proto::pen::TOOL_ERASER { KeyCode::BTN_TOOL_RUBBER } else { KeyCode::BTN_TOOL_PEN };
-        let tool = if p.buttons & proto::pen::IN_RANGE != 0 { p.tool } else { proto::pen::TOOL_NONE };
+        let tool_key = |t: u8| {
+            if t == proto::pen::TOOL_ERASER {
+                KeyCode::BTN_TOOL_RUBBER
+            } else {
+                KeyCode::BTN_TOOL_PEN
+            }
+        };
+        let tool = if p.buttons & proto::pen::IN_RANGE != 0 {
+            p.tool
+        } else {
+            proto::pen::TOOL_NONE
+        };
 
         // Tool changed (or left range): release everything on the old tool first.
         if self.pen_tool != proto::pen::TOOL_NONE && tool != self.pen_tool {
@@ -198,12 +248,29 @@ impl Injector {
         evs.push(ev_abs(Abs::ABS_X, x));
         evs.push(ev_abs(Abs::ABS_Y, y));
         let touching = p.buttons & proto::pen::TOUCHING != 0;
-        let pressure = if touching { (p.pressure.clamp(0.0, 1.0) * PRESSURE_MAX as f32) as i32 } else { 0 };
+        let pressure = if touching {
+            (p.pressure.clamp(0.0, 1.0) * PRESSURE_MAX as f32) as i32
+        } else {
+            0
+        };
         evs.push(ev_abs(Abs::ABS_PRESSURE, pressure));
-        evs.push(ev_abs(Abs::ABS_TILT_X, p.tilt_x_deg.clamp(-90.0, 90.0).round() as i32));
-        evs.push(ev_abs(Abs::ABS_TILT_Y, p.tilt_y_deg.clamp(-90.0, 90.0).round() as i32));
+        evs.push(ev_abs(
+            Abs::ABS_TILT_X,
+            p.tilt_x_deg.clamp(-90.0, 90.0).round() as i32,
+        ));
+        evs.push(ev_abs(
+            Abs::ABS_TILT_Y,
+            p.tilt_y_deg.clamp(-90.0, 90.0).round() as i32,
+        ));
         if p.distance >= 0.0 {
-            evs.push(ev_abs(Abs::ABS_DISTANCE, if touching { 0 } else { (p.distance.min(1.0) * DISTANCE_MAX as f32) as i32 }));
+            evs.push(ev_abs(
+                Abs::ABS_DISTANCE,
+                if touching {
+                    0
+                } else {
+                    (p.distance.min(1.0) * DISTANCE_MAX as f32) as i32
+                },
+            ));
         }
         if tool != self.pen_tool {
             evs.push(ev_key(tool_key(tool), true));
@@ -216,12 +283,17 @@ impl Injector {
         }
         self.pen.emit(&evs)?;
         self.pen_tool = tool;
-        self.pen_buttons = p.buttons & (proto::pen::BUTTON1 | proto::pen::BUTTON2 | proto::pen::BUTTON3);
+        self.pen_buttons =
+            p.buttons & (proto::pen::BUTTON1 | proto::pen::BUTTON2 | proto::pen::BUTTON3);
         Ok(())
     }
 
     fn button_keys(&self) -> [(u8, KeyCode); 3] {
-        [(proto::pen::BUTTON1, KeyCode::BTN_STYLUS), (proto::pen::BUTTON2, KeyCode::BTN_STYLUS2), (proto::pen::BUTTON3, BTN_STYLUS3)]
+        [
+            (proto::pen::BUTTON1, KeyCode::BTN_STYLUS),
+            (proto::pen::BUTTON2, KeyCode::BTN_STYLUS2),
+            (proto::pen::BUTTON3, BTN_STYLUS3),
+        ]
     }
 
     pub fn touch(&mut self, t: &Touch) -> Result<()> {
@@ -234,7 +306,8 @@ impl Injector {
                     if c.state != proto::TOUCH_DOWN {
                         continue;
                     }
-                    let Some(free) = (0..MAX_SLOTS).find(|s| !self.slots.values().any(|v| v == s)) else {
+                    let Some(free) = (0..MAX_SLOTS).find(|s| !self.slots.values().any(|v| v == s))
+                    else {
                         continue;
                     };
                     self.slots.insert(c.id, free);
@@ -251,7 +324,10 @@ impl Injector {
                     let (x, y) = self.xy(c.x, c.y);
                     evs.push(ev_abs(Abs::ABS_MT_POSITION_X, x));
                     evs.push(ev_abs(Abs::ABS_MT_POSITION_Y, y));
-                    evs.push(ev_abs(Abs::ABS_MT_PRESSURE, (c.pressure.clamp(0.0, 1.0) * 1023.0) as i32));
+                    evs.push(ev_abs(
+                        Abs::ABS_MT_PRESSURE,
+                        (c.pressure.clamp(0.0, 1.0) * 1023.0) as i32,
+                    ));
                     if c.major > 0.0 {
                         evs.push(ev_abs(Abs::ABS_MT_TOUCH_MAJOR, (c.major * SUB) as i32));
                     }
@@ -299,7 +375,14 @@ impl Injector {
         }
         let t = Touch {
             time_us: 0,
-            contacts: ids.into_iter().map(|id| proto::TouchContact { id, state: proto::TOUCH_CANCELLED, ..Default::default() }).collect(),
+            contacts: ids
+                .into_iter()
+                .map(|id| proto::TouchContact {
+                    id,
+                    state: proto::TOUCH_CANCELLED,
+                    ..Default::default()
+                })
+                .collect(),
         };
         self.touch(&t)
     }
@@ -311,7 +394,14 @@ impl Injector {
         if !ids.is_empty() {
             let t = Touch {
                 time_us: 0,
-                contacts: ids.into_iter().map(|id| proto::TouchContact { id, state: proto::TOUCH_LIFTED, ..Default::default() }).collect(),
+                contacts: ids
+                    .into_iter()
+                    .map(|id| proto::TouchContact {
+                        id,
+                        state: proto::TOUCH_LIFTED,
+                        ..Default::default()
+                    })
+                    .collect(),
             };
             let _ = self.touch(&t);
         }
@@ -320,7 +410,8 @@ impl Injector {
 
     fn move_to(&mut self, x: f32, y: f32) -> Result<()> {
         let (x, y) = self.xy(x, y);
-        self.pointer.emit(&[ev_abs(Abs::ABS_X, x), ev_abs(Abs::ABS_Y, y)])?;
+        self.pointer
+            .emit(&[ev_abs(Abs::ABS_X, x), ev_abs(Abs::ABS_Y, y)])?;
         Ok(())
     }
 
@@ -328,7 +419,10 @@ impl Injector {
         let evs: Vec<_> = if down {
             keys.iter().map(|k| ev_key(KeyCode(*k), true)).collect()
         } else {
-            keys.iter().rev().map(|k| ev_key(KeyCode(*k), false)).collect()
+            keys.iter()
+                .rev()
+                .map(|k| ev_key(KeyCode(*k), false))
+                .collect()
         };
         self.keys.emit(&evs)?;
         Ok(())
@@ -363,7 +457,9 @@ impl Injector {
             Action::PanEnd => {
                 if self.panning {
                     match self.pan_mode {
-                        PanMode::Middle => self.pointer.emit(&[ev_key(KeyCode::BTN_MIDDLE, false)])?,
+                        PanMode::Middle => {
+                            self.pointer.emit(&[ev_key(KeyCode::BTN_MIDDLE, false)])?
+                        }
                         PanMode::Space => {
                             self.pointer.emit(&[ev_key(KeyCode::BTN_LEFT, false)])?;
                             self.keys_down(&[KeyCode::KEY_SPACE.code()], false)?;

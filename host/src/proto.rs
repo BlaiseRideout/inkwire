@@ -150,9 +150,13 @@ pub fn read_msg<R: Read + ?Sized>(r: &mut R) -> Result<RawMsg> {
     let ty = u16::from_le_bytes([h[0], h[1]]);
     let flags = u16::from_le_bytes([h[2], h[3]]);
     let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
-    ensure!(len <= MAX_PAYLOAD, "message 0x{ty:04x} too large: {len} bytes");
+    ensure!(
+        len <= MAX_PAYLOAD,
+        "message 0x{ty:04x} too large: {len} bytes"
+    );
     let mut payload = vec![0u8; len as usize];
-    r.read_exact(&mut payload).context("reading message payload")?;
+    r.read_exact(&mut payload)
+        .context("reading message payload")?;
     Ok(RawMsg { ty, flags, payload })
 }
 
@@ -168,7 +172,12 @@ impl<'a> Cur<'a> {
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.pos + n > self.b.len() {
-            bail!("payload truncated: need {} bytes at offset {}, have {}", n, self.pos, self.b.len());
+            bail!(
+                "payload truncated: need {} bytes at offset {}, have {}",
+                n,
+                self.pos,
+                self.b.len()
+            );
         }
         let s = &self.b[self.pos..self.pos + n];
         self.pos += n;
@@ -248,7 +257,9 @@ impl HelloDevice {
         for r in &self.refresh_mhz {
             b.u32(*r);
         }
-        b.string(&self.name).string(&self.app_version).string(&self.wifi_addrs.join(","));
+        b.string(&self.name)
+            .string(&self.app_version)
+            .string(&self.wifi_addrs.join(","));
         b.0
     }
 
@@ -277,14 +288,24 @@ impl HelloDevice {
         h.name = c.string()?;
         h.app_version = c.string()?;
         let a = c.string()?;
-        h.wifi_addrs = a.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+        h.wifi_addrs = a
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
         Ok(h)
     }
 }
 
 pub fn encode_hello_host(name: &str, version: &str, session_id: &[u8; 16]) -> Vec<u8> {
     let mut b = Buf::default();
-    b.bytes(MAGIC).u16(PROTO_MAJOR).u16(PROTO_MINOR).string(name).string(version).bytes(session_id);
+    b.bytes(MAGIC)
+        .u16(PROTO_MAJOR)
+        .u16(PROTO_MINOR)
+        .string(name)
+        .string(version)
+        .bytes(session_id);
     b.0
 }
 
@@ -400,10 +421,19 @@ impl HostStats {
     pub const LEN: usize = 56;
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Buf::default();
-        b.u32(self.primary_budget_kbps).u32(self.aux_budget_kbps).u32(self.rtt_us).u32(self.frames_captured);
+        b.u32(self.primary_budget_kbps)
+            .u32(self.aux_budget_kbps)
+            .u32(self.rtt_us)
+            .u32(self.frames_captured);
         b.u64(self.clock_offset_us as u64);
-        b.u32(self.frames_sent).u32(self.frames_skipped).u32(self.encode_mean_us).u32(self.input_mean_us);
-        b.u32(self.primary_tx_kbps).u32(self.aux_tx_kbps).u32(self.compressed_frames).u32(self.refresh_mhz);
+        b.u32(self.frames_sent)
+            .u32(self.frames_skipped)
+            .u32(self.encode_mean_us)
+            .u32(self.input_mean_us);
+        b.u32(self.primary_tx_kbps)
+            .u32(self.aux_tx_kbps)
+            .u32(self.compressed_frames)
+            .u32(self.refresh_mhz);
         b.0
     }
     pub fn decode(p: &[u8]) -> Result<Self> {
@@ -445,8 +475,15 @@ pub struct DeviceStats {
 impl DeviceStats {
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Buf::default();
-        b.u32(self.frames).u32(self.mean_decode_us).u32(self.max_decode_us).u32(self.refresh_mhz);
-        b.u32(self.frames_presented).u32(self.latency_mean_us).u32(self.latency_max_us).u32(self.primary_rx_kbps).u32(self.aux_rx_kbps);
+        b.u32(self.frames)
+            .u32(self.mean_decode_us)
+            .u32(self.max_decode_us)
+            .u32(self.refresh_mhz);
+        b.u32(self.frames_presented)
+            .u32(self.latency_mean_us)
+            .u32(self.latency_max_us)
+            .u32(self.primary_rx_kbps)
+            .u32(self.aux_rx_kbps);
         b.0
     }
     pub fn decode(p: &[u8]) -> Result<Self> {
@@ -470,14 +507,23 @@ impl DeviceStats {
 impl FrameAck {
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Buf::default();
-        b.u32(self.frame_id).u32(0).u64(self.received_us).u64(self.decoded_us).u64(self.presented_us);
+        b.u32(self.frame_id)
+            .u32(0)
+            .u64(self.received_us)
+            .u64(self.decoded_us)
+            .u64(self.presented_us);
         b.0
     }
     pub fn decode(p: &[u8]) -> Result<Self> {
         let mut c = Cur::new(p);
         let frame_id = c.u32()?;
         c.skip(4)?;
-        Ok(FrameAck { frame_id, received_us: c.u64()?, decoded_us: c.u64()?, presented_us: c.u64()? })
+        Ok(FrameAck {
+            frame_id,
+            received_us: c.u64()?,
+            decoded_us: c.u64()?,
+            presented_us: c.u64()?,
+        })
     }
 }
 
@@ -500,9 +546,17 @@ pub struct Touch {
 impl Touch {
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Buf::default();
-        b.u64(self.time_us).u8(self.contacts.len() as u8).bytes(&[0, 0, 0]);
+        b.u64(self.time_us)
+            .u8(self.contacts.len() as u8)
+            .bytes(&[0, 0, 0]);
         for t in &self.contacts {
-            b.u16(t.id).u8(t.state).u8(0).f32(t.x).f32(t.y).f32(t.pressure).f32(t.major);
+            b.u16(t.id)
+                .u8(t.state)
+                .u8(0)
+                .f32(t.x)
+                .f32(t.y)
+                .f32(t.pressure)
+                .f32(t.major);
         }
         b.0
     }
@@ -516,7 +570,14 @@ impl Touch {
             let id = c.u16()?;
             let state = c.u8()?;
             c.skip(1)?;
-            contacts.push(TouchContact { id, state, x: c.f32()?, y: c.f32()?, pressure: c.f32()?, major: c.f32()? });
+            contacts.push(TouchContact {
+                id,
+                state,
+                x: c.f32()?,
+                y: c.f32()?,
+                pressure: c.f32()?,
+                major: c.f32()?,
+            });
         }
         Ok(Touch { time_us, contacts })
     }
@@ -583,7 +644,11 @@ pub struct Key {
 impl Key {
     pub fn decode(p: &[u8]) -> Result<Self> {
         let mut c = Cur::new(p);
-        Ok(Key { time_us: c.u64()?, code: c.u32()?, pressed: c.u8()? != 0 })
+        Ok(Key {
+            time_us: c.u64()?,
+            code: c.u32()?,
+            pressed: c.u8()? != 0,
+        })
     }
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Buf::default();
@@ -607,7 +672,14 @@ pub struct TileHeader {
 impl TileHeader {
     pub const LEN: usize = 16;
     pub fn write(&self, b: &mut Buf) {
-        b.u16(self.x).u16(self.y).u16(self.w).u16(self.h).u8(self.encoding).u8(self.format).u16(0).u32(self.raw_len);
+        b.u16(self.x)
+            .u16(self.y)
+            .u16(self.w)
+            .u16(self.h)
+            .u8(self.encoding)
+            .u8(self.format)
+            .u16(0)
+            .u32(self.raw_len);
     }
     pub fn read(c: &mut Cur) -> Result<Self> {
         let x = c.u16()?;
@@ -617,12 +689,23 @@ impl TileHeader {
         let encoding = c.u8()?;
         let format = c.u8()?;
         c.skip(2)?;
-        Ok(TileHeader { x, y, w, h, encoding, format, raw_len: c.u32()? })
+        Ok(TileHeader {
+            x,
+            y,
+            w,
+            h,
+            encoding,
+            format,
+            raw_len: c.u32()?,
+        })
     }
 }
 
 pub fn now_us() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
 }
@@ -661,11 +744,29 @@ mod tests {
         assert_eq!(Key::default().encode().len(), 13);
         assert_eq!(HostStats::default().encode().len(), HostStats::LEN);
         assert_eq!(DeviceStats::default().encode().len(), 36);
-        let h = HostStats { clock_offset_us: -1234, refresh_mhz: 90_000, ..Default::default() };
+        let h = HostStats {
+            clock_offset_us: -1234,
+            refresh_mhz: 90_000,
+            ..Default::default()
+        };
         assert_eq!(HostStats::decode(&h.encode()).unwrap(), h);
         // An old 16-byte STATS still decodes.
-        assert_eq!(DeviceStats::decode(&DeviceStats { refresh_mhz: 60_000, ..Default::default() }.encode()[..16]).unwrap().refresh_mhz, 60_000);
-        let t = Touch { time_us: 1, contacts: vec![TouchContact::default(); 2] };
+        assert_eq!(
+            DeviceStats::decode(
+                &DeviceStats {
+                    refresh_mhz: 60_000,
+                    ..Default::default()
+                }
+                .encode()[..16]
+            )
+            .unwrap()
+            .refresh_mhz,
+            60_000
+        );
+        let t = Touch {
+            time_us: 1,
+            contacts: vec![TouchContact::default(); 2],
+        };
         assert_eq!(t.encode().len(), 12 + 40);
         let mut b = Buf::default();
         TileHeader::default().write(&mut b);
@@ -674,7 +775,16 @@ mod tests {
 
     #[test]
     fn pen_roundtrip() {
-        let p = Pen { time_us: 5, tool: 1, buttons: 3, x: 1.5, y: 2.5, pressure: 0.5, tilt_x_deg: 10.0, ..Default::default() };
+        let p = Pen {
+            time_us: 5,
+            tool: 1,
+            buttons: 3,
+            x: 1.5,
+            y: 2.5,
+            pressure: 0.5,
+            tilt_x_deg: 10.0,
+            ..Default::default()
+        };
         assert_eq!(Pen::decode(&p.encode()).unwrap(), p);
     }
 }
