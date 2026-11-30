@@ -18,6 +18,14 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 /// DRM_FORMAT_XRGB8888 ('XR24'): B,G,R,X bytes in memory, = VK_FORMAT_B8G8R8A8_UNORM.
 pub const DRM_XRGB8888: u32 = 0x3432_5258;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+/// Usage of the capture images (an importer must use the same): read back
+/// with a copy, rendered into by the compositor, sampled by PyroWave.
+pub const CAPTURE_IMAGE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
+    vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+        | vk::ImageUsageFlags::SAMPLED.as_raw(),
+);
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// One exported image plus the host memory its frames are read back into.
 pub struct GpuBuffer {
@@ -45,6 +53,8 @@ pub struct GpuCapture {
     pub width: u32,
     pub height: u32,
     pub buffers: Vec<GpuBuffer>,
+    /// Unique per set of images, so importers know when to re-import.
+    pub generation: u64,
 }
 
 // The raw pointers are only used from the capture thread that owns this.
@@ -125,7 +135,8 @@ impl GpuCapture {
                 m.drm_format_modifier_plane_count == 1
                     && m.drm_format_modifier_tiling_features.contains(
                         vk::FormatFeatureFlags::TRANSFER_SRC
-                            | vk::FormatFeatureFlags::COLOR_ATTACHMENT,
+                            | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                            | vk::FormatFeatureFlags::SAMPLED_IMAGE,
                     )
                     && modifiers.contains(&m.drm_format_modifier)
                     && m.drm_format_modifier != DRM_FORMAT_MOD_INVALID
@@ -169,6 +180,7 @@ impl GpuCapture {
             width,
             height,
             buffers: vec![],
+            generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         let mem_props = me.instance.get_physical_device_memory_properties(pd);
         for _ in 0..count {
@@ -206,7 +218,7 @@ impl GpuCapture {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-            .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+            .usage(CAPTURE_IMAGE_USAGE)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .push_next(&mut ext_info)

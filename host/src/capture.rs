@@ -59,6 +59,25 @@ pub struct Frame<'a> {
     pub damage: Vec<Rect>,
     /// Host CLOCK_MONOTONIC µs when the frame became ready.
     pub time_us: u64,
+    /// The captured GPU image, when capturing with Vulkan.
+    pub gpu: Option<GpuFrame>,
+}
+
+/// The captured frame as a GPU image (Vulkan capture): a dma-buf that an
+/// encoder can import to encode lossy regions without touching `data`.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuFrame {
+    /// Changes when the capture images are reallocated.
+    pub generation: u64,
+    /// Which of the capture images.
+    pub index: usize,
+    /// The image's dma-buf (owned by the capturer: dup it to keep it).
+    pub fd: std::os::fd::RawFd,
+    pub width: u32,
+    pub height: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub modifier: u64,
 }
 
 struct OutputInfo {
@@ -151,6 +170,8 @@ pub struct Capturer {
     /// Vulkan-allocated dma-bufs and their readback (preferred over GBM map,
     /// which NVIDIA doesn't support for tiled buffers).
     vk: Option<crate::gpucapture::GpuCapture>,
+    /// Hand out `Frame::gpu` (INKWIRE_GPU_ENCODE=0 turns it off).
+    gpu_frames: bool,
     /// The shown buffer's pixels: (pointer, length, stride).
     mapped: (*const u8, usize, u32),
     map_us: u64,
@@ -264,6 +285,7 @@ impl Capturer {
             gbm: None,
             dma_failed: false,
             vk: None,
+            gpu_frames: std::env::var("INKWIRE_GPU_ENCODE").as_deref() != Ok("0"),
             mapped: (std::ptr::NonNull::dangling().as_ptr(), 0, 0),
             map_us: 0,
             map_n: 0,
@@ -568,6 +590,22 @@ impl Capturer {
             data: unsafe { std::slice::from_raw_parts(ptr, len) },
             damage,
             time_us,
+            gpu: match (&b.mem, &self.vk) {
+                (Mem::Vk(i), Some(vk)) if self.gpu_frames => {
+                    let g = &vk.buffers[*i];
+                    Some(GpuFrame {
+                        generation: vk.generation,
+                        index: *i,
+                        fd: g.fd.as_raw_fd(),
+                        width: vk.width,
+                        height: vk.height,
+                        offset: g.offset,
+                        stride: g.stride,
+                        modifier: g.modifier,
+                    })
+                }
+                _ => None,
+            },
         }
     }
 
