@@ -589,15 +589,32 @@ impl Encoder {
             .collect();
         let (mut hit, mut changed) = (0usize, 0usize);
         let (mut c0, mut r0, mut c1, mut r1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        // A changed tile whose source isn't all moving content (e.g. the
+        // strip a pan reveals, whose source is the static UI next to the
+        // canvas) can't match; leave it out of the ratio.
+        let source_moves = |c: i32, r: i32| {
+            let (sx0, sy0) = (c * t - dx, r * t - dy);
+            for sr in sy0.div_euclid(t)..=(sy0 + t - 1).div_euclid(t) {
+                for sc in sx0.div_euclid(t)..=(sx0 + t - 1).div_euclid(t) {
+                    if sr < tr0 || sr >= tr1 || sc < tc0 || sc >= tc1 || rows[(sr - tr0) as usize].1[(sc - tc0) as usize] {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
         for (ri, (moved, same)) in rows.iter().enumerate() {
             for k in 0..ncols {
                 if same[k] {
                     continue;
                 }
+                let (c, r) = (tc0 + k as i32, tr0 + ri as i32);
+                if !moved[k] && !source_moves(c, r) {
+                    continue;
+                }
                 changed += 1;
                 if moved[k] {
                     hit += 1;
-                    let (c, r) = (tc0 + k as i32, tr0 + ri as i32);
                     (c0, r0, c1, r1) = (c0.min(c), r0.min(r), c1.max(c + 1), r1.max(r + 1));
                 }
             }
@@ -785,9 +802,13 @@ mod tests {
 
     #[test]
     fn pan_is_sent_as_copy_and_stays_exact() {
-        let (w, h) = (1024u32, 768u32);
-        // A "canvas" (x 128..896, y 64..704) of detailed content in a static UI.
-        let canvas = Rect { x: 128, y: 64, w: 768, h: 640 };
+        // A "canvas" of detailed content in a detailed static UI.
+        pan_case(1024, 768, Rect { x: 128, y: 64, w: 768, h: 640 }, 37, -21);
+        // Smaller canvas: the revealed strip is a bigger share of what changed.
+        pan_case(1024, 768, Rect { x: 192, y: 128, w: 640, h: 512 }, 19, 11);
+    }
+
+    fn pan_case(w: u32, h: u32, canvas: Rect, sx: i32, sy: i32) {
         let draw = |ox: i32, oy: i32| {
             // Static, detailed "UI" around the canvas (like Krita's dockers).
             let mut img: Vec<u8> = (0..w * h * 4).map(|i| noise(i / 4 % w + 5000, i / 4 / w) | 1).collect();
@@ -805,12 +826,11 @@ mod tests {
         let a = draw(0, 0);
         let (u, _, _) = enc.encode(&frame(&a, w, h, vec![]), usize::MAX);
         apply(&mut fb, w, &u);
-        // Pan the canvas by (37, -21).
-        let b = draw(37, -21);
+        let b = draw(sx, sy);
         // The compositor damages the whole window, UI included.
         let (u, _, st) = enc.encode(&frame(&b, w, h, vec![Rect { x: 0, y: 0, w, h }]), usize::MAX);
         match &u[0] {
-            Update::Copy { dx, dy, .. } => assert_eq!((*dx, *dy), (37, -21)),
+            Update::Copy { dx, dy, .. } => assert_eq!((*dx, *dy), (sx, sy)),
             _ => panic!("expected a COPY first"),
         }
         assert!(st.copied_px > 400 * 400, "copied {}", st.copied_px);
