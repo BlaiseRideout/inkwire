@@ -7,7 +7,7 @@
 //! stay lossless on the device. Lossy tiles are refined to lossless once they
 //! stop changing. The host's shadow copy is always lossless.
 
-use crate::capture::{Frame, PixelFormat, Rect};
+use crate::capture::{Frame, GpuFrame, PixelFormat, Rect};
 use crate::proto::{ENC_LZ4, FMT_RGB888, TileHeader};
 use crate::pyrowave::{self, EncoderCache, Planes};
 use rayon::prelude::*;
@@ -70,6 +70,8 @@ pub struct Encoder {
     age: Vec<u32>,
     pyro: Option<EncoderCache>,
     pyro_chroma: i32,
+    /// The GPU (capture-device) PyroWave path failed once: CPU from now on.
+    gpu_pyro_failed: bool,
     /// Max tile run width merged into one TILE message, in tiles.
     max_run: u32,
     pub force_full: bool,
@@ -117,6 +119,7 @@ impl Encoder {
             } else {
                 pyrowave::CHROMA_420
             },
+            gpu_pyro_failed: false,
             max_run: 8,
             force_full: true,
         }
@@ -288,7 +291,7 @@ impl Encoder {
                 for (k, r) in pyro_k.clone().into_iter().zip(rects) {
                     let share = (pool as u64 * (r.w as u64 * r.h as u64) / area.max(1)) as usize;
                     let mask = self.mask(r, |i| label[i] == k as u16);
-                    match self.encode_pyro(r, share.max(16 * 1024), mask) {
+                    match self.encode_pyro(frame.gpu, r, share.max(16 * 1024), mask) {
                         Ok(u) => {
                             stats.pyro_bytes += u.wire_len();
                             cost[k] = 0;
@@ -784,7 +787,58 @@ impl Encoder {
         m
     }
 
-    fn encode_pyro(&mut self, r: Rect, max_bytes: usize, mask: Vec<u8>) -> anyhow::Result<Update> {
+    fn encode_pyro(
+        &mut self,
+        gpu: Option<GpuFrame>,
+        r: Rect,
+        max_bytes: usize,
+        mask: Vec<u8>,
+    ) -> anyhow::Result<Update> {
+        let chroma = (self.pyro_chroma == pyrowave::CHROMA_444) as u8;
+        // Straight from the captured GPU image when possible: no CPU colour
+        // conversion, no upload. (The region holds the same pixels as the
+        // shadow: changed tiles were just copied into it from this frame.)
+        if let Some(g) = gpu
+            && !self.gpu_pyro_failed
+        {
+            let img = pyrowave::DmabufImage {
+                key: (g.generation, g.index),
+                fd: g.fd,
+                width: g.width,
+                height: g.height,
+                offset: g.offset,
+                stride: g.stride,
+                modifier: g.modifier,
+                usage: crate::gpucapture::CAPTURE_IMAGE_USAGE,
+            };
+            let crop = pyrowave::Rect2D {
+                x: r.x as i32,
+                y: r.y as i32,
+                width: r.w,
+                height: r.h,
+            };
+            match self
+                .pyro
+                .as_mut()
+                .unwrap()
+                .encode_dmabuf(&img, crop, self.pyro_chroma, max_bytes)
+            {
+                Ok(packets) => {
+                    return Ok(Update::Pyro {
+                        rect: r,
+                        chroma,
+                        packets,
+                        mask,
+                    });
+                }
+                Err(e) => {
+                    log::warn!(
+                        "GPU PyroWave encode failed ({e:#}); converting on the CPU from now on"
+                    );
+                    self.gpu_pyro_failed = true;
+                }
+            }
+        }
         let mut planes = Planes::new(r.w as usize, r.h as usize, self.pyro_chroma);
         let stride = self.width as usize * 3;
         let src = &self.shadow[(r.y as usize * stride + r.x as usize * 3)..];
@@ -848,6 +902,7 @@ mod tests {
             format: PixelFormat::Bgrx,
             data,
             damage,
+            gpu: None,
             time_us: 0,
         }
     }
@@ -1097,6 +1152,7 @@ mod bench {
             data: d.to_vec().leak(),
             damage: vec![Rect { x: 0, y: 0, w, h }],
             time_us: 0,
+            gpu: None,
         };
         enc.encode(&f(&a), usize::MAX);
         let b: Vec<u8> = (0..w * h * 4).map(|_| rnd()).collect();

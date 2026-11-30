@@ -157,6 +157,11 @@ aoa|adb|tcp` limits it to one (plus Wi-Fi as the fallback).
   made Hyprland copy every frame to the CPU inside its render loop, which held
   full-screen motion to ~40 fps on NVIDIA. If Vulkan isn't usable it tries GBM,
   then shared memory. `INKWIRE_CAPTURE=gbm` or `INKWIRE_CAPTURE=shm` forces one.
+  With Vulkan capture, a compute shader finds the changed 64x64 tiles and copies
+  only those back (69 KiB a frame on average while drawing, not 12 MB), and PyroWave
+  encodes lossy regions straight from the GPU image. `INKWIRE_GPU_DIFF=0` and
+  `INKWIRE_GPU_ENCODE=0` turn these off. `glslc` rebuilds the shader when
+  installed; otherwise the committed SPIR-V is used.
 
 ## Test without a tablet
 

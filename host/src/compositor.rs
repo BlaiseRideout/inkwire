@@ -521,19 +521,18 @@ mod hypr {
                             if is_tablet_app(class) {
                                 // The event names the workspace; record its id (names repeat).
                                 let a = format!("0x{}", addr.trim_start_matches("0x"));
-                                let id =
-                                    request("j/clients")
-                                        .ok()
-                                        .and_then(|r| {
-                                            serde_json::from_str::<serde_json::Value>(&r).ok()
-                                        })
-                                        .and_then(|v| {
-                                            v.as_array()?
+                                let id = request("j/clients")
+                                    .ok()
+                                    .and_then(|r| {
+                                        serde_json::from_str::<serde_json::Value>(&r).ok()
+                                    })
+                                    .and_then(|v| {
+                                        v.as_array()?
                                                 .iter()
                                                 .find(|c| c["address"] == a.as_str())?["workspace"]
                                                 ["id"]
                                                 .as_i64()
-                                        });
+                                    });
                                 let origin =
                                     id.map(|i| i.to_string()).unwrap_or_else(|| ws.to_string());
                                 move_to_tablet(addr, class, &origin);

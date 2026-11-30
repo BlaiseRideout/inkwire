@@ -1,0 +1,63 @@
+#version 450
+// Per 64x64 tile: compare the new capture with the reference copy of the
+// previous one. Changed tiles are written to the host-visible mirror (the
+// CPU's copy of the frame, B,G,R,X bytes, stride = width * 4) and to the
+// reference, and flagged; unchanged tiles cost one read of the image.
+//
+// Rebuild: glslc -O tilediff.comp -o tilediff.comp.spv
+// (build.rs does this when glslc is installed; else the committed .spv is used)
+
+// 64x4 invocations: a row of the tile is 64 consecutive invocations, so
+// reads and writes (to host memory, over PCIe) are coalesced.
+layout(local_size_x = 64, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) uniform sampler2D cur;
+layout(set = 0, binding = 1) buffer Ref { uint ref_px[]; };
+layout(set = 0, binding = 2) buffer Mirror { uint mirror_px[]; };
+layout(set = 0, binding = 3) buffer Flags { uint flags[]; };
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint cols;
+    uint force; // copy every tile (first frame, new buffers)
+} p;
+
+shared uint changed;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0)
+        changed = p.force;
+    barrier();
+
+    // Invocation (x, y) covers column x, rows y, y + 4, ... of the tile.
+    uvec2 base = gl_WorkGroupID.xy * 64u + gl_LocalInvocationID.xy;
+    uint px[16];
+    bool diff = false;
+    for (uint i = 0u; i < 16u; i++) {
+        uvec2 xy = base + uvec2(0u, i * 4u);
+        if (xy.x < p.width && xy.y < p.height) {
+            vec4 c = texelFetch(cur, ivec2(xy), 0);
+            // Memory order of B8G8R8A8: B in the low byte.
+            uint v = packUnorm4x8(vec4(c.b, c.g, c.r, c.a));
+            px[i] = v;
+            diff = diff || v != ref_px[xy.y * p.width + xy.x];
+        }
+    }
+    if (diff)
+        atomicOr(changed, 1u);
+    barrier();
+
+    if (changed != 0u) {
+        for (uint i = 0u; i < 16u; i++) {
+            uvec2 xy = base + uvec2(0u, i * 4u);
+            if (xy.x < p.width && xy.y < p.height) {
+                uint o = xy.y * p.width + xy.x;
+                ref_px[o] = px[i];
+                mirror_px[o] = px[i];
+            }
+        }
+    }
+    if (gl_LocalInvocationIndex == 0)
+        flags[gl_WorkGroupID.y * p.cols + gl_WorkGroupID.x] = changed;
+}

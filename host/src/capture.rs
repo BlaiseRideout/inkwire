@@ -59,6 +59,25 @@ pub struct Frame<'a> {
     pub damage: Vec<Rect>,
     /// Host CLOCK_MONOTONIC µs when the frame became ready.
     pub time_us: u64,
+    /// The captured GPU image, when capturing with Vulkan.
+    pub gpu: Option<GpuFrame>,
+}
+
+/// The captured frame as a GPU image (Vulkan capture): a dma-buf that an
+/// encoder can import to encode lossy regions without touching `data`.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuFrame {
+    /// Changes when the capture images are reallocated.
+    pub generation: u64,
+    /// Which of the capture images.
+    pub index: usize,
+    /// The image's dma-buf (owned by the capturer: dup it to keep it).
+    pub fd: std::os::fd::RawFd,
+    pub width: u32,
+    pub height: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub modifier: u64,
 }
 
 struct OutputInfo {
@@ -99,6 +118,9 @@ struct ExtSessionState {
 #[derive(Default)]
 struct FrameState {
     damage: Vec<Rect>,
+    /// `damage` lists exactly the changed tiles (GPU change detection): an
+    /// empty list means nothing changed, not "unknown".
+    exact_damage: bool,
     ready: bool,
     failed: Option<String>,
     constraints_changed: bool,
@@ -151,6 +173,8 @@ pub struct Capturer {
     /// Vulkan-allocated dma-bufs and their readback (preferred over GBM map,
     /// which NVIDIA doesn't support for tiled buffers).
     vk: Option<crate::gpucapture::GpuCapture>,
+    /// Hand out `Frame::gpu` (INKWIRE_GPU_ENCODE=0 turns it off).
+    gpu_frames: bool,
     /// The shown buffer's pixels: (pointer, length, stride).
     mapped: (*const u8, usize, u32),
     map_us: u64,
@@ -264,6 +288,7 @@ impl Capturer {
             gbm: None,
             dma_failed: false,
             vk: None,
+            gpu_frames: std::env::var("INKWIRE_GPU_ENCODE").as_deref() != Ok("0"),
             mapped: (std::ptr::NonNull::dangling().as_ptr(), 0, 0),
             map_us: 0,
             map_n: 0,
@@ -522,6 +547,7 @@ impl Capturer {
     pub fn take_frame(&mut self) -> Frame<'_> {
         let time_us = crate::proto::now_us();
         let mut damage = std::mem::take(&mut self.state.frame.damage);
+        let exact = std::mem::take(&mut self.state.frame.exact_damage);
         // The other buffer (shown last time) is about to be written again.
         if let Some(ShmBuffer {
             mem: Mem::Dma(bo), ..
@@ -538,7 +564,7 @@ impl Capturer {
             debug!("early capture request failed: {e:#}");
         }
         let b = &self.buffers[self.shown];
-        if self.first || damage.is_empty() {
+        if self.first || (damage.is_empty() && !exact) {
             damage = vec![Rect {
                 x: 0,
                 y: 0,
@@ -568,6 +594,22 @@ impl Capturer {
             data: unsafe { std::slice::from_raw_parts(ptr, len) },
             damage,
             time_us,
+            gpu: match (&b.mem, &self.vk) {
+                (Mem::Vk(i), Some(vk)) if self.gpu_frames => {
+                    let g = &vk.buffers[*i];
+                    Some(GpuFrame {
+                        generation: vk.generation,
+                        index: *i,
+                        fd: g.fd.as_raw_fd(),
+                        width: vk.width,
+                        height: vk.height,
+                        offset: g.offset,
+                        stride: g.stride,
+                        modifier: g.modifier,
+                    })
+                }
+                _ => None,
+            },
         }
     }
 
@@ -657,9 +699,28 @@ impl Capturer {
             Mem::Shm(m) => (m.as_ptr(), m.len(), b.stride),
             Mem::Vk(i) => {
                 let i = *i;
-                let vk = self.vk.as_ref().unwrap();
-                match vk.read(i) {
-                    Ok(()) => {
+                let vk = self.vk.as_mut().unwrap();
+                match vk.read_changed(i) {
+                    Ok(changed) => {
+                        if let Some(changed) = changed {
+                            // The GPU compared the pixels: exactly these tiles
+                            // changed (and only they were copied to `data`).
+                            let t = crate::gpucapture::DIFF_TILE;
+                            let cols = vk.diff_cols() as usize;
+                            let f = &mut self.state.frame;
+                            f.damage = changed
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| **c)
+                                .map(|(k, _)| Rect {
+                                    x: (k % cols) as u32 * t,
+                                    y: (k / cols) as u32 * t,
+                                    w: t,
+                                    h: t,
+                                })
+                                .collect();
+                            f.exact_damage = true;
+                        }
                         let d = vk.data(i);
                         (d.as_ptr(), d.len(), vk.width * 4)
                     }
