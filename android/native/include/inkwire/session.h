@@ -78,6 +78,9 @@ struct SessionCallbacks {
     std::function<void(uint8_t preset)> on_preset;
     // The session is over. kind is an EndKind; message is for the UI.
     std::function<void(int kind, const std::string &message)> on_ended;
+    // Per frame, on the receive thread: time from the frame's first byte to its
+    // present (for the platform's CPU performance hints).
+    std::function<void(uint64_t work_ns)> on_frame_work;
 };
 
 // How a session ended (PROTOCOL.md §1.1). LOST means the link went away
@@ -143,7 +146,7 @@ private:
     struct PendingRefine {
         uint32_t base_frame_id, config_id;
         uint32_t x, y, w, h;
-        std::vector<uint8_t> rgbx;
+        std::vector<uint8_t> rgb;
     };
 
     bool handshake();

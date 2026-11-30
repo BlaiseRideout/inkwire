@@ -1,0 +1,26 @@
+#version 450
+// Expands one tile of packed RGB888 (as received, after LZ4/zstd) from the
+// staging buffer into the RGBA8 canvas. Doing this on the GPU saves the CPU an
+// expansion pass and uploads 3 bytes per pixel instead of 4.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly buffer Staging { uint words[]; };
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D canvas;
+
+layout(push_constant) uniform Push {
+    uint offset;  // byte offset of the tile's first pixel (multiple of 4)
+    uint x, y;    // tile origin in the canvas
+    uint w, h;    // tile size; rows are w*3 bytes, unpadded
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    uint byte_off = pc.offset + (p.y * pc.w + p.x) * 3u;
+    uint wi = byte_off >> 2;
+    uint sh = (byte_off & 3u) * 8u;
+    uint v = words[wi] >> sh;
+    if (sh >= 16u) v |= words[wi + 1u] << (32u - sh);  // pixel straddles two words
+    vec3 rgb = vec3(uvec3(v, v >> 8, v >> 16) & 0xffu) / 255.0;
+    imageStore(canvas, ivec2(pc.x + p.x, pc.y + p.y), vec4(rgb, 1.0));
+}

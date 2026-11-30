@@ -4,6 +4,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -231,9 +232,9 @@ void Session::drain_refines(Compositor::Slot *slot) {
     while (!refines_.empty()) {
         PendingRefine &r = refines_.front();
         if (r.config_id == config_id_ && cells_older_or_equal(r.x, r.y, r.w, r.h, r.base_frame_id)) {
-            uint8_t *dst = slot->alloc_rgbx(r.x, r.y, r.w, r.h);
+            uint8_t *dst = slot->alloc_rgb(r.x, r.y, r.w, r.h);
             if (dst) {
-                std::memcpy(dst, r.rgbx.data(), r.rgbx.size());
+                std::memcpy(dst, r.rgb.data(), r.rgb.size());
                 refines_applied_++;
             }
         } else {
@@ -328,9 +329,9 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
             inkw_tile t;
             std::memcpy(&t, p, sizeof(t));
             if (in_bounds(t.x, t.y, t.w, t.h, width_, height_)) {
-                uint8_t *dst = slot->alloc_rgbx(t.x, t.y, t.w, t.h);
-                if (!dst || !decode_tile_rgbx(t.encoding, t.format, p + sizeof(t), h.length - sizeof(t), t.w, t.h,
-                                              t.raw_len, dst, size_t(t.w) * 4))
+                uint8_t *dst = slot->alloc_rgb(t.x, t.y, t.w, t.h);
+                if (!dst || !decode_tile_rgb(t.encoding, t.format, p + sizeof(t), h.length - sizeof(t), t.w, t.h,
+                                             t.raw_len, dst))
                     MV_LOGW("bad tile %u,%u %ux%u enc=%u", t.x, t.y, t.w, t.h, t.encoding);
                 rects.insert(rects.end(), {t.x, t.y, t.w, t.h});
                 win_.lossless_bytes += h.length;
@@ -410,6 +411,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     win_.decode_sum += dec_us;
     if (dec_us > win_.decode_max) win_.decode_max = dec_us;
     win_.local_sum += present_us > first_us ? present_us - first_us : 0;
+    if (cb_.on_frame_work) cb_.on_frame_work((present_us > first_us ? present_us - first_us : 0) * 1000);
     if (have_offset_) {
         int64_t lat = int64_t(present_us) - (int64_t(fb.capture_us) + clock_offset_us_.load());
         if (lat >= 0 && lat < 10000000) {
@@ -565,7 +567,17 @@ std::string format_debug_stats(const DebugStats &s) {
     return out;
 }
 
+// Receive/decode threads run at display priority so the weak tablet CPU's
+// scheduler favours them over background work (Android's URGENT_DISPLAY, -8).
+// Fails harmlessly where not permitted.
+static void boost_this_thread() {
+#ifdef __linux__
+    setpriority(PRIO_PROCESS, 0, -8);
+#endif
+}
+
 void Session::run_primary(int fd) {
+    boost_this_thread();
     {
         std::lock_guard<std::mutex> lock(fds_mu_);
         fds_.push_back(fd);
@@ -730,6 +742,7 @@ void Session::start_aux(const uint8_t *p, uint32_t len) {
 }
 
 void Session::run_aux(int fd, const uint8_t token[16]) {
+    boost_this_thread();
     {
         std::lock_guard<std::mutex> lock(fds_mu_);
         fds_.push_back(fd);
@@ -766,10 +779,10 @@ void Session::run_aux(int fd, const uint8_t token[16]) {
         refine_px_ += uint64_t(t.w) * t.h;
         // Decode on this thread so the primary thread only does a memcpy.
         PendingRefine pr{rf.base_frame_id, rf.config_id, t.x, t.y, t.w, t.h, {}};
-        pr.rgbx.resize(size_t(t.w) * t.h * 4);
+        pr.rgb.resize(size_t(t.w) * t.h * 3);
         const size_t hdr = sizeof(rf) + sizeof(t);
-        if (!decode_tile_rgbx(t.encoding, t.format, payload.data() + hdr, h.length - hdr, t.w, t.h, t.raw_len,
-                              pr.rgbx.data(), size_t(t.w) * 4)) {
+        if (!decode_tile_rgb(t.encoding, t.format, payload.data() + hdr, h.length - hdr, t.w, t.h, t.raw_len,
+                             pr.rgb.data())) {
             refines_dropped_++;
             continue;
         }

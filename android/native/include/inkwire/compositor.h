@@ -16,7 +16,13 @@ struct TargetImage {
     VkSemaphore signal = VK_NULL_HANDLE;  // we signal when rendering is done
     VkImageLayout final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     uint32_t index = 0;
+    // Changes whenever the target's images are (re)created, so the compositor
+    // knows which images still hold earlier frames (damage-only presents).
+    uint64_t generation = 0;
 };
+
+// A fresh value for TargetImage::generation.
+uint64_t next_target_generation();
 
 class PresentTarget {
 public:
@@ -28,7 +34,7 @@ public:
 
 // Keeps the persistent stream framebuffer ("canvas", RGBA8, GENERAL layout) and
 // turns updates into GPU work. Usage per frame:
-//   Slot *s = acquire_slot();  s->alloc_rgbx(...) per tile; record_gpu(...)
+//   Slot *s = acquire_slot();  s->alloc_rgb(...) per tile; record GPU writes (add_damage)
 //   submit(s, target)
 // acquire_slot/submit are thread-safe; a Slot belongs to one thread between them.
 class Compositor {
@@ -36,15 +42,30 @@ public:
     struct Slot {
         Buffer staging;
         VkDeviceSize used = 0;
-        std::vector<VkBufferImageCopy> copies;
+        struct Upload {
+            VkDeviceSize offset;
+            uint32_t x, y, w, h;
+        };
+        std::vector<Upload> uploads;
+        // Canvas areas this frame changes; only these are copied to the screen.
+        std::vector<VkRect2D> damage;
+        bool full_damage = false;
+        VkDescriptorSet set = VK_NULL_HANDLE;  // unpack shader: staging + canvas
+        VkBuffer set_buffer = VK_NULL_HANDLE;
+        VkImageView set_view = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         bool recording = false;
         bool has_gpu_work = false;  // canvas writes recorded directly (PyroWave)
         Compositor *owner = nullptr;
-        // Returns a pointer to w*h*4 bytes of RGBX staging for a rect at (x,y).
-        // Row pitch is w*4. Returns nullptr if allocation fails.
-        uint8_t *alloc_rgbx(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+        // Returns a pointer to w*h*3 bytes of packed RGB888 staging for a rect at
+        // (x,y), rows w*3 bytes. The GPU expands it into the canvas at submit.
+        // Returns nullptr if allocation fails.
+        uint8_t *alloc_rgb(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+        // Records a canvas area written by GPU work recorded into cmd.
+        void add_damage(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+            damage.push_back({{int32_t(x), int32_t(y)}, {w, h}});
+        }
     };
 
     bool init(VkContext *ctx, uint32_t width, uint32_t height);
@@ -80,12 +101,34 @@ public:
 
 private:
     bool create_canvas(uint32_t w, uint32_t h);
+    bool create_unpack_pipeline();
+    void record_uploads(Slot &s);
     bool begin_cmd(Slot &s);
     void record_present_blit(VkCommandBuffer cmd, const TargetImage &t);
+    void record_present_damage(VkCommandBuffer cmd, const TargetImage &t, const std::vector<VkRect2D> &rects);
+    static constexpr size_t kMaxPresentRects = 64;
 
     VkContext *ctx_ = nullptr;
     Image canvas_;
     bool canvas_cleared_ = false;
+    // Unpack (RGB888 -> canvas) compute pipeline.
+    VkDescriptorSetLayout unpack_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout unpack_layout_ = VK_NULL_HANDLE;
+    VkPipeline unpack_pipeline_ = VK_NULL_HANDLE;
+    VkDescriptorPool unpack_pool_ = VK_NULL_HANDLE;
+    // Damage history for presenting only what changed since a swapchain image
+    // last showed the canvas. Guarded by present_mu_.
+    struct FrameDamage {
+        uint64_t frame;
+        bool full;
+        std::vector<VkRect2D> rects;
+    };
+    std::mutex present_mu_;
+    uint64_t frame_ = 0;
+    std::vector<FrameDamage> history_;  // oldest first, at most kHistory
+    uint64_t target_generation_ = 0;
+    std::vector<uint64_t> image_frame_;  // per target image: frame it last showed (0 = unknown)
+    static constexpr size_t kHistory = 8;
     Image scratch_;  // COPY bounce image (source and destination may overlap)
     bool scratch_ready_ = false;
     VkCommandPool pool_ = VK_NULL_HANDLE;

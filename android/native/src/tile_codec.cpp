@@ -47,6 +47,32 @@ static void rgb_to_rgbx_row(const uint8_t *src, uint8_t *dst, uint32_t w) {
     }
 }
 
+bool decode_tile_rgb(uint8_t encoding, uint8_t format, const uint8_t *src, size_t src_len, uint32_t w, uint32_t h,
+                     uint32_t raw_len, uint8_t *dst) {
+    if (format != INKW_FMT_RGB888) return false;
+    if (size_t(w) * h * 3 != raw_len) return false;
+    switch (encoding) {
+    case INKW_ENC_RAW:
+        if (src_len != raw_len) return false;
+        std::memcpy(dst, src, raw_len);
+        return true;
+#if INKWIRE_WITH_LZ4
+    case INKW_ENC_LZ4:
+        return LZ4_decompress_safe(reinterpret_cast<const char *>(src), reinterpret_cast<char *>(dst), int(src_len),
+                                   int(raw_len)) == int(raw_len);
+#endif
+#if INKWIRE_WITH_ZSTD
+    case INKW_ENC_ZSTD: {
+        thread_local ZSTD_DCtx *ctx = ZSTD_createDCtx();
+        size_t r = ZSTD_decompressDCtx(ctx, dst, raw_len, src, src_len);
+        return !ZSTD_isError(r) && r == raw_len;
+    }
+#endif
+    default:
+        return false;
+    }
+}
+
 bool decode_tile_rgbx(uint8_t encoding, uint8_t format, const uint8_t *src, size_t src_len, uint32_t w,
                       uint32_t h, uint32_t raw_len, uint8_t *dst, size_t dst_stride) {
     if (format != INKW_FMT_RGB888) return false;
