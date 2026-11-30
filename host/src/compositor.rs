@@ -82,6 +82,7 @@ fn remove(kind: Kind, name: &str) {
     let r = match kind {
         Kind::Sway => sway::run(&format!("output {name} unplug")),
         Kind::Hyprland => {
+            hypr::return_tablet_apps();
             hypr::forget_rules();
             hypr::request(&format!("output remove {name}")).and_then(hypr::ok)
         }
@@ -293,6 +294,103 @@ mod hypr {
 
     pub fn forget_rules() {
         REAPPLY.lock().unwrap().clear();
+        *TABLET.lock().unwrap() = None;
+        MOVED.lock().unwrap().clear();
+    }
+
+    // Drawing apps (Krita, Clip Studio Paint by default; `tablet_apps` in
+    // host.conf) go to the tablet monitor's workspace while it exists: ones
+    // already open when it appears, and new windows as they open.
+    static TABLET: Mutex<Option<String>> = Mutex::new(None);
+    /// Windows moved to the tablet: (address, workspace they came from).
+    static MOVED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+    fn addr_of(a: &str) -> String {
+        if a.starts_with("0x") { a.to_string() } else { format!("0x{a}") }
+    }
+
+    /// A workspace as Hyprland's move takes it: its id for numbered ones,
+    /// `name:` for named ones.
+    fn ws_ref(name: &str) -> String {
+        if name.parse::<i64>().is_ok() || name.starts_with("name:") { name.to_string() } else { format!("name:{name}") }
+    }
+
+    fn dispatch_move(ws: &str, addr: &str) -> Result<()> {
+        // Hyprland 0.55+ (Lua): `dispatch` evaluates hl.dispatch(<arg>).
+        // Older versions take the classic dispatcher syntax.
+        let lua = format!("hl.dsp.window.move({{ workspace = {}, follow = false, window = {} }})", lua_str(ws), lua_str(&format!("address:{addr}")));
+        request(&format!("dispatch {lua}")).and_then(ok).or_else(|e| {
+            log::debug!("Lua dispatch failed ({e:#}); trying the classic dispatcher");
+            request(&format!("dispatch movetoworkspacesilent {ws},address:{addr}")).and_then(ok)
+        })
+    }
+
+    /// Before the tablet monitor goes: put moved windows back where they came
+    /// from (else they'd follow its workspace to a monitor showing another one).
+    pub fn return_tablet_apps() {
+        let moved = std::mem::take(&mut *MOVED.lock().unwrap());
+        let Some(mon) = TABLET.lock().unwrap().clone() else { return };
+        let Some(mid) = monitor_id(&mon) else { return };
+        let clients: serde_json::Value = match request("j/clients").map(|s| serde_json::from_str(&s)) {
+            Ok(Ok(v)) => v,
+            _ => return,
+        };
+        for (addr, origin) in moved {
+            let on_tablet = clients.as_array().into_iter().flatten().any(|c| c["address"] == addr.as_str() && c["monitor"].as_i64() == Some(mid));
+            if !on_tablet {
+                continue;
+            }
+            match dispatch_move(&ws_ref(&origin), &addr) {
+                Ok(()) => info!("moved {addr} back to workspace {origin}"),
+                Err(e) => warn!("could not move {addr} back: {e:#}"),
+            }
+        }
+    }
+
+    fn is_tablet_app(class: &str) -> bool {
+        let c = class.to_lowercase();
+        crate::settings::tablet_apps().iter().any(|a| c.contains(a.as_str()))
+    }
+
+    fn move_to_tablet(address: &str, class: &str, origin: &str) {
+        let Some(mon) = TABLET.lock().unwrap().clone() else { return };
+        let ws = monitors().ok().and_then(|m| m.into_iter().find(|m| m["name"] == mon.as_str())).and_then(|m| m["activeWorkspace"]["id"].as_i64());
+        let Some(ws) = ws else { return };
+        let addr = addr_of(address);
+        // Each window once (the open-window event and the initial sweep can
+        // both see it). Hyprland reuses addresses, so closewindow forgets them.
+        {
+            let mut m = MOVED.lock().unwrap();
+            if m.iter().any(|(a, _)| *a == addr) {
+                return;
+            }
+            m.push((addr.clone(), origin.to_string()));
+        }
+        match dispatch_move(&ws.to_string(), &addr) {
+            Ok(()) => info!("moved {class} to the tablet (workspace {ws})"),
+            Err(e) => warn!("could not move {class} to the tablet: {e:#}"),
+        }
+    }
+
+    fn adopt_tablet_apps(monitor: &str) {
+        *TABLET.lock().unwrap() = Some(monitor.to_string());
+        if crate::settings::tablet_apps().is_empty() {
+            return;
+        }
+        let clients: serde_json::Value = match request("j/clients").map(|s| serde_json::from_str(&s)) {
+            Ok(Ok(v)) => v,
+            _ => return,
+        };
+        for c in clients.as_array().into_iter().flatten() {
+            let (Some(addr), Some(class)) = (c["address"].as_str(), c["class"].as_str()) else { continue };
+            if is_tablet_app(class) && c["monitor"].as_i64() != monitor_id(monitor) {
+                move_to_tablet(addr, class, c["workspace"]["name"].as_str().unwrap_or("1"));
+            }
+        }
+    }
+
+    fn monitor_id(name: &str) -> Option<i64> {
+        monitors().ok()?.into_iter().find(|m| m["name"] == name)?["id"].as_i64()
     }
 
     fn watch_reloads() {
@@ -306,6 +404,18 @@ mod hypr {
                 Ok(s) => {
                     for line in std::io::BufReader::new(s).lines() {
                         let Ok(line) = line else { break };
+                        if let Some(rest) = line.strip_prefix("openwindow>>") {
+                            // ADDRESS,WORKSPACE,CLASS,TITLE
+                            let mut f = rest.splitn(4, ',');
+                            let (addr, ws, class) = (f.next().unwrap_or(""), f.next().unwrap_or("1"), f.next().unwrap_or(""));
+                            if is_tablet_app(class) {
+                                move_to_tablet(addr, class, ws);
+                            }
+                        }
+                        if let Some(addr) = line.strip_prefix("closewindow>>") {
+                            let a = addr_of(addr.trim());
+                            MOVED.lock().unwrap().retain(|(m, _)| *m != a);
+                        }
                         if line.starts_with("configreloaded>>") {
                             let cmds = REAPPLY.lock().unwrap().clone();
                             if !cmds.is_empty() {
@@ -359,6 +469,7 @@ mod hypr {
                 if let Some(m) = monitors()?.into_iter().find(|m| m["name"] == name.as_str())
                     && m["width"] == spec.width && m["height"] == spec.height {
                         info!("virtual output {name} {}x{}@{:.2}Hz at {},{} (scale {})", spec.width, spec.height, m["refreshRate"].as_f64().unwrap_or(0.0), m["x"], m["y"], spec.scale);
+                        adopt_tablet_apps(&name);
                         return Ok(());
                     }
                 std::thread::sleep(Duration::from_millis(50));

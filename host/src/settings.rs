@@ -45,6 +45,16 @@ pub fn set_aoa_paired(serials: &[String]) {
     set("aoa_paired", &serials.join(","));
 }
 
+/// Window classes (case-insensitive substrings) moved to the tablet's
+/// workspace while the tablet monitor exists. `tablet_apps = none` turns it off.
+pub fn tablet_apps() -> Vec<String> {
+    match get("tablet_apps") {
+        Some(v) if v.trim() == "none" => vec![],
+        Some(v) => v.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect(),
+        None => vec!["krita".into(), "clipstudio".into()],
+    }
+}
+
 /// "Prefer quality" (true) or "prefer responsiveness" (false), if saved.
 pub fn prefer_quality() -> Option<bool> {
     match get("prefer")?.as_str() {

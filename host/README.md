@@ -79,7 +79,10 @@ its **position** comes from your own rule if you have one (e.g.
 `hl.monitor({ output = "INKWIRE-1", position = "auto-center-down" })` in
 `hyprland.lua`), else `--position`, else Hyprland's `auto`. You can also give it
 workspaces (`hl.workspace_rule({ workspace = "9", monitor = "INKWIRE-1" })`).
-Rules the host sets are applied again after every config reload. The pen, touch and
+Rules the host sets are applied again after every config reload. While the tablet monitor exists, Krita and
+Clip Studio Paint windows are moved to its workspace, both ones already open
+and new ones (set `tablet_apps = krita, clipstudio, ...` in
+`~/.config/inkwire/host.conf` to change the list, or `tablet_apps = none`). The pen, touch and
 pointer devices are mapped to it automatically.
 
 ### Touch

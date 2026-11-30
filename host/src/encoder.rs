@@ -154,6 +154,15 @@ impl Encoder {
             };
             if let Some((src, dx, dy)) = hit {
                 self.apply_copy(src, dx, dy);
+                // Everything under the destination must be re-checked against
+                // the new frame (e.g. a static overlay the copy covered).
+                let t = self.tile;
+                let (x, y) = ((src.x as i32 + dx) as u32, (src.y as i32 + dy) as u32);
+                for r in y / t..(y + src.h).div_ceil(t).min(self.rows) {
+                    for c in x / t..(x + src.w).div_ceil(t).min(self.cols) {
+                        candidate[(r * self.cols + c) as usize] = true;
+                    }
+                }
                 stats.copied_px = (src.w * src.h) as usize;
                 copy = Some(Update::Copy { src, dx, dy });
             }
@@ -537,7 +546,7 @@ impl Encoder {
 
     /// Check a shift tile by tile: the destination is the part of `r` the
     /// shifted content still covers. Returns the source rect to copy if at
-    /// least 80% of the destination's whole tiles match the shifted shadow exactly.
+    /// least 80% of the tiles that changed match the shifted shadow exactly.
     fn verify_shift(&self, frame: &Frame, r: Rect, dx: i32, dy: i32) -> Option<Rect> {
         let (rx0, ry0, rx1, ry1) = (r.x as i32, r.y as i32, (r.x + r.w) as i32, (r.y + r.h) as i32);
         // Destination = r intersected with (r + d).
@@ -555,25 +564,69 @@ impl Encoder {
             return None;
         }
         let span = ((tc1 - tc0) * t) as usize;
-        let (matched, total) = (tr0..tr1)
+        let ncols = (tc1 - tc0) as usize;
+        // Per tile: does it match the shifted picture, and is it unchanged in
+        // place (static UI around a panned canvas, which mustn't count)?
+        let rows: Vec<(Vec<bool>, Vec<bool>)> = (tr0..tr1)
             .into_par_iter()
             .map(|tr| {
                 let mut line = vec![0u8; span * 3];
-                let mut ok = vec![true; (tc1 - tc0) as usize];
+                let mut moved = vec![true; ncols];
+                let mut same = vec![true; ncols];
+                let tb = t as usize * 3;
                 for y in tr * t..(tr + 1) * t {
                     Self::frame_rgb(frame, (tc0 * t) as u32, y as u32, span, &mut line);
                     let old = &shadow[(y - dy) as usize * stride + ((tc0 * t - dx) as usize) * 3..][..line.len()];
-                    let tb = t as usize * 3;
-                    for (k, good) in ok.iter_mut().enumerate().filter(|(_, o)| **o) {
-                        *good = line[k * tb..(k + 1) * tb] == old[k * tb..(k + 1) * tb];
+                    let here = &shadow[y as usize * stride + (tc0 * t) as usize * 3..][..line.len()];
+                    for k in 0..ncols {
+                        let seg = k * tb..(k + 1) * tb;
+                        moved[k] = moved[k] && line[seg.clone()] == old[seg.clone()];
+                        same[k] = same[k] && line[seg.clone()] == here[seg];
                     }
                 }
-                (ok.iter().filter(|o| **o).count(), ok.len())
+                (moved, same)
             })
-            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-        // Mostly-matching only: a partial match still leaves most of the area
-        // to encode, and the search isn't free.
-        (matched * 5 >= total * 4).then(|| Rect { x: (x0 - dx) as u32, y: (y0 - dy) as u32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
+            .collect();
+        let (mut hit, mut changed) = (0usize, 0usize);
+        let (mut c0, mut r0, mut c1, mut r1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        // A changed tile whose source isn't all moving content (e.g. the
+        // strip a pan reveals, whose source is the static UI next to the
+        // canvas) can't match; leave it out of the ratio.
+        let source_moves = |c: i32, r: i32| {
+            let (sx0, sy0) = (c * t - dx, r * t - dy);
+            for sr in sy0.div_euclid(t)..=(sy0 + t - 1).div_euclid(t) {
+                for sc in sx0.div_euclid(t)..=(sx0 + t - 1).div_euclid(t) {
+                    if sr < tr0 || sr >= tr1 || sc < tc0 || sc >= tc1 || rows[(sr - tr0) as usize].1[(sc - tc0) as usize] {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+        for (ri, (moved, same)) in rows.iter().enumerate() {
+            for k in 0..ncols {
+                if same[k] {
+                    continue;
+                }
+                let (c, r) = (tc0 + k as i32, tr0 + ri as i32);
+                if !moved[k] && !source_moves(c, r) {
+                    continue;
+                }
+                changed += 1;
+                if moved[k] {
+                    hit += 1;
+                    (c0, r0, c1, r1) = (c0.min(c), r0.min(r), c1.max(c + 1), r1.max(r + 1));
+                }
+            }
+        }
+        // Most of what changed must be the shifted picture; a partial match
+        // still leaves most of the area to encode, and the search isn't free.
+        if changed == 0 || hit * 5 < changed * 4 {
+            log::debug!("pan ({dx},{dy}) rejected: {hit} of {changed} changed tiles match");
+            return None;
+        }
+        // Copy only the block the matching tiles span (not the static UI around it).
+        Some(Rect { x: (c0 * t - dx) as u32, y: (r0 * t - dy) as u32, w: ((c1 - c0) * t) as u32, h: ((r1 - r0) * t) as u32 })
     }
 
     /// Apply a COPY to the shadow and move the lossy marks with it.
@@ -749,11 +802,16 @@ mod tests {
 
     #[test]
     fn pan_is_sent_as_copy_and_stays_exact() {
-        let (w, h) = (1024u32, 768u32);
-        // A "canvas" (x 128..896, y 64..704) of detailed content in a static UI.
-        let canvas = Rect { x: 128, y: 64, w: 768, h: 640 };
+        // A "canvas" of detailed content in a detailed static UI.
+        pan_case(1024, 768, Rect { x: 128, y: 64, w: 768, h: 640 }, 37, -21);
+        // Smaller canvas: the revealed strip is a bigger share of what changed.
+        pan_case(1024, 768, Rect { x: 192, y: 128, w: 640, h: 512 }, 19, 11);
+    }
+
+    fn pan_case(w: u32, h: u32, canvas: Rect, sx: i32, sy: i32) {
         let draw = |ox: i32, oy: i32| {
-            let mut img = vec![40u8; (w * h * 4) as usize];
+            // Static, detailed "UI" around the canvas (like Krita's dockers).
+            let mut img: Vec<u8> = (0..w * h * 4).map(|i| noise(i / 4 % w + 5000, i / 4 / w) | 1).collect();
             for y in canvas.y..canvas.y + canvas.h {
                 for x in canvas.x..canvas.x + canvas.w {
                     let (cx, cy) = ((x as i32 - ox) as u32, (y as i32 - oy) as u32);
@@ -768,11 +826,11 @@ mod tests {
         let a = draw(0, 0);
         let (u, _, _) = enc.encode(&frame(&a, w, h, vec![]), usize::MAX);
         apply(&mut fb, w, &u);
-        // Pan the canvas by (37, -21).
-        let b = draw(37, -21);
-        let (u, _, st) = enc.encode(&frame(&b, w, h, vec![canvas]), usize::MAX);
+        let b = draw(sx, sy);
+        // The compositor damages the whole window, UI included.
+        let (u, _, st) = enc.encode(&frame(&b, w, h, vec![Rect { x: 0, y: 0, w, h }]), usize::MAX);
         match &u[0] {
-            Update::Copy { dx, dy, .. } => assert_eq!((*dx, *dy), (37, -21)),
+            Update::Copy { dx, dy, .. } => assert_eq!((*dx, *dy), (sx, sy)),
             _ => panic!("expected a COPY first"),
         }
         assert!(st.copied_px > 400 * 400, "copied {}", st.copied_px);
