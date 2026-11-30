@@ -294,12 +294,14 @@ mod hypr {
     pub fn forget_rules() {
         REAPPLY.lock().unwrap().clear();
         *TABLET.lock().unwrap() = None;
+        MOVED.lock().unwrap().clear();
     }
 
     // Drawing apps (Krita, Clip Studio Paint by default; `tablet_apps` in
     // host.conf) go to the tablet monitor's workspace while it exists: ones
     // already open when it appears, and new windows as they open.
     static TABLET: Mutex<Option<String>> = Mutex::new(None);
+    static MOVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     fn is_tablet_app(class: &str) -> bool {
         let c = class.to_lowercase();
@@ -311,7 +313,22 @@ mod hypr {
         let ws = monitors().ok().and_then(|m| m.into_iter().find(|m| m["name"] == mon.as_str())).and_then(|m| m["activeWorkspace"]["id"].as_i64());
         let Some(ws) = ws else { return };
         let addr = if address.starts_with("0x") { address.to_string() } else { format!("0x{address}") };
-        match request(&format!("dispatch movetoworkspacesilent {ws},address:{addr}")).and_then(ok) {
+        // Each window once (the open-window event and the initial sweep can both see it).
+        {
+            let mut m = MOVED.lock().unwrap();
+            if m.contains(&addr) {
+                return;
+            }
+            m.push(addr.clone());
+        }
+        // Hyprland 0.55+ (Lua): `dispatch` evaluates hl.dispatch(<arg>).
+        // Older versions take the classic dispatcher syntax.
+        let lua = format!("hl.dsp.window.move({{ workspace = \"{ws}\", follow = false, window = \"address:{addr}\" }})");
+        let r = request(&format!("dispatch {lua}")).and_then(ok).or_else(|e| {
+            log::debug!("Lua dispatch failed ({e:#}); trying the classic dispatcher");
+            request(&format!("dispatch movetoworkspacesilent {ws},address:{addr}")).and_then(ok)
+        });
+        match r {
             Ok(()) => info!("moved {class} to the tablet (workspace {ws})"),
             Err(e) => warn!("could not move {class} to the tablet: {e:#}"),
         }
