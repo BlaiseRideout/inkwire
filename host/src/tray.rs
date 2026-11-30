@@ -14,6 +14,7 @@ struct Tray {
     ctl: Arc<Control>,
     status: crate::session::Status,
     idle: bool,
+    monitor: bool,
     autostart: bool,
     prefer_quality: bool,
     stats: Vec<String>,
@@ -63,15 +64,19 @@ impl ksni::Tray for Tray {
             }
             .into(),
         ];
-        if !self.status.detail.is_empty() && self.status.connected {
-            items.push(
-                StandardItem {
-                    label: self.status.detail.clone(),
-                    enabled: false,
-                    ..Default::default()
+        if self.status.connected {
+            for line in [&self.status.link, &self.status.detail] {
+                if !line.is_empty() {
+                    items.push(
+                        StandardItem {
+                            label: line.clone(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
                 }
-                .into(),
-            );
+            }
         }
         if self.status.connected && !self.stats.is_empty() {
             items.push(
@@ -98,7 +103,7 @@ impl ksni::Tray for Tray {
             let serial = c.serial.clone();
             items.push(
                 StandardItem {
-                    label: format!("Use {} over USB (accessory mode)", c.name),
+                    label: format!("Use {} over USB", c.name),
                     activate: Box::new(move |t: &mut Self| t.ctl.pair_aoa(&serial)),
                     ..Default::default()
                 }
@@ -115,13 +120,16 @@ impl ksni::Tray for Tray {
                 }
                 .into(),
             );
-        } else {
+        } else if self.status.connected || self.monitor {
+            // Only while there is a session (connected, or the monitor is
+            // kept while reconnecting). While just waiting for the tablet
+            // there is nothing to end.
             items.push(
                 SubMenu {
                     label: "End session…".into(),
                     submenu: vec![
                         StandardItem {
-                            label: "Yes, end the session and remove the monitor".into(),
+                            label: "Yes, end and remove monitor".into(),
                             activate: Box::new(|t: &mut Self| {
                                 t.ctl.end.store(true, Ordering::SeqCst)
                             }),
@@ -136,6 +144,14 @@ impl ksni::Tray for Tray {
         }
         items.push(MenuItem::Separator);
         items.push(
+            StandardItem {
+                label: "When the link is busy:".into(),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
             RadioGroup {
                 selected: self.prefer_quality as usize,
                 select: Box::new(|t: &mut Self, i| {
@@ -144,11 +160,11 @@ impl ksni::Tray for Tray {
                 }),
                 options: vec![
                     RadioItem {
-                        label: "Prefer responsiveness (keep refresh, compress when busy)".into(),
+                        label: "Responsiveness: keep refresh".into(),
                         ..Default::default()
                     },
                     RadioItem {
-                        label: "Prefer quality (drop to 60 Hz before compressing)".into(),
+                        label: "Quality: drop to 60 Hz".into(),
                         ..Default::default()
                     },
                 ],
@@ -197,7 +213,7 @@ impl Tray {
     fn summary(&self) -> String {
         let s = &self.status;
         if s.connected {
-            format!("Connected to {} over {}", s.device, s.link)
+            format!("Connected to {}", s.device)
         } else if self.idle {
             "Session ended".into()
         } else if !s.detail.is_empty() {
@@ -216,6 +232,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
         ctl: ctl.clone(),
         status: Default::default(),
         idle: false,
+        monitor: false,
         autostart: crate::autostart::is_enabled(),
         prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst),
         stats: Vec::new(),
@@ -230,6 +247,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
             loop {
                 let status = ctl.status.lock().unwrap().clone();
                 let idle = ctl.idle.load(Ordering::SeqCst);
+                let monitor = ctl.monitor.load(Ordering::SeqCst);
                 let autostart = crate::autostart::is_enabled();
                 let prefer_quality = ctl.prefer_quality.load(Ordering::SeqCst);
                 let stats = ctl.stats.lock().unwrap().clone();
@@ -238,6 +256,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
                     .update(|t| {
                         t.status = status;
                         t.idle = idle;
+                        t.monitor = monitor;
                         t.autostart = autostart;
                         t.prefer_quality = prefer_quality;
                         t.stats = stats;

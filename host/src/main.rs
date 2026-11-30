@@ -250,13 +250,11 @@ fn main() -> Result<()> {
                 session_id = new_session_id();
             } else {
                 ctl.set_status(|s| {
-                    s.detail = format!(
-                        "Reconnecting… (monitor kept {} s more)",
-                        (t - Instant::now()).as_secs()
-                    )
+                    s.detail = format!("Reconnecting… ({} s left)", (t - Instant::now()).as_secs())
                 });
             }
         }
+        ctl.monitor.store(desk.is_some(), Ordering::SeqCst);
         if ctl.end.swap(false, Ordering::SeqCst) && desk.is_some() {
             // Ended from the tray while disconnected.
             desk = None;
@@ -381,6 +379,7 @@ fn main() -> Result<()> {
         if !upgrading && grace_until.is_some() && desk.is_none() {
             grace_until = None;
         }
+        ctl.monitor.store(desk.is_some(), Ordering::SeqCst);
         if a.once && !upgrading {
             break;
         }

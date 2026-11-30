@@ -119,8 +119,9 @@ aoa|adb|tcp` limits it to one (plus Wi-Fi as the fallback).
 ## Disconnects, sleep and ending a session
 
 - **Tray icon** (StatusNotifierItem: Waybar's `tray` module, KDE, GNOME with
-  AppIndicator). It shows the link and offers *End session…* and
-  *Quit Inkwire…*, each behind a confirmation submenu. `--no-tray` disables it.
+  AppIndicator). It shows the link and offers *End session…* (only
+  while there is a session: connected, or the monitor is kept while
+  reconnecting) and *Quit Inkwire…*, each behind a confirmation submenu. `--no-tray` disables it.
 - **Unplugging / dropping Wi-Fi.** Either side drops a link after 3 s without
   data (pings go every second). The host keeps the virtual monitor and windows
   for 30 s and reconnects over whatever link is left (USB first, then the

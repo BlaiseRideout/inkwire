@@ -66,6 +66,9 @@ pub struct Control {
     pub idle: AtomicBool,
     /// Start a new session (from the tray) after one was ended.
     pub connect: AtomicBool,
+    /// The virtual monitor exists (connected, or kept while reconnecting),
+    /// so there is a session the tray can end.
+    pub monitor: AtomicBool,
     /// "Prefer quality" preset (PROTOCOL.md 4.7): step the refresh down
     /// before compressing. Otherwise "prefer responsiveness".
     pub prefer_quality: AtomicBool,
@@ -1002,9 +1005,11 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
     let _ = send(w, msg::HOST_STATS, 0, &hs.encode());
 
     let ms = |us: u64| us as f64 / 1000.0;
+    // Short lines: tray menus don't wrap or show tooltips, so each line has
+    // to fit on its own (the log joins them with " | ").
     let mut lines = vec![
         format!(
-            "Frame rate: {:.0} fps sent{} (streaming at {:.0} Hz)",
+            "{:.0} fps sent{} at {:.0} Hz",
             acc.frames as f64 / secs,
             dev.as_ref()
                 .filter(|d| d.frames_presented > 0)
@@ -1014,42 +1019,43 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
         ),
         if present.n > 0 {
             format!(
-                "Latency: capture to screen {:.1} ms avg, {:.1} ms max",
+                "Capture to screen {:.1} ms (max {:.0})",
                 ms(present.mean_us()),
                 ms(present.max_us)
             )
         } else {
-            "Latency: capture to screen n/a (tablet doesn't report presents)".into()
+            "Capture to screen n/a".into()
         },
+        format!("Encode + send {:.1} ms", ms(acc.queued_us / n)),
+    ];
+    if let Some(d) = dev.as_ref() {
+        lines.push(format!(
+            "Tablet decode {:.1} ms",
+            ms(d.mean_decode_us as u64)
+        ));
+    }
+    lines.extend([
         format!(
-            "Encode + send: {:.1} ms avg{}",
-            ms(acc.queued_us / n),
-            dev.as_ref()
-                .map(|d| format!(", tablet decode {:.1} ms", ms(d.mean_decode_us as u64)))
-                .unwrap_or_default()
-        ),
-        format!(
-            "Compression: {} of {} frames PyroWave ({:.0}%), {} panned/scrolled losslessly, {} tiles waiting for lossless",
+            "PyroWave {} of {} frames ({:.0}%)",
             acc.pyro,
             acc.frames,
-            acc.pyro as f64 * 100.0 / n as f64,
-            acc.copies,
-            cx.lossy
+            acc.pyro as f64 * 100.0 / n as f64
         ),
-        format!("Bitrate: {:.1} Mbit/s", tx_bps / 1e6),
+        format!("Lossless pans {}", acc.copies),
+        format!("Tiles to refine {}", cx.lossy),
         format!(
-            "Link: {} {:.0} Mbit/s, {:.0}% used{}",
-            cx.link,
-            link_bps / 1e6,
-            tx_bps * 100.0 / link_bps.max(1.0),
-            clock
-                .map(|c| format!(", RTT {:.1} ms", ms(c.0)))
-                .unwrap_or_default()
+            "Sending {:.1} Mbit/s ({:.0}%)",
+            tx_bps / 1e6,
+            tx_bps * 100.0 / link_bps.max(1.0)
         ),
-    ];
+        format!("{} {:.0} Mbit/s", cx.link, link_bps / 1e6),
+    ]);
+    if let Some(c) = clock {
+        lines.push(format!("Round trip {:.1} ms", ms(c.0)));
+    }
     if input.n > 0 {
         lines.push(format!(
-            "Input: tablet to desktop {:.1} ms avg, {:.1} ms max",
+            "Pen to desktop {:.1} ms (max {:.0})",
             ms(input.mean_us()),
             ms(input.max_us)
         ));
