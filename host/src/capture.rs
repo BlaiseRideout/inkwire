@@ -118,6 +118,9 @@ struct ExtSessionState {
 #[derive(Default)]
 struct FrameState {
     damage: Vec<Rect>,
+    /// `damage` lists exactly the changed tiles (GPU change detection): an
+    /// empty list means nothing changed, not "unknown".
+    exact_damage: bool,
     ready: bool,
     failed: Option<String>,
     constraints_changed: bool,
@@ -544,6 +547,7 @@ impl Capturer {
     pub fn take_frame(&mut self) -> Frame<'_> {
         let time_us = crate::proto::now_us();
         let mut damage = std::mem::take(&mut self.state.frame.damage);
+        let exact = std::mem::take(&mut self.state.frame.exact_damage);
         // The other buffer (shown last time) is about to be written again.
         if let Some(ShmBuffer {
             mem: Mem::Dma(bo), ..
@@ -560,7 +564,7 @@ impl Capturer {
             debug!("early capture request failed: {e:#}");
         }
         let b = &self.buffers[self.shown];
-        if self.first || damage.is_empty() {
+        if self.first || (damage.is_empty() && !exact) {
             damage = vec![Rect {
                 x: 0,
                 y: 0,
@@ -695,9 +699,28 @@ impl Capturer {
             Mem::Shm(m) => (m.as_ptr(), m.len(), b.stride),
             Mem::Vk(i) => {
                 let i = *i;
-                let vk = self.vk.as_ref().unwrap();
-                match vk.read(i) {
-                    Ok(()) => {
+                let vk = self.vk.as_mut().unwrap();
+                match vk.read_changed(i) {
+                    Ok(changed) => {
+                        if let Some(changed) = changed {
+                            // The GPU compared the pixels: exactly these tiles
+                            // changed (and only they were copied to `data`).
+                            let t = crate::gpucapture::DIFF_TILE;
+                            let cols = vk.diff_cols() as usize;
+                            let f = &mut self.state.frame;
+                            f.damage = changed
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| **c)
+                                .map(|(k, _)| Rect {
+                                    x: (k % cols) as u32 * t,
+                                    y: (k / cols) as u32 * t,
+                                    w: t,
+                                    h: t,
+                                })
+                                .collect();
+                            f.exact_damage = true;
+                        }
                         let d = vk.data(i);
                         (d.as_ptr(), d.len(), vk.width * 4)
                     }
