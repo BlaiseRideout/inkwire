@@ -5,6 +5,7 @@ pub mod compositor;
 pub mod encoder;
 pub mod gbm;
 pub mod gestures;
+pub mod gpucapture;
 pub mod input;
 pub mod proto;
 pub mod pyrowave;

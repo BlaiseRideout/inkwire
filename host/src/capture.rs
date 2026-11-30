@@ -69,6 +69,8 @@ struct OutputInfo {
 enum Mem {
     Shm(MmapMut),
     Dma(Box<crate::gbm::Bo>),
+    /// Exported Vulkan image `i` of `Capturer::vk`, read back with a GPU copy.
+    Vk(usize),
 }
 
 struct ShmBuffer {
@@ -146,6 +148,9 @@ pub struct Capturer {
     gbm: Option<Box<crate::gbm::Device>>,
     /// dma-buf capture failed once: stay on shared memory.
     dma_failed: bool,
+    /// Vulkan-allocated dma-bufs and their readback (preferred over GBM map,
+    /// which NVIDIA doesn't support for tiled buffers).
+    vk: Option<crate::gpucapture::GpuCapture>,
     /// The shown buffer's pixels: (pointer, length, stride).
     mapped: (*const u8, usize, u32),
     map_us: u64,
@@ -258,6 +263,7 @@ impl Capturer {
             dmabuf: globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh2, 3..=4, ()).ok(),
             gbm: None,
             dma_failed: false,
+            vk: None,
             mapped: (std::ptr::NonNull::dangling().as_ptr(), 0, 0),
             map_us: 0,
             map_n: 0,
@@ -321,6 +327,14 @@ impl Capturer {
         {
             return Ok(());
         }
+        if format == fourcc::XRGB8888
+            && std::env::var("INKWIRE_CAPTURE").unwrap_or_default() != "gbm"
+        {
+            match crate::gpucapture::GpuCapture::new(width, height, &mods, 2) {
+                Ok(vk) => return self.use_vk(vk),
+                Err(e) => info!("Vulkan dma-buf capture unavailable ({e:#}); trying GBM"),
+            }
+        }
         if self.gbm.is_none() {
             self.gbm = Some(Box::new(crate::gbm::Device::open(dev)?));
         }
@@ -375,6 +389,51 @@ impl Capturer {
                 _ => 0,
             }
         );
+        (self.fill, self.shown) = (0, 0);
+        self.first = true;
+        Ok(())
+    }
+
+    /// Hand the Vulkan images to the compositor as dma-bufs.
+    fn use_vk(&mut self, vk: crate::gpucapture::GpuCapture) -> Result<()> {
+        for b in self.buffers.drain(..) {
+            b.buffer.destroy();
+        }
+        let dmabuf = self.dmabuf.as_ref().unwrap();
+        let (w, h) = (vk.width, vk.height);
+        for (i, b) in vk.buffers.iter().enumerate() {
+            let params = dmabuf.create_params(&self.qh, ());
+            params.add(
+                b.fd.as_fd(),
+                0,
+                b.offset,
+                b.stride,
+                (b.modifier >> 32) as u32,
+                b.modifier as u32,
+            );
+            let buffer = params.create_immed(
+                w as i32,
+                h as i32,
+                crate::gpucapture::DRM_XRGB8888,
+                zwp_linux_buffer_params_v1::Flags::empty(),
+                &self.qh,
+                (),
+            );
+            params.destroy();
+            self.buffers.push(ShmBuffer {
+                buffer,
+                mem: Mem::Vk(i),
+                width: w,
+                height: h,
+                stride: w * 4,
+                format: wl_shm::Format::Xrgb8888,
+            });
+        }
+        info!(
+            "capture buffers 2x {w}x{h} dma-buf (Vulkan) modifier {:#x}",
+            vk.buffers[0].modifier
+        );
+        self.vk = Some(vk);
         (self.fill, self.shown) = (0, 0);
         self.first = true;
         Ok(())
@@ -596,6 +655,21 @@ impl Capturer {
         let b = &mut self.buffers[self.shown];
         self.mapped = match &mut b.mem {
             Mem::Shm(m) => (m.as_ptr(), m.len(), b.stride),
+            Mem::Vk(i) => {
+                let i = *i;
+                let vk = self.vk.as_ref().unwrap();
+                match vk.read(i) {
+                    Ok(()) => {
+                        let d = vk.data(i);
+                        (d.as_ptr(), d.len(), vk.width * 4)
+                    }
+                    Err(e) => {
+                        warn!("reading the dma-buf back failed ({e:#}); using shared memory");
+                        self.fallback_shm()?;
+                        return Ok(Step::Retry);
+                    }
+                }
+            }
             Mem::Dma(bo) => match bo.map() {
                 Ok((d, st)) => (d.as_ptr(), d.len(), st),
                 Err(e) => {
@@ -623,7 +697,7 @@ impl Capturer {
         matches!(
             self.buffers.first(),
             Some(ShmBuffer {
-                mem: Mem::Dma(_),
+                mem: Mem::Dma(_) | Mem::Vk(_),
                 ..
             })
         )
@@ -640,6 +714,7 @@ impl Capturer {
         for b in self.buffers.drain(..) {
             b.buffer.destroy();
         }
+        self.vk = None;
         self.alloc_buffer(w, h, w * 4, format)
     }
 

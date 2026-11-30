@@ -485,7 +485,12 @@ mod hypr {
                 continue;
             };
             if is_tablet_app(class) && c["monitor"].as_i64() != monitor_id(monitor) {
-                move_to_tablet(addr, class, c["workspace"]["name"].as_str().unwrap_or("1"));
+                // By id: workspace names aren't unique (configs often rename several to the same icon).
+                let origin = c["workspace"]["id"]
+                    .as_i64()
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "1".into());
+                move_to_tablet(addr, class, &origin);
             }
         }
     }
@@ -514,7 +519,24 @@ mod hypr {
                                 f.next().unwrap_or(""),
                             );
                             if is_tablet_app(class) {
-                                move_to_tablet(addr, class, ws);
+                                // The event names the workspace; record its id (names repeat).
+                                let a = format!("0x{}", addr.trim_start_matches("0x"));
+                                let id =
+                                    request("j/clients")
+                                        .ok()
+                                        .and_then(|r| {
+                                            serde_json::from_str::<serde_json::Value>(&r).ok()
+                                        })
+                                        .and_then(|v| {
+                                            v.as_array()?
+                                                .iter()
+                                                .find(|c| c["address"] == a.as_str())?["workspace"]
+                                                ["id"]
+                                                .as_i64()
+                                        });
+                                let origin =
+                                    id.map(|i| i.to_string()).unwrap_or_else(|| ws.to_string());
+                                move_to_tablet(addr, class, &origin);
                             }
                         }
                         if let Some(addr) = line.strip_prefix("closewindow>>") {
