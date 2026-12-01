@@ -160,6 +160,13 @@ struct Api {
     encoder_encode_cpu:
         unsafe extern "C" fn(Handle, *const CpuBuffer, *const RateControl) -> PwResult,
     encoder_compute_num_packets: unsafe extern "C" fn(Handle, usize, *mut usize) -> PwResult,
+    encoder_get_mapped_raw_bitstream: unsafe extern "C" fn(
+        Handle,
+        *mut *const c_void,
+        *mut usize,
+        *mut *const c_void,
+        *mut usize,
+    ) -> PwResult,
     encoder_packetize: unsafe extern "C" fn(
         Handle,
         *mut Packet,
@@ -231,6 +238,7 @@ impl Device {
                 encoder_create: sym!("pyrowave_encoder_create"),
                 encoder_encode_cpu: sym!("pyrowave_encoder_encode_cpu"),
                 encoder_compute_num_packets: sym!("pyrowave_encoder_compute_num_packets"),
+                encoder_get_mapped_raw_bitstream: sym!("pyrowave_encoder_get_mapped_raw_bitstream"),
                 encoder_packetize: sym!("pyrowave_encoder_packetize"),
                 encoder_destroy: sym!("pyrowave_encoder_destroy"),
                 decoder_create: sym!("pyrowave_decoder_create"),
@@ -510,7 +518,7 @@ impl EncoderCache {
         if r != 0 {
             bail!("pyrowave_encoder_encode_gpu_scaled failed ({r})");
         }
-        self.packetize(enc, max_bytes)
+        self.packetize(enc)
     }
 
     /// Encode `planes` into at most `max_bytes`. Returns packets (each a byte slice into one Vec).
@@ -525,11 +533,11 @@ impl EncoderCache {
         if r != 0 {
             bail!("pyrowave_encoder_encode_cpu failed ({r})");
         }
-        self.packetize(enc, max_bytes)
+        self.packetize(enc)
     }
 
     /// Packets of the frame `enc` just encoded.
-    fn packetize(&mut self, enc: Handle, max_bytes: usize) -> Result<Vec<Vec<u8>>> {
+    fn packetize(&mut self, enc: Handle) -> Result<Vec<Vec<u8>>> {
         let api = self.device.api.clone();
         unsafe {
             let mut n = 0usize;
@@ -538,8 +546,26 @@ impl EncoderCache {
                 bail!("pyrowave_encoder_compute_num_packets failed ({r})");
             }
             self.packets.resize(n, Packet::default());
-            self.bitstream
-                .resize(max_bytes.max(PACKET_BOUNDARY) + n * 64 + 4096, 0);
+            let mut raw = std::ptr::null();
+            let mut raw_len = 0;
+            let mut metadata = std::ptr::null();
+            let mut metadata_len = 0;
+            let r = (api.encoder_get_mapped_raw_bitstream)(
+                enc,
+                &mut raw,
+                &mut raw_len,
+                &mut metadata,
+                &mut metadata_len,
+            );
+            if r != 0 {
+                bail!("pyrowave_encoder_get_mapped_raw_bitstream failed ({r})");
+            }
+            // Packetization copies the encoded blocks and prepends one 8-byte
+            // sequence header. The bitrate target is not a bound on those blocks.
+            let capacity = raw_len
+                .checked_add(8)
+                .context("PyroWave packet buffer size overflow")?;
+            self.bitstream.resize(capacity, 0);
             let mut out_n = 0usize;
             let r = (api.encoder_packetize)(
                 enc,
@@ -552,12 +578,27 @@ impl EncoderCache {
             if r != 0 {
                 bail!("pyrowave_encoder_packetize failed ({r})");
             }
-            Ok(self.packets[..out_n]
-                .iter()
-                .map(|p| self.bitstream[p.offset..p.offset + p.size].to_vec())
-                .collect())
+            collect_packets(&self.packets, out_n, &self.bitstream)
         }
     }
+}
+
+fn collect_packets(packets: &[Packet], count: usize, bitstream: &[u8]) -> Result<Vec<Vec<u8>>> {
+    packets
+        .get(..count)
+        .context("PyroWave returned too many packets")?
+        .iter()
+        .map(|packet| {
+            let end = packet
+                .offset
+                .checked_add(packet.size)
+                .context("PyroWave packet range overflow")?;
+            Ok(bitstream
+                .get(packet.offset..end)
+                .context("PyroWave packet exceeds output buffer")?
+                .to_vec())
+        })
+        .collect()
 }
 
 /// Decoder (used by the test client).
@@ -726,6 +767,45 @@ fn q(v: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_packet_metadata_returns_an_error() {
+        let packets = [Packet { offset: 2, size: 3 }];
+        assert!(collect_packets(&packets, 1, &[0; 4]).is_err());
+        assert!(collect_packets(&packets, 2, &[0; 5]).is_err());
+        let overflow = [Packet {
+            offset: usize::MAX,
+            size: 1,
+        }];
+        assert!(collect_packets(&overflow, 1, &[0; 5]).is_err());
+        assert_eq!(
+            collect_packets(&packets, 1, &[1, 2, 3, 4, 5]).unwrap(),
+            vec![vec![3, 4, 5]]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan and a PyroWave shared library"]
+    fn packetizes_high_entropy_frame_at_usb_budget() -> Result<()> {
+        let library = std::env::var("INKWIRE_PYROWAVE_TEST_LIB").ok();
+        let mut encoder = EncoderCache::new(Device::open(library.as_deref())?);
+        let mut planes = Planes::new(2200, 1440, CHROMA_444);
+        let mut state = 1u32;
+        for sample in planes
+            .y
+            .iter_mut()
+            .chain(&mut planes.cb)
+            .chain(&mut planes.cr)
+        {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *sample = state as u8;
+        }
+        let packets = encoder.encode(&mut planes, 345 * 1024)?;
+        assert!(!packets.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn colour_roundtrip_444() {
         let w = 4;
