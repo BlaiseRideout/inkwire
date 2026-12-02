@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+const ICON_SIZES: [i32; 4] = [22, 32, 44, 64];
+
 struct Tray {
     ctl: Arc<Control>,
     status: crate::session::Status,
@@ -35,10 +37,7 @@ impl ksni::Tray for Tray {
     // dimmed while no tablet is connected.
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         let alpha = if self.status.connected { 1.0 } else { 0.55 };
-        [22, 32, 44, 64]
-            .into_iter()
-            .map(|px| glyph(px, alpha))
-            .collect()
+        ICON_SIZES.into_iter().map(|px| glyph(px, alpha)).collect()
     }
     // Always Active: Passive tells hosts the item may be hidden, and Noctalia
     // (hide_passive) and Waybar (show-passive-items = false) hide it by
@@ -275,7 +274,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
 /// Draw the tray glyph at `px` x `px`: a landscape tablet outline with a pen
 /// crossing its lower right corner. 4x4 supersampled for anti-aliasing.
 fn glyph(px: i32, alpha: f32) -> ksni::Icon {
-    // Shapes in a 0..1 unit square.
+    // Artwork coordinates are relative to the center of the tablet.
     fn rounded_rect_dist(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
         let qx = (x - cx).abs() - (hw - r);
         let qy = (y - cy).abs() - (hh - r);
@@ -289,14 +288,27 @@ fn glyph(px: i32, alpha: f32) -> ksni::Icon {
         ((px - t * dx).powi(2) + (py - t * dy).powi(2)).sqrt()
     }
     let stroke = 0.075_f32.max(1.6 / px as f32);
+    let (tablet_half_width, tablet_half_height) = (0.38, 0.29);
+    let (tablet_stroke, pen_radius) = (stroke / 2.0, stroke * 0.85);
+    let pen_a: (f32, f32) = (0.51, -0.36);
+    let pen_b: (f32, f32) = (0.08, 0.18);
+
+    // Center the combined painted bounds, including the stroke and pen caps.
+    let tablet_right = tablet_half_width + tablet_stroke;
+    let tablet_bottom = tablet_half_height + tablet_stroke;
+    let left = (-tablet_right).min(pen_a.0.min(pen_b.0) - pen_radius);
+    let right = tablet_right.max(pen_a.0.max(pen_b.0) + pen_radius);
+    let top = (-tablet_bottom).min(pen_a.1.min(pen_b.1) - pen_radius);
+    let bottom = tablet_bottom.max(pen_a.1.max(pen_b.1) + pen_radius);
+    let center_x = (left + right) / 2.0;
+    let center_y = (top + bottom) / 2.0;
+
     let inside = |x: f32, y: f32| -> bool {
         // Tablet outline, with a gap where the pen crosses it.
-        let d = rounded_rect_dist(x, y, 0.44, 0.48, 0.38, 0.29, 0.08);
-        let pen_a = (0.95, 0.12);
-        let pen_b = (0.52, 0.66);
+        let d = rounded_rect_dist(x, y, 0.0, 0.0, tablet_half_width, tablet_half_height, 0.08);
         let pen = segment_dist(x, y, pen_a, pen_b);
         let gap = pen < stroke * 2.2;
-        (d.abs() < stroke / 2.0 && !gap) || pen < stroke * 0.85
+        (d.abs() < tablet_stroke && !gap) || pen < pen_radius
     };
     let n = 4;
     let mut data = Vec::with_capacity((px * px * 4) as usize);
@@ -307,7 +319,7 @@ fn glyph(px: i32, alpha: f32) -> ksni::Icon {
                 for si in 0..n {
                     let x = (i as f32 + (si as f32 + 0.5) / n as f32) / px as f32;
                     let y = (j as f32 + (sj as f32 + 0.5) / n as f32) / px as f32;
-                    hits += inside(x, y) as u32;
+                    hits += inside(x - 0.5 + center_x, y - 0.5 + center_y) as u32;
                 }
             }
             let a = (hits as f32 / (n * n) as f32 * alpha * 255.0).round() as u8;
@@ -330,5 +342,25 @@ mod tests {
         let alphas: Vec<u8> = icon.data.chunks(4).map(|p| p[0]).collect();
         assert!(alphas.contains(&255));
         assert!(alphas.iter().filter(|&&a| a == 0).count() > 22 * 22 / 2);
+    }
+
+    #[test]
+    fn glyph_has_balanced_margins_at_every_tray_size() {
+        for size in super::ICON_SIZES {
+            let icon = super::glyph(size, 1.0);
+            let (mut left, mut right, mut top, mut bottom) = (size, 0, size, 0);
+            for (i, pixel) in icon.data.chunks_exact(4).enumerate() {
+                if pixel[0] != 0 {
+                    let (x, y) = (i as i32 % size, i as i32 / size);
+                    left = left.min(x);
+                    right = right.max(x);
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                }
+            }
+            // Supersampling can round the visible edge to an adjacent pixel.
+            assert!((left - (size - 1 - right)).abs() <= 1, "size {size}");
+            assert!((top - (size - 1 - bottom)).abs() <= 1, "size {size}");
+        }
     }
 }
