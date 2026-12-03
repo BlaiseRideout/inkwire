@@ -16,6 +16,13 @@ virtual input devices. Works on **Hyprland** and **Sway** (wlroots).
 Needs Rust (`cargo`) and `adb` (android-tools). `--prefix DIR` installs
 somewhere else.
 
+**Updating:** run `./install.sh` again. If `inkwire-host` is already running,
+it switches to the new binary by itself (same PID, same options, tray and
+"Session ended" state kept): at once if no tablet session is active, otherwise
+when the session ends, so an update never cuts off a session. Until then the
+tray shows "Update installed: applies when this session ends". (The installer
+sends it `SIGUSR1`, which you can also do yourself.)
+
 **Launch at login** can also be switched from the tray menu or with
 `inkwire-host --autostart on|off`. It writes `~/.config/autostart/inkwire.desktop`
 (run by KDE, GNOME, and Hyprland/Sway configs that run `dex -a`, uwsm or

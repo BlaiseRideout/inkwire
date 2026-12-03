@@ -57,10 +57,11 @@ pub fn is_enabled() -> bool {
 }
 
 fn exe() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_string))
-        .filter(|p| !p.ends_with(" (deleted)"))
+    // The path as of startup, so it stays right after an install replaced
+    // the binary of a running host.
+    crate::restart::exe_path()
+        .to_str()
+        .map(str::to_string)
         .unwrap_or_else(|| "inkwire-host".into())
 }
 

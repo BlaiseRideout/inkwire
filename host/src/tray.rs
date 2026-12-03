@@ -21,6 +21,8 @@ struct Tray {
     prefer_quality: bool,
     stats: Vec<String>,
     usb_candidates: Vec<crate::aoa::Candidate>,
+    /// A new version was installed; it takes over when the session ends.
+    update_pending: bool,
 }
 
 impl ksni::Tray for Tray {
@@ -93,6 +95,16 @@ impl ksni::Tray for Tray {
                             .into()
                         })
                         .collect(),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if self.update_pending {
+            items.push(
+                StandardItem {
+                    label: "Update installed: applies when this session ends".into(),
+                    enabled: false,
                     ..Default::default()
                 }
                 .into(),
@@ -236,6 +248,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
         prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst),
         stats: Vec::new(),
         usb_candidates: Vec::new(),
+        update_pending: false,
     }
     .assume_sni_available(true)
     .spawn()
@@ -251,6 +264,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
                 let prefer_quality = ctl.prefer_quality.load(Ordering::SeqCst);
                 let stats = ctl.stats.lock().unwrap().clone();
                 let usb_candidates = ctl.aoa_candidates.lock().unwrap().clone();
+                let update_pending = crate::restart::requested();
                 if handle
                     .update(|t| {
                         t.status = status;
@@ -260,6 +274,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
                         t.prefer_quality = prefer_quality;
                         t.stats = stats;
                         t.usb_candidates = usb_candidates;
+                        t.update_pending = update_pending;
                     })
                     .is_none()
                 {
