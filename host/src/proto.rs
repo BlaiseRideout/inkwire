@@ -337,8 +337,15 @@ pub mod preset {
 /// Prefer quality never steps below this (or the panel's lowest rate, if higher).
 pub const QUALITY_MIN_REFRESH_MHZ: u32 = 60_000;
 
-pub fn encode_preferences(preset: u8) -> Vec<u8> {
-    vec![preset, 0, 0, 0]
+/// `PREFERENCES.flags` bits (host to device only; PROTOCOL.md 4.7).
+pub mod pref_flags {
+    /// The panel may follow `SET_REFRESH` to a lower rate, when the switch
+    /// is seamless.
+    pub const PANEL_FOLLOWS: u8 = 1;
+}
+
+pub fn encode_preferences(preset: u8, flags: u8) -> Vec<u8> {
+    vec![preset, flags, 0, 0]
 }
 
 pub fn encode_set_refresh(refresh_mhz: u32) -> Vec<u8> {

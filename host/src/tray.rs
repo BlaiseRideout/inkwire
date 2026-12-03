@@ -19,6 +19,7 @@ struct Tray {
     monitor: bool,
     autostart: bool,
     prefer_quality: bool,
+    step_down: crate::rate::StepDown,
     stats: Vec<String>,
     usb_candidates: Vec<crate::aoa::Candidate>,
 }
@@ -163,10 +164,45 @@ impl ksni::Tray for Tray {
                         ..Default::default()
                     },
                     RadioItem {
-                        label: "Quality: drop to 60 Hz".into(),
+                        label: "Quality: lower the frame rate".into(),
                         ..Default::default()
                     },
                 ],
+            }
+            .into(),
+        );
+        // How quality lowers the frame rate (only used under quality).
+        let q = self.prefer_quality;
+        items.push(
+            SubMenu {
+                label: "Lower the frame rate by…".into(),
+                enabled: q,
+                submenu: vec![
+                    RadioGroup {
+                        selected: self.step_down.to_u8() as usize,
+                        select: Box::new(|t: &mut Self, i| {
+                            let m = crate::rate::StepDown::from_u8(i as u8);
+                            t.step_down = m;
+                            t.ctl.set_step_down(m);
+                        }),
+                        options: vec![
+                            RadioItem {
+                                label: "Sending 60 fps (uneven on a 90 Hz panel)".into(),
+                                ..Default::default()
+                            },
+                            RadioItem {
+                                label: "Sending half rate, evenly (45 fps on 90 Hz)".into(),
+                                ..Default::default()
+                            },
+                            RadioItem {
+                                label: "Switching the panel to 60 Hz (experimental)".into(),
+                                ..Default::default()
+                            },
+                        ],
+                    }
+                    .into(),
+                ],
+                ..Default::default()
             }
             .into(),
         );
@@ -234,6 +270,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
         monitor: false,
         autostart: crate::autostart::is_enabled(),
         prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst),
+        step_down: ctl.step_down(),
         stats: Vec::new(),
         usb_candidates: Vec::new(),
     }
@@ -249,6 +286,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
                 let monitor = ctl.monitor.load(Ordering::SeqCst);
                 let autostart = crate::autostart::is_enabled();
                 let prefer_quality = ctl.prefer_quality.load(Ordering::SeqCst);
+                let step_down = ctl.step_down();
                 let stats = ctl.stats.lock().unwrap().clone();
                 let usb_candidates = ctl.aoa_candidates.lock().unwrap().clone();
                 if handle
@@ -258,6 +296,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
                         t.monitor = monitor;
                         t.autostart = autostart;
                         t.prefer_quality = prefer_quality;
+                        t.step_down = step_down;
                         t.stats = stats;
                         t.usb_candidates = usb_candidates;
                     })

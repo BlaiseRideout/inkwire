@@ -3,6 +3,8 @@ package io.github.blaiserideout.inkwire
 /** Constants mirrored from protocol/inkwire_proto.h (PROTOCOL.md v0.1). */
 object Proto {
     const val DEFAULT_PORT = 47820
+    /** PREFERENCES flags bit (host to device): the panel may follow SET_REFRESH down if seamless. */
+    const val PREF_PANEL_FOLLOWS = 1
     const val AOA_MANUFACTURER = "Inkwire"
     const val AOA_MODEL = "InkwireDesktop"
     const val MDNS_SERVICE = "_inkwire._tcp"

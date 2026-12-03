@@ -506,9 +506,12 @@ static void test_lifecycle(VkContext &ctx) {
         info.panel_height = 64;
         info.preset = 1;
         uint32_t asked = 0;
-        std::atomic<int> got_preset{-1};
+        std::atomic<int> got_preset{-1}, got_flags{-1};
         SessionCallbacks cb;
-        cb.on_preset = [&](uint8_t v) { got_preset = v; };
+        cb.on_preset = [&](uint8_t v, uint8_t f) {
+            got_flags = f;
+            got_preset = v;
+        };
         Session *sp = nullptr;
         cb.on_refresh = [&](uint32_t mhz) {
             asked = mhz;
@@ -532,10 +535,10 @@ static void test_lifecycle(VkContext &ctx) {
         session.set_preset(0);
         CHECK(host.expect(0x000A, p));
         CHECK(p[0] == 0);
-        uint8_t pref[4] = {1, 0, 0, 0};  // host-side tray toggle
+        uint8_t pref[4] = {1, 1, 0, 0};  // host-side tray toggle, panel may follow
         host.w.send(0x000A, pref, 4);
         for (int i = 0; i < 100 && got_preset != 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        CHECK(got_preset == 1);
+        CHECK(got_preset == 1 && got_flags == 1);
         session.set_display_modes({60000, 90000});  // user picked 60 Hz in Android settings
         CHECK(host.expect(0x000B, p));
         CHECK(p.size() == 12 && p[0] == 2);

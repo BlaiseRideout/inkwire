@@ -63,6 +63,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var info: DeviceProbe.Info
     private var ui = Ui.WAITING
     private var reportedPanelMhz = 0
+    /** Host's step-down mode "panel": the panel may follow SET_REFRESH down, if seamless. */
+    private var panelFollowsHost = false
+    /** Rate the host streams at (SET_REFRESH), 0 = native. */
+    private var hostStreamMhz = 0
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("inkwire", Context.MODE_PRIVATE) }
 
@@ -149,7 +153,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 info.refreshMhz.joinToString("/") { "${it / 1000}" } + " Hz" +
                 (if (bridge.hasPyroWave) " · PyroWave" else " · lossless only")
         })
-        qualityToggle = toggle("Prefer quality: drop to 60 Hz before compressing", KEY_QUALITY, false) {
+        qualityToggle = toggle("Prefer quality: lower the frame rate before compressing", KEY_QUALITY, false) {
             if (!applyingHostPreset) bridge.setPreset(if (it) 1 else 0)
         }
         settings.addView(qualityToggle)
@@ -421,22 +425,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         input.streamWidth = width
         input.streamHeight = height
         reportedPanelMhz = 0
+        hostStreamMhz = 0
+        applyFrameRate()
         reportPanelRate()
         if (ui != Ui.MENU) setUi(Ui.CONNECTED)
     }
 
     /**
-     * SET_REFRESH only tells us the rate the host now streams at. The tablet never changes its
-     * display mode for the host: the host adapts to the panel, not the other way round.
+     * SET_REFRESH tells us the rate the host now streams at. Normally the panel stays at its
+     * rate and the host adapts to it; only under the host's step-down mode "panel" does the
+     * panel follow, and only when Android can switch it seamlessly (see [applyFrameRate]).
      */
-    private fun onRefresh(refreshMhz: Int) {
-        android.util.Log.i("inkwire", "host streams at ${refreshMhz / 1000f} Hz; panel stays at ${currentDisplay().refreshRate} Hz")
+    private fun onRefresh(refreshMhz: Int) = runOnUiThread {
+        hostStreamMhz = refreshMhz
+        applyFrameRate()
+        android.util.Log.i("inkwire", "host streams at ${refreshMhz / 1000f} Hz; panel at ${currentDisplay().refreshRate} Hz")
     }
 
-    private fun onPreset(preset: Int) = runOnUiThread {
+    private fun onPreset(preset: Int, flags: Int) = runOnUiThread {
         applyingHostPreset = true
         qualityToggle.isChecked = preset == 1
         applyingHostPreset = false
+        val follows = (flags and Proto.PREF_PANEL_FOLLOWS) != 0
+        if (follows != panelFollowsHost) {
+            panelFollowsHost = follows
+            applyFrameRate()
+        }
     }
 
     private fun currentDisplay() =
@@ -481,19 +495,47 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             Proto.END_HOST_SUSPEND -> setUi(Ui.HOST_ASLEEP)
             else -> setUi(Ui.ENDED, message)
         }
+        if (hostStreamMhz != 0) {
+            hostStreamMhz = 0
+            applyFrameRate()
+        }
     }
 
     /**
      * Votes for the native rate (the highest the user's display setting allows) so adaptive
-     * panels don't idle lower while we stream. It never asks for more than the user's setting
-     * and never follows the host.
+     * panels don't idle lower while we stream. It never asks for more than the user's setting.
+     * The one exception: under the host's step-down mode "panel", while the host streams at a
+     * lower rate the panel can switch to without blanking, vote for that rate (seamless only).
      */
     private fun applyFrameRate() {
-        val hz = (info.refreshMhz.firstOrNull() ?: 0) / 1000f
-        if (Build.VERSION.SDK_INT >= 30 && hz > 0f) {
-            val s = surfaceView.holder.surface
-            if (s.isValid) s.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        val native = info.refreshMhz.firstOrNull() ?: 0
+        if (Build.VERSION.SDK_INT < 30 || native <= 0) return
+        val s = surfaceView.holder.surface
+        if (!s.isValid) return
+        val follow = hostStreamMhz
+        if (panelFollowsHost && follow in 1 until native - 500) {
+            if (Build.VERSION.SDK_INT >= 31 && canSwitchSeamlessly(follow / 1000f)) {
+                android.util.Log.i("inkwire", "panel follows the host to ${follow / 1000f} Hz (seamless)")
+                s.setFrameRate(follow / 1000f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+                return
+            }
+            android.util.Log.i("inkwire", "panel can't switch to ${follow / 1000f} Hz seamlessly; staying at native")
         }
+        if (Build.VERSION.SDK_INT >= 31) {
+            s.setFrameRate(native / 1000f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+        } else {
+            s.setFrameRate(native / 1000f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        }
+    }
+
+    /** The current display mode can switch to [hz] without blanking (or already runs at it). */
+    @android.annotation.TargetApi(31)
+    private fun canSwitchSeamlessly(hz: Float): Boolean {
+        val mode = currentDisplay().mode
+        if (kotlin.math.abs(mode.refreshRate - hz) < 0.5f) return true
+        return mode.alternativeRefreshRates.any { kotlin.math.abs(it - hz) < 0.5f }
     }
 
     companion object {

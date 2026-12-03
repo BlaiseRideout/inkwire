@@ -283,7 +283,16 @@ rate), capped by the host's `--refresh` limit and lowered by prefer quality
 | Off | Type | Field |
 |---|---|---|
 | 0 | u8 | `preset` — 0 = prefer responsiveness, 1 = prefer quality |
-| 1 | u8[3] | reserved, 0 |
+| 1 | u8 | `flags` (host to device; the device sends 0 and the host ignores it) |
+| 2 | u8[2] | reserved, 0 |
+
+`flags` bit 0, `PANEL_FOLLOWS`: the panel may follow `SET_REFRESH` to a
+lower rate while the host streams below native, but only if the device can
+switch its display mode without blanking (Android:
+`Display.Mode.getAlternativeRefreshRates()` lists the rate, and the vote uses
+`CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS`). Otherwise, and whenever the bit is
+clear, the panel stays at its rate. The device reports the panel's actual
+rate in `STATS` as usual.
 
 - **Prefer responsiveness** (default): stay at the highest refresh; when a
   frame doesn't fit the per-frame budget, compress it (PyroWave) and refine
@@ -296,6 +305,20 @@ rate), capped by the host's `--refresh` limit and lowered by prefer quality
   never below 60 Hz (or the panel's lowest rate, if that is above 60 Hz).
   Only at that floor does the host compress. It steps back up when frames
   would fit at the higher rate again.
+
+  How it steps down is a host setting:
+  - *pace60* (default): as above. 60 fps on a 90 Hz panel lands on an uneven
+    2-1 vsync cadence.
+  - *half*: the only lower rate is exactly half the native rate (45 Hz on
+    90 Hz), which `SET_REFRESH` may announce although the panel doesn't offer
+    it. The host requests each capture so it lands on every other vsync of
+    its virtual monitor, so frames are evenly spaced.
+  - *panel* (experimental): as pace60, but the host sets `PANEL_FOLLOWS`, so
+    the panel switches to the lower rate when it can do so seamlessly. Once
+    `STATS` shows the panel there, the host's virtual monitor follows too
+    (unless the host setting `panel_switch_monitor = off`), and both return
+    to native when the host steps back up. A panel that can't switch
+    seamlessly stays at native and the host paces as in pace60.
 
 The device sends it right after `HELLO_DEVICE` and whenever the user changes
 it on the tablet; the host sends it after `CONFIGURE` and whenever the user
