@@ -520,6 +520,10 @@ pub fn run(
     let mut rc = crate::rate::RateCtl::new(&dev.refresh_mhz, refresh_mhz, Instant::now());
     let mut target_mhz = refresh_mhz;
     let mut cur_mhz = refresh_mhz;
+    // The virtual monitor always runs at the tablet's native rate, so apps
+    // on it see and draw every input sample at full rate; prefer quality only
+    // lowers how often we capture and send (`cur_mhz`).
+    let mut vout_mhz = refresh_mhz;
     // The tablet's refresh options and its panel's actual rate (from STATS).
     // The tablet never changes its panel for us: we follow it.
     let mut modes = dev.refresh_mhz.clone();
@@ -770,7 +774,18 @@ pub fn run(
             why = "tablet's refresh setting";
         }
         if let Some(new) = want {
-            switch_refresh(&writer, d, &mut cur_mhz, new, why);
+            switch_refresh(&writer, &mut cur_mhz, new, why);
+        }
+        if target_mhz.abs_diff(vout_mhz) >= 500 {
+            info!(
+                "virtual monitor {:.0} → {:.0} Hz (tablet's native rate)",
+                vout_mhz as f64 / 1000.0,
+                target_mhz as f64 / 1000.0
+            );
+            if let Err(e) = d.vout.set_refresh(target_mhz) {
+                warn!("could not change the virtual monitor's refresh: {e:#}");
+            }
+            vout_mhz = target_mhz;
         }
         let bps = shared.link_bps.load(Ordering::SeqCst);
         budget = budget_at(bps, cur_mhz);
@@ -801,10 +816,11 @@ pub fn run(
         if shared.want_full.swap(false, Ordering::SeqCst) {
             d.enc.force_full = true;
         }
-        // Pacing below the compositor's rate, in case the virtual monitor's
-        // mode couldn't be changed (e.g. prefer quality at 60 into a 90 Hz panel).
+        // Sending below the monitor's rate (prefer quality at 60 from a 90 Hz
+        // monitor): pace captures. Skipped compositor frames aren't lost: the
+        // next capture's damage covers everything since the last one.
         let interval = Duration::from_micros(1_000_000_000 / cur_mhz.max(1) as u64);
-        if cur_mhz < refresh_mhz.max(target_mhz) && last_frame.elapsed() < interval.mul_f64(0.9) {
+        if cur_mhz + 500 < vout_mhz && last_frame.elapsed() < interval.mul_f64(0.9) {
             std::thread::sleep(interval.mul_f64(0.9) - last_frame.elapsed());
         }
         // The compositor sends nothing once the screen stops changing, so lossy
@@ -872,7 +888,6 @@ pub fn run(
         }) {
             switch_refresh(
                 &writer,
-                d,
                 &mut cur_mhz,
                 new,
                 "prefer quality: lossless doesn't fit",
@@ -927,9 +942,11 @@ fn target_refresh(modes: &[u32], max_mhz: u32) -> u32 {
     }
 }
 
-/// Change the rate we stream at. SET_REFRESH only tells the tablet (which
-/// keeps its panel mode); the virtual monitor follows so we capture at it.
-fn switch_refresh(writer: &Writer, d: &mut Desk, cur: &mut u32, new: u32, why: &str) {
+/// Change the rate we send frames at. SET_REFRESH only tells the tablet
+/// (which keeps its panel mode), and the virtual monitor stays at the
+/// tablet's native rate (input and apps run at full rate); only captures
+/// are paced.
+fn switch_refresh(writer: &Writer, cur: &mut u32, new: u32, why: &str) {
     if new == *cur {
         return;
     }
@@ -939,9 +956,6 @@ fn switch_refresh(writer: &Writer, d: &mut Desk, cur: &mut u32, new: u32, why: &
         new as f64 / 1000.0
     );
     let _ = send(writer, msg::SET_REFRESH, 0, &proto::encode_set_refresh(new));
-    if let Err(e) = d.vout.set_refresh(new) {
-        warn!("could not change the virtual monitor's refresh: {e:#}");
-    }
     *cur = new;
 }
 

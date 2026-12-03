@@ -290,7 +290,9 @@ rate), capped by the host's `--refresh` limit and lowered by prefer quality
   to lossless later (§5).
 - **Prefer quality**: when lossless frames don't fit at the current refresh,
   first stream at the next lower rate the panel offers (announced with
-  `SET_REFRESH`; the panel itself stays at its rate),
+  `SET_REFRESH`; the panel itself stays at its rate, and so does the host's
+  virtual monitor: only how often frames are captured and sent drops, so
+  input and the desktop's apps keep running at the native rate),
   never below 60 Hz (or the panel's lowest rate, if that is above 60 Hz).
   Only at that floor does the host compress. It steps back up when frames
   would fit at the higher rate again.
