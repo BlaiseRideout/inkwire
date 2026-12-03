@@ -34,8 +34,19 @@ tablet's port is the bottleneck. So we compress, but differently from h264:
    pumping, and 4:4:4 chroma keeps coloured edges clean.
 4. **Refinement.** Areas sent lossy are re-sent losslessly once they have
    been still for 2 frames, using spare budget, so the screen always
-   converges to bit-exact. With USB + Wi-Fi, refinement can go over the
-   Wi-Fi link (§8 of the protocol) so it never delays fresh frames.
+   converges to bit-exact. With USB + Wi-Fi, refinement goes over the
+   Wi-Fi link first (§8 of the protocol) so it never delays fresh frames.
+
+## Two links at once
+
+With USB and Wi-Fi both up, each does what it is best at (protocol §8):
+USB carries fresh frames, which must arrive whole and on time; Wi-Fi carries
+refinement, which may arrive late at no cost. Input goes over both and is
+injected once, from whichever link delivers it first, so a stalled or pulled
+cable doesn't drop a stroke. If USB goes away, Wi-Fi is promoted to primary
+on the spot, keeping the session and the picture, and USB is taken back
+when it returns. Splitting fresh frames across both links is deliberately
+left out until Wi-Fi jitter on the real tablet has been measured.
 
 ## Latency
 
@@ -82,6 +93,7 @@ Mali), AOA/adb/Wi-Fi transports. See `android/README.md`.
 1. Zero-copy capture: dmabuf from the compositor imported straight into
    PyroWave's Vulkan encoder (`pyrowave_encoder_encode_gpu_scaled`), instead
    of shm + CPU colour conversion.
-2. Wi-Fi aux link for refinement, and Wi-Fi-only mode with mDNS discovery.
+2. Measure Wi-Fi jitter on the MovinkPad; decide on striping fresh frames
+   across USB and Wi-Fi.
 3. Small GTK4 settings window (gestures, pan mode, refresh, link choice).
 4. Measure real glass-to-glass latency on the MovinkPad and tune budgets.

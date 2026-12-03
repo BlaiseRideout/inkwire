@@ -1,5 +1,6 @@
 pub mod aoa;
 pub mod autostart;
+pub mod auxlink;
 pub mod capture;
 pub mod compositor;
 pub mod discovery;

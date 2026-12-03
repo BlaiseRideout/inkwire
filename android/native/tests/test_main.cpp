@@ -140,6 +140,123 @@ static const uint8_t *px(const std::vector<uint8_t> &rgba, uint32_t W, uint32_t 
 }
 
 // ---------- tests ----------
+// Wi-Fi alongside USB (§7, §8): input copies on both links with one sequence,
+// PING/PONG on the aux link, a REFINE that waits for its base frame, and the
+// aux link taking over the session when the primary dies (AUX_PROMOTE).
+static void test_dual_link(VkContext &ctx) {
+    int sv[2], av[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, av) == 0);
+    DeviceInfo info;
+    info.panel_width = 128;
+    info.panel_height = 64;
+    info.refresh_mhz = {90000};
+    info.name = "dual";
+    info.app_version = "0.0";
+    info.input_caps = INKW_INPUT_PEN;
+    info.idle_timeout_ms = 2000;
+    int ended = -1;
+    SessionCallbacks cb;
+    cb.on_ended = [&](int kind, const std::string &) { ended = kind; };
+    Session session(&ctx, info, cb);
+    OffscreenTarget target;
+    CHECK(target.create(&ctx, 128, 64));
+    session.set_target(&target);
+    std::thread client([&] { session.run_primary(sv[0]); });
+    FakeHost host(sv[1]);
+    std::vector<uint8_t> p;
+    CHECK(host.expect(INKW_HELLO_DEVICE, p));
+    host.hello_and_configure(3, 128, 64);
+    CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+    host.send_frame(1, 3, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 50, 50, 50))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+
+    uint8_t token[16] = {9};
+    std::thread aux([&] {
+        if (!session.run_aux(av[0], token)) ::close(av[0]);
+    });
+    FakeHost auxhost(av[1]);
+    CHECK(auxhost.expect(INKW_AUX_HELLO, p));
+    for (int i = 0; i < 100 && !session.aux_connected(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(session.aux_connected());
+
+    // PING on the aux link is answered there.
+    inkw_ping ping{7, 0, 555};
+    auxhost.w.send(INKW_PING, &ping, sizeof(ping));
+    CHECK(auxhost.expect(INKW_PONG, p));
+    inkw_pong pong;
+    std::memcpy(&pong, p.data(), sizeof(pong));
+    CHECK(pong.seq == 7 && pong.host_us == 555);
+
+    // Input goes over both links with the same sequence number in flags.
+    auto read_input = [](FakeHost &h, uint16_t &flags) {
+        inkw_header hd;
+        std::vector<uint8_t> pl;
+        while (h.r.read_exact(&hd, sizeof(hd))) {
+            pl.resize(hd.length);
+            if (!h.r.read_exact(pl.data(), hd.length)) return false;
+            if (hd.type == INKW_PEN) {
+                flags = hd.flags;
+                return true;
+            }
+        }
+        return false;
+    };
+    uint8_t pen[40] = {};
+    for (int i = 0; i < 2; i++) CHECK(session.send(INKW_PEN, pen, sizeof(pen)));
+    uint16_t f1 = 0, f2 = 0, a1 = 0, a2 = 0;
+    CHECK(read_input(host, f1) && read_input(host, f2));
+    CHECK(read_input(auxhost, a1) && read_input(auxhost, a2));
+    CHECK(f1 == a1 && f2 == a2 && uint16_t(f2 - f1) == 1);
+
+    // A REFINE based on frame 2, which hasn't arrived: it waits for frame 2
+    // (which doesn't touch its tile) and is applied with it, not before.
+    {
+        auto t = FakeHost::tile_msg(64, 0, 64, 64, INKW_ENC_LZ4, solid_rgb(64, 64, 1, 2, 3));
+        inkw_refine rf{2, 3};
+        std::vector<uint8_t> m(sizeof(rf));
+        std::memcpy(m.data(), &rf, sizeof(rf));
+        m.insert(m.end(), t.begin(), t.end());
+        auxhost.w.send(INKW_REFINE, m.data(), uint32_t(m.size()));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // > one refresh: aux may self-present
+    CHECK(session.refines_applied() == 0);
+    host.send_frame(2, 3, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 60, 60, 60))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    CHECK(session.refines_applied() == 1);
+
+    // The primary dies; the host promotes the aux link and carries on over it.
+    ::shutdown(sv[1], SHUT_RDWR);
+    auxhost.w.send(INKW_AUX_PROMOTE, nullptr, 0);
+    auxhost.send_frame(3, 3, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 200, 0, 0))});
+    CHECK(auxhost.expect(INKW_FRAME_ACK, p));
+    inkw_frame_ack fa;
+    std::memcpy(&fa, p.data(), sizeof(fa));
+    CHECK(fa.frame_id == 3);
+    CHECK(session.promotions() == 1);
+    CHECK(session.connected());
+    CHECK(ended == -1);
+    std::vector<uint8_t> canvas;
+    CHECK(session.compositor()->read_canvas(canvas));
+    CHECK(px(canvas, 128, 5, 5)[0] == 200);  // frame over the promoted link
+    CHECK(px(canvas, 128, 70, 5)[0] == 1);   // refinement kept
+    // Input now goes once, over the promoted link, sequence continuing.
+    CHECK(session.send(INKW_PEN, pen, sizeof(pen)));
+    uint16_t f3 = 0;
+    CHECK(read_input(auxhost, f3));
+    CHECK(uint16_t(f3 - f2) == 1);
+
+    // Ending: the promoted link closes, the session ends as lost.
+    ::shutdown(av[1], SHUT_RDWR);
+    client.join();
+    aux.join();
+    CHECK(ended == END_LOST);
+    target.destroy();
+    close(sv[0]);
+    close(sv[1]);
+    close(av[1]);
+}
+
 static void test_tile_codec() {
     const uint32_t w = 37, h = 5;  // odd width exercises the scalar tail
     auto rgb = gradient_rgb(w, h);
@@ -693,6 +810,7 @@ int main() {
     test_session(ctx);
     test_lifecycle(ctx);
     test_copy(ctx);
+    test_dual_link(ctx);
 #if INKWIRE_WITH_PYROWAVE
     // PyroWave's own C test crashes on lavapipe (software Vulkan), so the
     // round trip only runs where a real GPU is available: INKWIRE_TEST_PYROWAVE=1.

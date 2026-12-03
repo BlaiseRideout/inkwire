@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -26,7 +27,9 @@ struct DeviceInfo {
     uint32_t max_rx_kbps = 0;
     std::vector<uint32_t> refresh_mhz;
     std::string name, app_version;
-    bool wifi_assist = false;  // accept AUX_OFFER and open the Wi-Fi refine link
+    // Accept AUX_OFFER and open the Wi-Fi link next to USB (PROTOCOL.md §8):
+    // refinement, a copy of the input, and a stand-by that takes over if USB drops.
+    bool wifi_assist = false;
     // End the session if the primary link is silent this long. The host PINGs
     // once a second, so silence means the cable, Wi-Fi or host is gone.
     int idle_timeout_ms = 3000;
@@ -119,9 +122,14 @@ public:
     // Present the current canvas again (e.g. after surface recreation).
     void redraw();
 
-    // Sends an input or device message (payload in wire layout) on the primary link.
+    // Sends an input or device message (payload in wire layout) on the primary
+    // link. Input (TOUCH/PEN/KEY) gets a sequence number and also goes over the
+    // Wi-Fi aux link when there is one, so it arrives by whichever is faster.
     bool send(uint16_t type, const void *payload, uint32_t len);
-    bool connected() const { return writer_ != nullptr; }
+    bool connected() const {
+        std::lock_guard<std::mutex> lock(writer_mu_);
+        return writer_ != nullptr;
+    }
     // The panel is now running at mhz (after SET_REFRESH or any mode change):
     // reported to the host in STATS right away and in later STATS.
     void report_refresh(uint32_t mhz);
@@ -139,8 +147,12 @@ public:
     uint64_t frames_presented() const { return frames_presented_; }
     uint64_t refines_applied() const { return refines_applied_; }
     uint64_t refines_dropped() const { return refines_dropped_; }
-    // Runs an aux link (normally started internally from AUX_OFFER).
-    void run_aux(int fd, const uint8_t token[16]);
+    // Runs an aux link (normally started internally from AUX_OFFER). Returns
+    // true if it was promoted to primary (AUX_PROMOTE): the primary thread then
+    // owns fd and closes it.
+    bool run_aux(int fd, const uint8_t token[16]);
+    uint64_t promotions() const { return promotions_; }
+    bool aux_connected() const { return aux_connected_; }
 
 private:
     struct PendingRefine {
@@ -149,6 +161,17 @@ private:
         std::vector<uint8_t> rgb;
     };
 
+    // How serve() ended: the stream died (maybe recoverable by promoting the
+    // aux link), or the session is over (BYE, protocol error, stop()).
+    enum class Served { LOST, ENDED };
+    Served serve(FdReader &reader);
+    // After the primary died: waits for the host to promote the aux link.
+    // Returns its reader (and sets writer_), or null.
+    std::unique_ptr<FdReader> await_promotion();
+    std::shared_ptr<FdWriter> writer() const {
+        std::lock_guard<std::mutex> lock(writer_mu_);
+        return writer_;
+    }
     bool handshake();
     bool handle_configure(const uint8_t *p, uint32_t len);
     bool read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16_t flags);
@@ -164,7 +187,21 @@ private:
     SessionCallbacks cb_;
     std::unique_ptr<Compositor> compositor_;
     std::unique_ptr<PyroWaveStage> pyrowave_;
-    std::unique_ptr<FdWriter> writer_;
+    mutable std::mutex writer_mu_;
+    std::shared_ptr<FdWriter> writer_;
+    // Wi-Fi aux link (§8): writer for input copies and PONGs, its fd (to close
+    // it when it can't keep up), and the hand-over to the primary thread.
+    std::mutex aux_mu_;
+    std::shared_ptr<FdWriter> aux_writer_;
+    int aux_fd_ = -1;
+    std::condition_variable promote_cv_;
+    std::unique_ptr<FdReader> promoted_reader_;
+    int promoted_fd_ = -1;
+    std::atomic<uint64_t> promotions_{0};
+    // Input sequence (header flags), one counter for both links.
+    std::mutex input_mu_;
+    uint16_t input_seq_ = 0;
+    void drop_aux();
     std::mutex target_mu_;
     PresentTarget *target_ = nullptr;
 
@@ -178,10 +215,17 @@ private:
     uint32_t cells_x_ = 0, cells_y_ = 0;
     std::vector<uint32_t> cell_frame_;
     std::deque<PendingRefine> refines_;
+    // Last frame read from the primary; a REFINE based on a newer frame waits
+    // for it (that frame may still be on its way and overwrite the area).
+    uint32_t last_frame_id_ = 0;
+    bool have_frame_ = false;
     uint64_t last_present_ns_ = 0;
 
     std::atomic<bool> stop_{false};
     int wake_fd_ = -1;  // eventfd signalled by stop()
+    // Wakes only the primary stream's reader: the aux link was promoted while
+    // the primary read was still blocked on a dead cable.
+    int primary_wake_fd_ = -1;
     mutable std::mutex reason_mu_;
     std::string end_reason_;
     void set_end_reason(const std::string &r, int kind);

@@ -24,7 +24,10 @@ wire protocol.
    (MAILBOX when available). Then `FRAME_ACK` goes back with receive, decode and present times.
 
 Refinement tiles arriving on the optional Wi-Fi aux link are decoded on their own thread and
-applied only if the 64 px cells they cover have not changed since (§8).
+applied only if the 64 px cells they cover have not changed since (§8). Input goes over both
+links with one sequence number, and if USB drops the host promotes the Wi-Fi link to primary
+(`AUX_PROMOTE`) without a new handshake. While a session runs on a tablet that allows Wi-Fi, the
+app holds a low-latency Wi-Fi lock so the radio stays out of power save.
 
 ## Build
 

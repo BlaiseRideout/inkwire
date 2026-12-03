@@ -44,6 +44,12 @@ public:
     explicit FdWriter(int fd) : fd_(fd) {}
     bool send(uint16_t type, const void *payload, uint32_t len);
     bool send2(uint16_t type, const void *a, uint32_t alen, const void *b, uint32_t blen);
+    // Same, with the header's flags (input sequence numbers, PROTOCOL.md §7).
+    bool send_flags(uint16_t type, uint16_t flags, const void *payload, uint32_t len);
+    // Never blocks: writes the whole message at once or nothing useful. False
+    // means the message did not go out whole (buffer full or error); the
+    // stream may then hold a partial message and must be closed. Sockets only.
+    bool try_send(uint16_t type, uint16_t flags, const void *payload, uint32_t len);
 
 private:
     bool write_all(const void *p, size_t n);

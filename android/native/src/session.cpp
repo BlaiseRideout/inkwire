@@ -41,6 +41,7 @@ Session::Session(VkContext *ctx, DeviceInfo info, SessionCallbacks cb)
     : ctx_(ctx), info_(std::move(info)), cb_(std::move(cb)) {
     pyrowave_ = PyroWaveStage::create(ctx_);
     wake_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    primary_wake_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     preset_ = info_.preset;
 }
 
@@ -52,13 +53,22 @@ Session::~Session() {
     }
     if (compositor_) compositor_->destroy();
     if (wake_fd_ >= 0) ::close(wake_fd_);
+    if (primary_wake_fd_ >= 0) ::close(primary_wake_fd_);
+}
+
+static void signal_fd(int fd) {
+    if (fd < 0) return;
+    uint64_t one = 1;
+    (void)::write(fd, &one, sizeof(one));
 }
 
 void Session::stop() {
     stop_ = true;
-    if (wake_fd_ >= 0) {
-        uint64_t one = 1;
-        (void)::write(wake_fd_, &one, sizeof(one));
+    signal_fd(wake_fd_);
+    signal_fd(primary_wake_fd_);
+    {
+        std::lock_guard<std::mutex> lock(aux_mu_);
+        promote_cv_.notify_all();
     }
     std::lock_guard<std::mutex> lock(fds_mu_);
     for (int fd : fds_) ::shutdown(fd, SHUT_RDWR);  // sockets; AOA fds use wake_fd_
@@ -139,9 +149,41 @@ void Session::redraw() {
     if (target_) compositor_->redraw(target_);
 }
 
+static bool is_input(uint16_t type) { return type == INKW_TOUCH || type == INKW_PEN || type == INKW_KEY; }
+
 bool Session::send(uint16_t type, const void *payload, uint32_t len) {
-    auto *w = writer_.get();
-    return w && w->send(type, payload, len);
+    if (!is_input(type)) {
+        auto w = writer();
+        return w && w->send(type, payload, len);
+    }
+    // One sequence for both links; the host injects each number once (§7).
+    std::lock_guard<std::mutex> in(input_mu_);
+    uint16_t seq = ++input_seq_;
+    auto w = writer();
+    std::shared_ptr<FdWriter> aw;
+    {
+        std::lock_guard<std::mutex> lock(aux_mu_);
+        aw = aux_writer_;
+    }
+    bool ok = false;
+    // Wi-Fi first: it never blocks, so input still gets through while the
+    // cable is stalled or just unplugged.
+    if (aw && aw != w) {
+        if (aw->try_send(type, seq, payload, len)) {
+            ok = true;
+        } else {
+            MV_LOGW("Wi-Fi link can't keep up with input; closing it");
+            drop_aux();
+        }
+    }
+    if (w && w->send_flags(type, seq, payload, len)) ok = true;
+    return ok;
+}
+
+void Session::drop_aux() {
+    std::lock_guard<std::mutex> lock(aux_mu_);
+    if (aux_fd_ >= 0) ::shutdown(aux_fd_, SHUT_RDWR);
+    aux_writer_.reset();
 }
 
 bool Session::handshake() {
@@ -229,9 +271,14 @@ bool Session::cells_older_or_equal(uint32_t x, uint32_t y, uint32_t w, uint32_t 
 }
 
 void Session::drain_refines(Compositor::Slot *slot) {
+    std::deque<PendingRefine> later;
     while (!refines_.empty()) {
         PendingRefine &r = refines_.front();
-        if (r.config_id == config_id_ && cells_older_or_equal(r.x, r.y, r.w, r.h, r.base_frame_id)) {
+        if (r.config_id == config_id_ && (!have_frame_ || !seq_le(r.base_frame_id, last_frame_id_))) {
+            // Based on a frame we haven't read yet: that frame may still
+            // overwrite this area, so it waits until after it.
+            later.push_back(std::move(r));
+        } else if (r.config_id == config_id_ && cells_older_or_equal(r.x, r.y, r.w, r.h, r.base_frame_id)) {
             uint8_t *dst = slot->alloc_rgb(r.x, r.y, r.w, r.h);
             if (dst) {
                 std::memcpy(dst, r.rgb.data(), r.rgb.size());
@@ -242,6 +289,7 @@ void Session::drain_refines(Compositor::Slot *slot) {
         }
         refines_.pop_front();
     }
+    refines_.swap(later);
 }
 
 bool Session::commit(Compositor::Slot *slot, uint64_t *present_ns) {
@@ -395,6 +443,8 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     // older than the new content and is dropped. Refine uploads run after the
     // frame's own writes, so applying it would overwrite the new pixels.
     for (size_t i = 0; i + 3 < rects.size(); i += 4) mark_cells(rects[i], rects[i + 1], rects[i + 2], rects[i + 3], fb.frame_id);
+    last_frame_id_ = fb.frame_id;
+    have_frame_ = true;
     drain_refines(slot);
     uint64_t decoded_us = now_us();
     uint64_t present_ns = 0;
@@ -576,27 +626,14 @@ static void boost_this_thread() {
 #endif
 }
 
-void Session::run_primary(int fd) {
-    boost_this_thread();
-    {
-        std::lock_guard<std::mutex> lock(fds_mu_);
-        fds_.push_back(fd);
-    }
-    writer_ = std::make_unique<FdWriter>(fd);
-    FdReader reader(fd, 256 * 1024, info_.idle_timeout_ms, wake_fd_);
-    primary_reader_ = &reader;
-    if (!handshake()) {
-        primary_reader_ = nullptr;
-        writer_.reset();
-        return;
-    }
+Session::Served Session::serve(FdReader &reader) {
     std::vector<uint8_t> payload;
     while (!stop_) {
         inkw_header h;
         if (!reader.read_exact(&h, sizeof(h))) break;
         if (h.length > INKW_MAX_PAYLOAD) {
             MV_LOGE("oversized message 0x%x len %u", h.type, h.length);
-            break;
+            return Served::ENDED;
         }
         if (h.type == INKW_FILL) {
             if (!reader.skip(h.length)) break;
@@ -607,13 +644,13 @@ void Session::run_primary(int fd) {
         const uint8_t *p = payload.data();
         switch (h.type) {
         case INKW_HELLO_HOST: {
-            if (h.length < sizeof(inkw_hello_host) || std::memcmp(p, INKW_MAGIC, 4) != 0) goto done;
+            if (h.length < sizeof(inkw_hello_host) || std::memcmp(p, INKW_MAGIC, 4) != 0) return Served::ENDED;
             inkw_hello_host hh;
             std::memcpy(&hh, p, sizeof(hh));
             if (hh.proto_major != INKW_PROTO_MAJOR) {
                 uint32_t reason = INKW_BYE_VERSION;
                 writer_->send(INKW_BYE, &reason, 4);
-                goto done;
+                return Served::ENDED;
             }
             // Trailing fields: string host_name, string host_version, u8[16] session_id.
             std::string name;
@@ -636,7 +673,7 @@ void Session::run_primary(int fd) {
             break;
         }
         case INKW_CONFIGURE:
-            if (!handle_configure(p, h.length)) goto done;
+            if (!handle_configure(p, h.length)) return Served::ENDED;
             break;
         case INKW_PING:
             if (h.length >= sizeof(inkw_ping)) {
@@ -651,7 +688,7 @@ void Session::run_primary(int fd) {
             handle_host_stats(p, h.length);
             break;
         case INKW_FRAME_BEGIN:
-            if (!read_frame(reader, p, h.length, h.flags)) goto done;
+            if (!read_frame(reader, p, h.length, h.flags)) return stop_ ? Served::ENDED : Served::LOST;
             break;
         case INKW_SET_REFRESH:
             handle_set_refresh(p, h.length);
@@ -664,7 +701,7 @@ void Session::run_primary(int fd) {
             }
             break;
         case INKW_AUX_OFFER:
-            if (info_.wifi_assist) start_aux(p, h.length);
+            if (info_.wifi_assist && !aux_connected_) start_aux(p, h.length);
             break;
         case INKW_BYE: {
             std::string msg;
@@ -683,21 +720,83 @@ void Session::run_primary(int fd) {
                 set_end_reason(msg.empty() ? "The computer ended the session"
                                            : "The computer ended the session: " + msg,
                                END_ENDED);
-            goto done;
+            return Served::ENDED;
         }
         default:
             break;  // unknown or out-of-frame update: ignore
         }
     }
-done:
-    if (reader.timed_out())
+    return stop_ ? Served::ENDED : Served::LOST;
+}
+
+std::unique_ptr<FdReader> Session::await_promotion() {
+    std::unique_lock<std::mutex> l(aux_mu_);
+    if (!aux_connected_ && !promoted_reader_) return nullptr;
+    MV_LOGI("primary link lost; waiting for the host to continue over Wi-Fi");
+    promote_cv_.wait_for(l, std::chrono::milliseconds(info_.idle_timeout_ms),
+                         [&] { return promoted_reader_ != nullptr || !aux_connected_ || stop_; });
+    if (!promoted_reader_ || stop_) return nullptr;
+    {
+        std::lock_guard<std::mutex> w(writer_mu_);
+        writer_ = aux_writer_;
+    }
+    aux_writer_.reset();
+    aux_fd_ = -1;
+    return std::move(promoted_reader_);
+}
+
+void Session::run_primary(int fd) {
+    boost_this_thread();
+    {
+        std::lock_guard<std::mutex> lock(fds_mu_);
+        fds_.push_back(fd);
+    }
+    {
+        std::lock_guard<std::mutex> lock(writer_mu_);
+        writer_ = std::make_shared<FdWriter>(fd);
+    }
+    FdReader reader(fd, 256 * 1024, info_.idle_timeout_ms, primary_wake_fd_);
+    primary_reader_ = &reader;
+    if (!handshake()) {
+        primary_reader_ = nullptr;
+        std::lock_guard<std::mutex> lock(writer_mu_);
+        writer_.reset();
+        return;
+    }
+    FdReader *rd = &reader;
+    std::unique_ptr<FdReader> promoted;
+    int promoted_fd = -1;
+    // A dead primary with a live Wi-Fi aux link: the host promotes the aux
+    // link and the session goes on over it, picture and all (§8).
+    while (serve(*rd) == Served::LOST && !stop_) {
+        auto next = await_promotion();
+        if (!next) break;
+        promoted = std::move(next);
+        rd = promoted.get();
+        {
+            std::lock_guard<std::mutex> lock(aux_mu_);
+            promoted_fd = promoted_fd_;
+            promoted_fd_ = -1;
+        }
+        primary_reader_ = rd;
+        win_.rx0 = rd->bytes_read();
+        info_.link_name = "Wi-Fi (took over from " + info_.link_name + ")";
+        promotions_++;
+        MV_LOGI("continuing over the Wi-Fi link");
+    }
+    if (rd->timed_out())
         set_end_reason("Connection lost (nothing received for " + std::to_string(info_.idle_timeout_ms) + " ms)",
                        END_LOST);
     set_end_reason("Connection lost", END_LOST);
-    MV_LOGI("primary link closed after %llu bytes: %s", (unsigned long long)reader.bytes_read(), end_reason().c_str());
+    MV_LOGI("primary link closed after %llu bytes: %s", (unsigned long long)rd->bytes_read(), end_reason().c_str());
     stop();
     primary_reader_ = nullptr;
-    writer_.reset();
+    {
+        std::lock_guard<std::mutex> lock(writer_mu_);
+        writer_.reset();
+    }
+    promoted.reset();
+    if (promoted_fd >= 0) ::close(promoted_fd);
     int kind;
     {
         std::lock_guard<std::mutex> lock(reason_mu_);
@@ -730,8 +829,10 @@ void Session::start_aux(const uint8_t *p, uint32_t len) {
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             if (::connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0) {
                 MV_LOGI("aux link connected to %s:%u", a.c_str(), port);
-                run_aux(fd, off.token);
-                ::close(fd);
+                tv = {0, 0};  // the send timeout was for connecting only
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                // Promoted to primary: the primary thread closes it.
+                if (!run_aux(fd, off.token)) ::close(fd);
                 return;
             }
             ::close(fd);
@@ -741,31 +842,61 @@ void Session::start_aux(const uint8_t *p, uint32_t len) {
     aux_threads_.push_back(t);
 }
 
-void Session::run_aux(int fd, const uint8_t token[16]) {
+bool Session::run_aux(int fd, const uint8_t token[16]) {
     boost_this_thread();
     {
         std::lock_guard<std::mutex> lock(fds_mu_);
         fds_.push_back(fd);
     }
-    FdWriter w(fd);
+    auto w = std::make_shared<FdWriter>(fd);
     inkw_aux_hello ah;
     std::memcpy(ah.token, token, 16);
-    if (!w.send(INKW_AUX_HELLO, &ah, sizeof(ah))) return;
-    FdReader r(fd, 256 * 1024, 0, wake_fd_);
-    aux_connected_ = true;
+    if (!w->send(INKW_AUX_HELLO, &ah, sizeof(ah))) return false;
+    // The host pings this stream too; silence means Wi-Fi is gone.
+    auto r = std::make_unique<FdReader>(fd, 256 * 1024, info_.idle_timeout_ms, wake_fd_);
+    {
+        std::lock_guard<std::mutex> lock(aux_mu_);
+        aux_writer_ = w;
+        aux_fd_ = fd;
+        aux_connected_ = true;
+    }
     std::vector<uint8_t> payload;
     const uint64_t interval_ns = refresh_mhz_ ? 1000000000000ull / refresh_mhz_ : 11111111ull;
     while (!stop_) {
         inkw_header h;
-        if (!r.read_exact(&h, sizeof(h))) break;
+        if (!r->read_exact(&h, sizeof(h))) break;
         if (h.length > INKW_MAX_PAYLOAD) break;
         aux_rx_bytes_ += sizeof(h) + h.length;
-        if (h.type != INKW_REFINE) {
-            if (!r.skip(h.length)) break;
+        if (h.type == INKW_AUX_PROMOTE) {
+            // The primary (USB) is gone: this stream is the primary now. Hand
+            // the reader, with anything already buffered, to the primary thread.
+            MV_LOGI("host promoted the Wi-Fi link to primary");
+            if (!r->skip(h.length)) break;
+            {
+                std::lock_guard<std::mutex> lock(aux_mu_);
+                promoted_reader_ = std::move(r);
+                promoted_fd_ = fd;
+                aux_connected_ = false;
+                promote_cv_.notify_all();
+            }
+            signal_fd(primary_wake_fd_);  // in case the primary read hasn't failed yet
+            return true;
+        }
+        if (h.type != INKW_REFINE && h.type != INKW_PING) {
+            if (!r->skip(h.length)) break;  // FILL (throughput probe) and anything unknown
             continue;
         }
         payload.resize(h.length);
-        if (!r.read_exact(payload.data(), h.length)) break;
+        if (!r->read_exact(payload.data(), h.length)) break;
+        if (h.type == INKW_PING) {
+            if (h.length >= sizeof(inkw_ping)) {
+                inkw_ping ping;
+                std::memcpy(&ping, payload.data(), sizeof(ping));
+                inkw_pong pong{ping.seq, 0, ping.host_us, now_us()};
+                if (!w->send(INKW_PONG, &pong, sizeof(pong))) break;
+            }
+            continue;
+        }
         if (h.length < sizeof(inkw_refine) + sizeof(inkw_tile)) continue;
         inkw_refine rf;
         inkw_tile t;
@@ -802,8 +933,15 @@ void Session::run_aux(int fd, const uint8_t token[16]) {
         }
     }
     // The primary session keeps running; the host refines over it instead (§8).
-    aux_connected_ = false;
+    {
+        std::lock_guard<std::mutex> lock(aux_mu_);
+        aux_writer_.reset();
+        aux_fd_ = -1;
+        aux_connected_ = false;
+        promote_cv_.notify_all();
+    }
     MV_LOGI("aux link closed");
+    return false;
 }
 
 }  // namespace inkwire

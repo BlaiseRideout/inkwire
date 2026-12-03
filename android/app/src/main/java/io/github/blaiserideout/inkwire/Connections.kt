@@ -5,6 +5,7 @@ import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.IOException
@@ -46,6 +47,16 @@ class Connections(
     // An advertisement is being withdrawn; register again once that is done.
     private var unregistering = false
     private var readvertise = false
+    // Keeps the Wi-Fi radio out of power save while a session runs, which
+    // otherwise adds tens of milliseconds of jitter to the Wi-Fi link.
+    private val wifiLock: WifiManager.WifiLock? = try {
+        (context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "inkwire:stream")
+            .apply { setReferenceCounted(false) }
+    } catch (e: Exception) {
+        Log.w(TAG, "no low-latency Wi-Fi lock", e)
+        null
+    }
 
     /** (Re)starts the listener. Running sessions are not affected. */
     fun listen(allowWifi: Boolean, deviceName: String, hostId: String) {
@@ -69,6 +80,7 @@ class Connections(
         if (ss != null) acceptThread = Thread({ acceptLoop(ss) }, "inkwire-accept").apply { start() }
         if (allowWifi) advertise()
         checkAccessories()
+        updateWifiLock()
     }
 
     /** Names the host we want to connect us (re-advertises if it changed). Main thread. */
@@ -115,6 +127,19 @@ class Connections(
         bridge.stopSessions()
         val threads = synchronized(sessionThreads) { sessionThreads.toList() }
         threads.forEach { it.join(2000) }
+        updateWifiLock()
+    }
+
+    /** Holds the low-latency Wi-Fi lock while any session runs and Wi-Fi is allowed. */
+    @Synchronized
+    private fun updateWifiLock() {
+        val l = wifiLock ?: return
+        val want = allowWifi && hasSession
+        try {
+            if (want && !l.isHeld) l.acquire() else if (!want && l.isHeld) l.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "Wi-Fi lock", e)
+        }
     }
 
     val hasSession: Boolean get() = synchronized(sessionThreads) { sessionThreads.isNotEmpty() }
@@ -163,11 +188,13 @@ class Connections(
                 try { pfd.close() } catch (_: IOException) {}
                 cleanup()
                 synchronized(sessionThreads) { sessionThreads.remove(Thread.currentThread()) }
+                updateWifiLock()
                 Log.i(TAG, "session end: $kind")
             }
         }, "inkwire-session")
         t.priority = Thread.MAX_PRIORITY
         synchronized(sessionThreads) { sessionThreads.add(t) }
+        updateWifiLock()
         t.start()
     }
 

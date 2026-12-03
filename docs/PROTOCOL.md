@@ -25,9 +25,11 @@ Bindings, in order of preference:
 **Link selection.** The host prefers USB (`aoa`, then `adb`) as the primary
 stream. If no USB device is present it uses `tcp` as the primary (Wi-Fi
 only). When the primary is USB and the device is also reachable over Wi-Fi,
-the host opens the Wi-Fi link as an auxiliary stream (§8) to add bandwidth.
-If the primary drops mid-session the host may reconnect over the other link;
-this is a new session (full handshake, `FULL` frame).
+the host opens the Wi-Fi link as an auxiliary stream (§8): it carries
+refinement and a copy of the input, and takes over as the primary, without a
+new handshake, if USB drops. Without an aux stream, a primary that drops is
+replaced by reconnecting over the other link (full handshake, `FULL` frame;
+§1.1).
 
 Exactly one session per stream. Either side closing the stream ends the
 session; the device returns to its "waiting for host" screen.
@@ -66,7 +68,11 @@ session; the device returns to its "waiting for host" screen.
   The new link's throughput is measured at its handshake, so quality ramps
   up (or down) to match it.
 - **Aux link lost.** If only the Wi-Fi aux stream drops, nothing else
-  changes; refinement continues over the primary.
+  changes; refinement continues over the primary, and the host offers a new
+  aux stream later.
+- **Primary lost with an aux link up.** The host promotes the aux stream to
+  primary with `AUX_PROMOTE` (§8.2) instead of reconnecting: same session,
+  no handshake, no throughput probe, no `FULL` frame.
 - **Ending a session on purpose** is always a `BYE` with reason 1, after
   which both sides tear down immediately (no grace period, no reconnect until
   the user starts a new session). Both UIs must make this hard to trigger by
@@ -154,6 +160,7 @@ Every message is an 8-byte header followed by `length` payload bytes.
 | 0x0030 | `AUX_OFFER` | H→D (primary) |
 | 0x0031 | `AUX_HELLO` | D→H (aux) |
 | 0x0032 | `REFINE` | H→D (aux) |
+| 0x0033 | `AUX_PROMOTE` | H→D (aux) |
 
 ## 4. Handshake
 
@@ -518,6 +525,19 @@ All coordinates are **stream pixel coordinates** as `f32` (subpixel
 precision), already mapped through any letterboxing, origin top-left. Points
 outside the stream are clamped by the host.
 
+**Sequence numbers.** The header `flags` of every `TOUCH`, `PEN` and `KEY`
+is an input sequence number: a u16, one counter per session (for the
+primary and its aux stream together), +1 per input message, wrapping. With
+an aux stream the device writes each input message to **both** streams
+(the aux one first, without blocking: if it can't take the whole message at
+once the device closes the aux stream), so input arrives by whichever link
+is faster at that moment, and keeps arriving while the cable is stalled or
+being pulled. The host injects a message only if its number comes after the
+last one it injected (serial-number arithmetic) and drops it otherwise: each
+stream is ordered and complete, so this injects every message once, in
+order. Input never waits for video: it goes the other way (D→H), and the
+host reads and injects it on its own thread.
+
 Devices should send every historical sample from Android's batched
 `MotionEvent`s (`getHistorical*`) as its own message, with its own
 timestamp, and call `View.requestUnbufferedDispatch()` so events are not
@@ -601,33 +621,76 @@ should re-negotiate; reserved for later).
 
 ## 8. Auxiliary link (optional, Wi-Fi)
 
-The primary stream (USB) carries everything latency-sensitive. A second,
-optional **aux** stream (TCP over Wi-Fi) carries only lossless refinement
-of areas previously sent lossy, adding bandwidth without adding jitter to
-input or fresh frames.
+While the primary stream is USB and the tablet is also on Wi-Fi, a second
+**aux** stream (TCP over Wi-Fi) runs next to it. Everything
+latency-sensitive in the H→D direction stays on USB; the aux stream adds
+bandwidth for refinement, a second path for input, and a stand-by that
+takes over at once if USB drops.
 
 1. Host sends `AUX_OFFER` on the primary stream: `u16 port`, `u16 reserved`,
    `u8[16] token` (random), then a string with the host's IP addresses
-   (comma-separated). Only sent if both sides enabled Wi-Fi assist.
+   (comma-separated: the ones it would use to reach the device's
+   `wifi_addrs`). Sent only if the host has Wi-Fi assist enabled and the
+   device reported Wi-Fi addresses; again after the aux stream drops or
+   fails to come up (backing off). A device with Wi-Fi assist off ignores it.
 2. Device connects to one address on `port` and sends `AUX_HELLO`:
    `u8[16] token`. A wrong token closes the connection.
-3. Host sends `REFINE` messages on the aux stream. Nothing else uses it;
-   the device sends nothing more on it. The host splits refinement between
-   both links in proportion to their measured spare throughput, so the
-   whole screen returns to lossless as fast as the combined links allow.
+3. On the aux stream:
+   - H→D: `PING` once a second (device answers `PONG` on the aux stream;
+     the 3 s silence rule of §1.1 applies to this stream alone), a `FILL`
+     probe right after `AUX_HELLO` to measure it, `REFINE`, `AUX_PROMOTE`.
+   - D→H: `PONG` and a copy of every input message (§7).
+4. The host prefers the aux stream for refinement, so USB keeps its budget
+   for new pixels; refinement still uses spare USB budget as well. It keeps
+   about 150 ms of refinement queued for the aux stream and writes it from
+   its own thread, so a slow or stalled Wi-Fi link never delays frames.
 
 `REFINE` payload: `u32 base_frame_id`, `u32 config_id`, then the same 16-byte
-header + data as `TILE` (§5.3).
+header + data as `TILE` (§5.3). `base_frame_id` is the last frame the host
+had sent on the primary when it made the refinement.
 
 The device tracks, per `tile_size` grid cell, the `frame_id` of the last
 update from the primary stream that touched it. It applies a `REFINE` only
 if `config_id` matches and **every** cell the rectangle touches was last
 updated at or before `base_frame_id`; otherwise it drops it (the area changed
-since). Applied refinements become visible at the next present; the device
-may present on its own if no frame arrives within one refresh interval.
-Comparison of frame ids uses wrapping (serial-number) arithmetic.
+since). A `REFINE` whose `base_frame_id` is newer than the last frame the
+device has read waits until that frame has been read (it may still
+overwrite the area), then gets the same check. Applied refinements become
+visible at the next present; the device may present on its own if no frame
+arrives within one refresh interval. Comparison of frame ids uses wrapping
+(serial-number) arithmetic.
 
-If the aux stream drops, the host falls back to refining over the primary.
+If the aux stream drops, the host re-sends over the primary everything it
+refined over the aux stream in the last 5 s or still had queued, since it
+can't know what arrived.
+
+### 8.1 Why not split frames across both links
+
+Fresh frames stay on USB on purpose: a frame is shown only when all of it
+has arrived, so splitting one over both links would make every frame wait
+for Wi-Fi's worst moments (power save, retries, other traffic). That trade
+may become worth it once Wi-Fi jitter on real tablets is measured.
+
+### 8.2 `AUX_PROMOTE` (H→D, aux) — take over from a lost primary
+
+Empty payload. When the primary stream dies without a `BYE` (cable pulled,
+USB error, 3 s silence) while the aux stream is up, the host sends
+`AUX_PROMOTE` on the aux stream, and from then on that stream **is the
+primary** of the same session: frames, pings, stats, acks, input and `BYE`
+all go over it, the device's `CONFIGURE` stays in force and its picture
+stays on screen. There is no new handshake, no throughput probe (the host
+already measured the aux stream) and no `FULL` frame. Frames the host sent
+on the old primary and never saw acknowledged count as lost: the host
+re-sends the areas they touched losslessly (as refinement), along with any
+refinement still queued for the aux stream. Frame ids and input sequence
+numbers continue.
+
+A device whose primary dies while it has an aux stream waits up to its
+link timeout (3 s) for `AUX_PROMOTE` before treating the link as lost
+(§1.1). If `AUX_PROMOTE` arrives while its primary read hasn't failed yet,
+it abandons the primary. After a promotion there is no aux stream; when USB
+comes back the host upgrades to it as in §1.1, and offers Wi-Fi assist
+again on the new USB stream.
 
 ## 9. Bandwidth notes (non-normative)
 

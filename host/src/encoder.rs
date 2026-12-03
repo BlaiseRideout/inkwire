@@ -351,24 +351,49 @@ impl Encoder {
             .map(|i| self.lossy[i] && self.age[i] >= REFINE_AFTER_FRAMES)
             .collect();
         let runs = self.runs(|i| ready[i]);
-        let updates = self.compress_runs(&runs);
+        // Compress in parallel batches and stop once the budget is used, so
+        // a screenful of lossy tiles doesn't cost a full compression pass
+        // every frame when only a slice of it fits.
+        let batch = (rayon::current_num_threads() * 2).max(4);
         let mut out = vec![];
         let mut used = 0;
-        for (u, run) in updates.into_iter().zip(&runs) {
-            let n = u.wire_len();
-            if used + n > budget && !out.is_empty() {
-                break;
-            }
-            used += n;
-            out.push(u);
-            for c in run.1..run.1 + run.2 {
-                self.lossy[(run.0 * self.cols + c) as usize] = false;
-            }
-            if used >= budget {
-                break;
+        'batches: for chunk in runs.chunks(batch) {
+            for (u, run) in self.compress_runs(chunk).into_iter().zip(chunk) {
+                let n = u.wire_len();
+                if used + n > budget && !out.is_empty() {
+                    break 'batches;
+                }
+                used += n;
+                out.push(u);
+                for c in run.1..run.1 + run.2 {
+                    self.lossy[(run.0 * self.cols + c) as usize] = false;
+                }
+                if used >= budget {
+                    break 'batches;
+                }
             }
         }
         out
+    }
+
+    /// The device may not hold what was last sent for `r` (the frame or
+    /// refinement carrying it was lost with a link): mark those tiles lossy
+    /// and settled, so refinement re-sends them losslessly.
+    pub fn mark_unconfirmed(&mut self, r: &Rect) {
+        if r.w == 0 || r.h == 0 || r.x >= self.width || r.y >= self.height {
+            return;
+        }
+        let c0 = r.x / self.tile;
+        let r0 = r.y / self.tile;
+        let c1 = ((r.x + r.w).min(self.width) - 1) / self.tile;
+        let r1 = ((r.y + r.h).min(self.height) - 1) / self.tile;
+        for row in r0..=r1 {
+            for col in c0..=c1 {
+                let i = (row * self.cols + col) as usize;
+                self.lossy[i] = true;
+                self.age[i] = self.age[i].max(REFINE_AFTER_FRAMES);
+            }
+        }
     }
 
     pub fn lossy_tiles(&self) -> usize {
@@ -1107,6 +1132,50 @@ mod tests {
             usize::MAX,
         );
         assert!(u.is_empty());
+    }
+
+    #[test]
+    fn unconfirmed_areas_are_resent_losslessly() {
+        let (w, h) = (200u32, 130u32);
+        let img = vec![7u8; (w * h * 4) as usize];
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        assert_eq!(enc.lossy_tiles(), 0);
+        // Lost with a link: (70,10) 60x60 touches tiles (1,0),(2,0),(1,1),(2,1).
+        enc.mark_unconfirmed(&Rect {
+            x: 70,
+            y: 10,
+            w: 60,
+            h: 60,
+        });
+        assert_eq!(enc.lossy_tiles(), 4);
+        // Refined right away (no settling wait), from the host's copy.
+        let u = enc.refinement(usize::MAX);
+        assert_eq!(u.len(), 2); // one run per tile row
+        assert_eq!(enc.lossy_tiles(), 0);
+        // Out of range is ignored.
+        enc.mark_unconfirmed(&Rect {
+            x: 500,
+            y: 0,
+            w: 10,
+            h: 10,
+        });
+        assert_eq!(enc.lossy_tiles(), 0);
+    }
+
+    #[test]
+    fn refinement_stops_at_the_budget() {
+        let (w, h) = (640u32, 640u32);
+        let img = vec![0u8; (w * h * 4) as usize];
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        enc.mark_unconfirmed(&Rect { x: 0, y: 0, w, h });
+        let one = enc.refinement(1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(enc.lossy_tiles(), 100 - 8); // one 8-tile run refined
+        let rest = enc.refinement(usize::MAX);
+        assert!(!rest.is_empty());
+        assert_eq!(enc.lossy_tiles(), 0);
     }
 
     #[test]

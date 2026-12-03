@@ -1,6 +1,8 @@
 //! One host session: handshake, video loop with flow control, input handling.
 
+use crate::auxlink;
 use crate::capture::Capturer;
+use crate::capture::Rect;
 use crate::compositor::{self, OutputSpec, VirtualOutput};
 use crate::encoder::{Encoder, Update};
 use crate::input::{self, Geometry, Injector};
@@ -11,7 +13,8 @@ use crate::pyrowave;
 use crate::transport::Link;
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
-use std::io::{BufWriter, Write};
+use std::collections::VecDeque;
+use std::io::{BufWriter, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -40,6 +43,10 @@ pub struct Options {
     pub pan_mode: input::PanMode,
     /// Log the debug stats every second (otherwise at debug level).
     pub stats_log: bool,
+    /// While on USB, also connect over Wi-Fi (PROTOCOL.md §8): refinement
+    /// and a copy of the input go over it, and it takes over at once if USB
+    /// drops.
+    pub wifi_assist: bool,
 }
 
 pub type Writer = Arc<Mutex<BufWriter<Box<dyn Write + Send>>>>;
@@ -228,6 +235,39 @@ struct Shared {
     dev_stats: Mutex<Option<proto::DeviceStats>>,
 }
 
+impl Shared {
+    fn new() -> Arc<Shared> {
+        let s = Shared::default();
+        s.last_rx_us.store(proto::now_us(), Ordering::SeqCst);
+        s.peer_preset.store(u32::MAX, Ordering::SeqCst);
+        Arc::new(s)
+    }
+
+    /// Takes over the session state of `old` when this stream becomes the
+    /// primary (Wi-Fi promoted after USB dropped). Frames up to `frame_id`
+    /// count as acknowledged: the ones that were lost are re-sent as
+    /// refinement instead.
+    fn inherit(&self, old: &Shared, frame_id: u32) {
+        for (a, b) in [
+            (&self.paused, &old.paused),
+            (&self.want_full, &old.want_full),
+        ] {
+            a.store(b.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        self.device_refresh_mhz.store(
+            old.device_refresh_mhz.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        self.peer_preset
+            .store(old.peer_preset.load(Ordering::SeqCst), Ordering::SeqCst);
+        if let Some(m) = old.display_modes.lock().unwrap().take() {
+            *self.display_modes.lock().unwrap() = Some(m);
+        }
+        *self.dev_stats.lock().unwrap() = old.dev_stats.lock().unwrap().clone();
+        self.last_ack.store(frame_id, Ordering::SeqCst);
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct LatAcc {
     n: u64,
@@ -287,11 +327,11 @@ pub fn run(
     let Link {
         mut reader,
         writer,
-        kind,
+        mut kind,
         shutdown,
     } = link;
-    let shutdown: Arc<dyn Fn() + Send + Sync> = Arc::from(shutdown);
-    let writer: Writer = Arc::new(Mutex::new(BufWriter::with_capacity(1 << 20, writer)));
+    let mut shutdown: Arc<dyn Fn() + Send + Sync> = Arc::from(shutdown);
+    let mut writer: Writer = Arc::new(Mutex::new(BufWriter::with_capacity(1 << 20, writer)));
 
     // ---- handshake (bounded by the link timeout)
     let m = with_deadline(
@@ -386,60 +426,21 @@ pub fn run(
     }
 
     // ---- reader thread (acks, clock, input)
-    let shared = Arc::new(Shared::default());
-    shared.last_rx_us.store(proto::now_us(), Ordering::SeqCst);
-    shared.peer_preset.store(u32::MAX, Ordering::SeqCst);
-    let reader_shared = shared.clone();
-    let recognizer = opts
-        .gestures
-        .then(|| crate::gestures::Recognizer::new(opts.gesture_cfg.clone()));
-    let inj = d.inj.clone();
-    let reader_thread = std::thread::Builder::new()
-        .name("inkwire-rx".into())
-        .spawn(move || {
-            let r = reader_loop(&mut reader, &reader_shared, &inj, recognizer);
-            reader_shared.closed.store(true, Ordering::SeqCst);
-            reader_shared.ack_cv.notify_all();
-            reader_shared.pong_cv.notify_all();
-            r
-        })?;
+    let mut shared = Shared::new();
+    let sink = Arc::new(InputSink::new(
+        d.inj.clone(),
+        opts.gestures
+            .then(|| crate::gestures::Recognizer::new(opts.gesture_cfg.clone())),
+    ));
+    let mut reader_thread = Some(spawn_reader(
+        reader,
+        shared.clone(),
+        sink.clone(),
+        "inkwire-rx",
+    )?);
 
     // ---- heartbeat: ping every second, drop the link after 3 s of silence
-    {
-        let w = writer.clone();
-        let s = shared.clone();
-        let shut = shutdown.clone();
-        std::thread::spawn(move || {
-            let mut seq = 0u32;
-            while !s.closed.load(Ordering::SeqCst) {
-                seq += 1;
-                let mut b = Buf::default();
-                b.u32(seq).u32(0).u64(proto::now_us());
-                if send(&w, msg::PING, 0, &b.0).is_err() {
-                    break;
-                }
-                for _ in 0..10 {
-                    std::thread::sleep(Duration::from_millis(proto::PING_INTERVAL_MS / 10));
-                    let silent =
-                        proto::now_us().saturating_sub(s.last_rx_us.load(Ordering::SeqCst));
-                    if silent > proto::LINK_TIMEOUT_MS * 1000 {
-                        warn!(
-                            "no data from the tablet for {} ms; dropping the link",
-                            silent / 1000
-                        );
-                        s.closed.store(true, Ordering::SeqCst);
-                        s.ack_cv.notify_all();
-                        s.pong_cv.notify_all();
-                        shut();
-                        return;
-                    }
-                    if s.closed.load(Ordering::SeqCst) {
-                        return;
-                    }
-                }
-            }
-        });
-    }
+    spawn_heartbeat(writer.clone(), shared.clone(), shutdown.clone(), "the link");
 
     // ---- link throughput (re-measured on every connection, so a faster link ramps up)
     let link_bps = match opts.link_mbps {
@@ -499,7 +500,7 @@ pub fn run(
         0,
         &proto::encode_preferences(preset_of(a.ctl.prefer_quality.load(Ordering::SeqCst))),
     )?;
-    let link_name = if is_usb { "USB" } else { "Wi-Fi" };
+    let mut link_name = if is_usb { "USB" } else { "Wi-Fi" };
     a.ctl.set_status(|s| {
         s.connected = true;
         s.link = format!("{link_name} ({:.0} Mbit/s)", link_bps / 1e6);
@@ -525,9 +526,137 @@ pub fn run(
     let mut last_panel = 0u32;
     let mut last_frame = Instant::now();
     let mut still = false;
+    // Areas each not-yet-acknowledged frame touched: re-sent if its link dies.
+    let mut unacked: VecDeque<(u32, Vec<Rect>)> = VecDeque::new();
+    // Wi-Fi assist (§8): offered while the primary is USB and the tablet is
+    // on Wi-Fi; set up on its own thread and handed over through `aux_rx`.
+    let (aux_tx, aux_rx) = std::sync::mpsc::channel::<Result<Aux>>();
+    let mut aux: Option<Aux> = None;
+    let mut aux_pending = false;
+    let mut aux_failures = 0u32;
+    let mut aux_next_try =
+        (is_usb && opts.wifi_assist && !dev.wifi_addrs.is_empty()).then(Instant::now);
     let end = loop {
         if shared.closed.load(Ordering::SeqCst) {
-            break link_end(&shared);
+            let end = link_end(&shared);
+            // USB dropped while Wi-Fi is up: keep going over Wi-Fi as the
+            // same session (no handshake, throughput probe or full frame).
+            if matches!(end, End::LinkLost { .. })
+                && let Some(ax) = aux.take_if(|ax| ax.alive())
+            {
+                // Don't wait for the old reader: a USB read only notices the
+                // shutdown at its next timeout. Anything it still delivers is
+                // a duplicate the input sink drops.
+                shutdown();
+                drop(reader_thread.take());
+                let p = ax.into_primary();
+                p.shared.inherit(&shared, frame_id);
+                let mut resend = p.unsent;
+                resend.extend(unacked.drain(..).flat_map(|(_, r)| r));
+                for r in &resend {
+                    d.enc.mark_unconfirmed(r);
+                }
+                info!(
+                    "{link_name} link lost; continuing over Wi-Fi ({:.0} Mbit/s), re-sending {} areas",
+                    p.bps as f64 / 1e6,
+                    resend.len()
+                );
+                p.shared.link_bps.store(p.bps, Ordering::SeqCst);
+                writer = p.writer;
+                shutdown = p.shutdown;
+                shared = p.shared;
+                reader_thread = Some(p.reader);
+                kind = "tcp";
+                link_name = "Wi-Fi";
+                aux_next_try = None;
+                if let Err(e) = send(&writer, msg::AUX_PROMOTE, 0, &[]) {
+                    debug!("AUX_PROMOTE: {e:#}");
+                    shared.closed.store(true, Ordering::SeqCst);
+                }
+                continue;
+            }
+            break end;
+        }
+        // ---- Wi-Fi assist: hand-over, loss, (re)offer
+        if let Ok(r) = aux_rx.try_recv() {
+            aux_pending = false;
+            match r {
+                Ok(ax) => {
+                    info!(
+                        "Wi-Fi assist connected ({:.0} Mbit/s): refinement and a copy of the input go over Wi-Fi",
+                        ax.bps() as f64 / 1e6
+                    );
+                    aux_failures = 0;
+                    aux = Some(ax);
+                }
+                Err(e) => {
+                    if aux_failures == 0 {
+                        info!("Wi-Fi assist unavailable: {e:#}");
+                    } else {
+                        debug!("Wi-Fi assist unavailable: {e:#}");
+                    }
+                    aux_failures += 1;
+                    aux_next_try = Some(Instant::now() + AUX_RETRY * aux_failures.min(6));
+                }
+            }
+        }
+        if let Some(mut ax) = aux.take_if(|ax| !ax.alive()) {
+            let lost = ax.lost_areas();
+            for r in &lost {
+                d.enc.mark_unconfirmed(r);
+            }
+            info!(
+                "Wi-Fi assist link lost; refining over {link_name} instead ({} areas to re-send)",
+                lost.len()
+            );
+            drop(ax);
+            aux_next_try = Some(Instant::now() + AUX_RETRY);
+        }
+        if aux.is_none()
+            && !aux_pending
+            && kind != "tcp"
+            && aux_next_try.is_some_and(|t| Instant::now() >= t)
+        {
+            aux_next_try = None;
+            match auxlink::Offer::new(&dev.wifi_addrs, random16()) {
+                Ok(offer) => {
+                    debug!("offering Wi-Fi assist on {}:{}", offer.addrs, offer.port);
+                    if send(&writer, msg::AUX_OFFER, 0, &offer.payload()).is_ok() {
+                        aux_pending = true;
+                        start_aux(offer, sink.clone(), aux_tx.clone());
+                    }
+                }
+                Err(e) => {
+                    debug!("no Wi-Fi assist: {e:#}");
+                    aux_failures += 1;
+                    aux_next_try = Some(Instant::now() + AUX_RETRY * aux_failures.min(6));
+                }
+            }
+        }
+        // Frames the tablet acknowledged are safe.
+        let acked = shared.last_ack.load(Ordering::SeqCst);
+        while unacked
+            .front()
+            .is_some_and(|f| (acked.wrapping_sub(f.0) as i32) >= 0)
+        {
+            unacked.pop_front();
+        }
+        // Refinement over Wi-Fi first (USB keeps its budget for new
+        // pixels), keeping about AUX_QUEUE of it queued.
+        if let Some(ax) = aux.as_mut()
+            && d.enc.lossy_tiles() > 0
+        {
+            let target = (ax.bps() as f64 / 8.0 * AUX_QUEUE.as_secs_f64()) as usize;
+            let queued = ax.queue.queued_bytes();
+            if queued < target / 2 {
+                let budget = target - queued;
+                let ups = if still {
+                    d.enc.idle_refinement(budget)
+                } else {
+                    d.enc.refinement(budget)
+                };
+                ax.push_refines(frame_id, cfg.config_id, ups);
+            }
         }
         if a.ctl.end.swap(false, Ordering::SeqCst) {
             info!("ending the session (requested on the desktop)");
@@ -563,14 +692,16 @@ pub fn run(
                     writer: writer.clone(),
                     shutdown: shutdown.clone(),
                     shared: shared.clone(),
-                    reader: Some(reader_thread),
+                    reader: reader_thread.take(),
                 };
                 a.ctl.set_status(|s| s.connected = false);
                 return Ok((End::Upgrade, Some(old)));
             }
         }
         if stats_t.elapsed() >= Duration::from_secs(1) {
+            let aux_stats = aux.as_mut().map(|ax| ax.tick_stats());
             let ctx = ReportCtx {
+                aux: aux_stats,
                 link: link_name,
                 refresh_mhz: cur_mhz,
                 lossy: d.enc.lossy_tiles(),
@@ -713,6 +844,10 @@ pub fn run(
         }
         frame_id = frame_id.wrapping_add(1);
         last_frame = Instant::now();
+        unacked.push_back((frame_id, updates.iter().map(update_rect).collect()));
+        if unacked.len() > 64 {
+            unacked.pop_front();
+        }
         let send_us = proto::now_us();
         let bytes = match write_frame(&writer, frame_id, cfg.config_id, capture_us, full, &updates)
         {
@@ -761,9 +896,12 @@ pub fn run(
         );
     };
     a.ctl.set_status(|s| s.connected = false);
+    drop(aux);
     shared.closed.store(true, Ordering::SeqCst);
     shutdown();
-    if let Ok(Err(e)) = reader_thread.join() {
+    if let Some(t) = reader_thread
+        && let Ok(Err(e)) = t.join()
+    {
         debug!("reader: {e:#}");
     }
     // Release any held pen buttons, touches or pan drag.
@@ -977,6 +1115,8 @@ struct Acc {
 }
 
 struct ReportCtx {
+    /// Wi-Fi assist: (estimated bit/s, bytes sent since the last report).
+    aux: Option<(u64, u64)>,
     link: &'static str,
     refresh_mhz: u32,
     lossy: usize,
@@ -1011,7 +1151,10 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
     let tx_bps = acc.bytes as f64 * 8.0 / secs;
     let hs = proto::HostStats {
         primary_budget_kbps: (link_bps * 0.85 / 1000.0) as u32,
-        aux_budget_kbps: 0,
+        aux_budget_kbps: cx
+            .aux
+            .map(|a| (a.0 as f64 * 0.85 / 1000.0) as u32)
+            .unwrap_or(0),
         rtt_us: clock.map(|c| c.0 as u32).unwrap_or(0),
         frames_captured: acc.captured as u32,
         clock_offset_us: clock.map(|c| c.1).unwrap_or(0),
@@ -1020,7 +1163,10 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
         encode_mean_us: (acc.queued_us / n) as u32,
         input_mean_us: input.mean_us() as u32,
         primary_tx_kbps: (tx_bps / 1000.0) as u32,
-        aux_tx_kbps: 0,
+        aux_tx_kbps: cx
+            .aux
+            .map(|a| (a.1 as f64 * 8.0 / secs / 1000.0) as u32)
+            .unwrap_or(0),
         compressed_frames: acc.pyro as u32,
         refresh_mhz: cx.refresh_mhz,
     };
@@ -1072,6 +1218,13 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
         ),
         format!("{} {:.0} Mbit/s", cx.link, link_bps / 1e6),
     ]);
+    if let Some((bps, tx)) = cx.aux {
+        lines.push(format!(
+            "Wi-Fi assist {:.1} of {:.0} Mbit/s",
+            tx as f64 * 8.0 / secs / 1e6,
+            bps as f64 / 1e6
+        ));
+    }
     if let Some(c) = clock {
         lines.push(format!("Round trip {:.1} ms", ms(c.0)));
     }
@@ -1198,19 +1351,8 @@ fn probe_throughput(w: &Writer, shared: &Shared) -> Result<f64> {
 fn reader_loop(
     r: &mut Box<dyn std::io::Read + Send>,
     shared: &Shared,
-    inj: &Mutex<Option<Injector>>,
-    mut gestures: Option<crate::gestures::Recognizer>,
+    sink: &InputSink,
 ) -> Result<()> {
-    let perform = |inj: &Mutex<Option<Injector>>, actions: Vec<crate::gestures::Action>| {
-        if let Some(i) = inj.lock().unwrap().as_mut() {
-            for a in &actions {
-                if let Err(e) = i.gesture(a) {
-                    warn!("gesture inject: {e:#}");
-                }
-            }
-        }
-    };
-    let mut gate = TouchGate::default();
     loop {
         let m = match proto::read_msg(r) {
             Ok(m) => m,
@@ -1245,52 +1387,7 @@ fn reader_loop(
                     *shared.display_modes.lock().unwrap() = Some(modes);
                 }
             }
-            msg::PEN => {
-                let p = Pen::decode(&m.payload)?;
-                let t_dev = p.time_us;
-                // Touch is off while the pen is on the screen (not while it
-                // hovers), and back on the moment it lifts.
-                let touching = p.buttons & proto::pen::TOUCHING != 0;
-                if gate.pen(touching) {
-                    if let Some(g) = gestures.as_mut() {
-                        perform(inj, g.cancel_all());
-                    } else if let Some(i) = inj.lock().unwrap().as_mut()
-                        && let Err(e) = i.cancel_touches()
-                    {
-                        warn!("touch cancel: {e:#}");
-                    }
-                }
-                if let Some(i) = inj.lock().unwrap().as_mut()
-                    && let Err(e) = i.pen(&p)
-                {
-                    warn!("pen inject: {e:#}");
-                }
-                input_latency(shared, t_dev);
-            }
-            msg::TOUCH => {
-                let mut t = Touch::decode(&m.payload)?;
-                let t_dev = t.time_us;
-                gate.filter(&mut t);
-                // Palms are the tablet's job: it classifies each contact by size
-                // and shape and sends palms as cancelled (or not at all).
-                if let Some(g) = gestures.as_mut() {
-                    let actions = g.feed(&t);
-                    perform(inj, actions);
-                } else if let Some(i) = inj.lock().unwrap().as_mut()
-                    && let Err(e) = i.touch(&t)
-                {
-                    warn!("touch inject: {e:#}");
-                }
-                input_latency(shared, t_dev);
-            }
-            msg::KEY => {
-                let k = Key::decode(&m.payload)?;
-                if let Some(i) = inj.lock().unwrap().as_mut()
-                    && let Err(e) = i.key(k.code, k.pressed)
-                {
-                    warn!("key inject: {e:#}");
-                }
-            }
+            msg::PEN | msg::TOUCH | msg::KEY => sink.handle(shared, m.ty, m.flags, &m.payload)?,
             msg::PONG => {
                 let mut c = proto::Cur::new(&m.payload);
                 let seq = c.u32()?;
@@ -1400,6 +1497,382 @@ impl TouchGate {
     }
 }
 
+/// How often to offer Wi-Fi assist again after it failed or dropped
+/// (multiplied by the number of failures in a row, up to 6×).
+const AUX_RETRY: Duration = Duration::from_secs(10);
+/// Refinement kept queued for the Wi-Fi link, in time at its rate.
+const AUX_QUEUE: Duration = Duration::from_millis(150);
+/// Refinement sent over Wi-Fi this recently may still be in flight: re-sent
+/// over the primary if the Wi-Fi link drops.
+const AUX_IN_FLIGHT: Duration = Duration::from_secs(5);
+
+fn random16() -> [u8; 16] {
+    let mut id = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut id);
+    }
+    id
+}
+
+/// The area of the device's picture an update writes.
+fn update_rect(u: &Update) -> Rect {
+    match u {
+        Update::Tile { hdr, .. } => Rect {
+            x: hdr.x as u32,
+            y: hdr.y as u32,
+            w: hdr.w as u32,
+            h: hdr.h as u32,
+        },
+        Update::Pyro { rect, .. } => *rect,
+        Update::Copy { src, dx, dy } => Rect {
+            x: (src.x as i64 + *dx as i64).max(0) as u32,
+            y: (src.y as i64 + *dy as i64).max(0) as u32,
+            w: src.w,
+            h: src.h,
+        },
+    }
+}
+
+fn spawn_reader(
+    mut r: Box<dyn Read + Send>,
+    shared: Arc<Shared>,
+    sink: Arc<InputSink>,
+    name: &str,
+) -> Result<std::thread::JoinHandle<Result<()>>> {
+    Ok(std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let res = reader_loop(&mut r, &shared, &sink);
+            shared.closed.store(true, Ordering::SeqCst);
+            shared.ack_cv.notify_all();
+            shared.pong_cv.notify_all();
+            res
+        })?)
+}
+
+/// PING every second on `w`; close the stream after `LINK_TIMEOUT_MS` with
+/// nothing received on it.
+fn spawn_heartbeat(
+    w: Writer,
+    s: Arc<Shared>,
+    shut: Arc<dyn Fn() + Send + Sync>,
+    what: &'static str,
+) {
+    std::thread::spawn(move || {
+        let mut seq = 0u32;
+        while !s.closed.load(Ordering::SeqCst) {
+            seq += 1;
+            let mut b = Buf::default();
+            b.u32(seq).u32(0).u64(proto::now_us());
+            if send(&w, msg::PING, 0, &b.0).is_err() {
+                break;
+            }
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(proto::PING_INTERVAL_MS / 10));
+                let silent = proto::now_us().saturating_sub(s.last_rx_us.load(Ordering::SeqCst));
+                if silent > proto::LINK_TIMEOUT_MS * 1000 {
+                    warn!(
+                        "no data from the tablet over {what} for {} ms; dropping it",
+                        silent / 1000
+                    );
+                    s.closed.store(true, Ordering::SeqCst);
+                    s.ack_cv.notify_all();
+                    s.pong_cv.notify_all();
+                    shut();
+                    return;
+                }
+                if s.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Tablet input for one connection. With Wi-Fi assist every input message
+/// arrives over both links; each is injected once, in order, from whichever
+/// link delivers it first, by its sequence number (header `flags`, §7).
+struct InputSink {
+    inj: Arc<Mutex<Option<Injector>>>,
+    st: Mutex<InputState>,
+}
+
+struct InputState {
+    gate: TouchGate,
+    gestures: Option<crate::gestures::Recognizer>,
+    last_seq: Option<u16>,
+}
+
+impl InputSink {
+    fn new(
+        inj: Arc<Mutex<Option<Injector>>>,
+        gestures: Option<crate::gestures::Recognizer>,
+    ) -> Self {
+        InputSink {
+            inj,
+            st: Mutex::new(InputState {
+                gate: TouchGate::default(),
+                gestures,
+                last_seq: None,
+            }),
+        }
+    }
+
+    /// True if `seq` is new (and records it); false for a duplicate.
+    fn fresh(st: &mut InputState, seq: u16) -> bool {
+        if st
+            .last_seq
+            .is_some_and(|last| !proto::seq16_after(seq, last))
+        {
+            return false;
+        }
+        st.last_seq = Some(seq);
+        true
+    }
+
+    fn perform(&self, actions: Vec<crate::gestures::Action>) {
+        if let Some(i) = self.inj.lock().unwrap().as_mut() {
+            for a in &actions {
+                if let Err(e) = i.gesture(a) {
+                    warn!("gesture inject: {e:#}");
+                }
+            }
+        }
+    }
+
+    fn handle(&self, shared: &Shared, ty: u16, seq: u16, payload: &[u8]) -> Result<()> {
+        // Held while injecting, so the two links' readers inject in order.
+        let mut guard = self.st.lock().unwrap();
+        let st = &mut *guard;
+        if !Self::fresh(st, seq) {
+            return Ok(());
+        }
+        match ty {
+            msg::PEN => {
+                let p = Pen::decode(payload)?;
+                // Touch is off while the pen is on the screen (not while it
+                // hovers), and back on the moment it lifts.
+                let touching = p.buttons & proto::pen::TOUCHING != 0;
+                if st.gate.pen(touching) {
+                    if let Some(g) = st.gestures.as_mut() {
+                        self.perform(g.cancel_all());
+                    } else if let Some(i) = self.inj.lock().unwrap().as_mut()
+                        && let Err(e) = i.cancel_touches()
+                    {
+                        warn!("touch cancel: {e:#}");
+                    }
+                }
+                if let Some(i) = self.inj.lock().unwrap().as_mut()
+                    && let Err(e) = i.pen(&p)
+                {
+                    warn!("pen inject: {e:#}");
+                }
+                input_latency(shared, p.time_us);
+            }
+            msg::TOUCH => {
+                let mut t = Touch::decode(payload)?;
+                let t_dev = t.time_us;
+                st.gate.filter(&mut t);
+                // Palms are the tablet's job: it classifies each contact by size
+                // and shape and sends palms as cancelled (or not at all).
+                if let Some(g) = st.gestures.as_mut() {
+                    let actions = g.feed(&t);
+                    self.perform(actions);
+                } else if let Some(i) = self.inj.lock().unwrap().as_mut()
+                    && let Err(e) = i.touch(&t)
+                {
+                    warn!("touch inject: {e:#}");
+                }
+                input_latency(shared, t_dev);
+            }
+            msg::KEY => {
+                let k = Key::decode(payload)?;
+                if let Some(i) = self.inj.lock().unwrap().as_mut()
+                    && let Err(e) = i.key(k.code, k.pressed)
+                {
+                    warn!("key inject: {e:#}");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The Wi-Fi assist stream (§8) of a USB session.
+struct Aux {
+    writer: Writer,
+    shutdown: Arc<dyn Fn() + Send + Sync>,
+    shared: Arc<Shared>,
+    reader: Option<std::thread::JoinHandle<Result<()>>>,
+    queue: Arc<auxlink::Queue>,
+    sender: Option<std::thread::JoinHandle<()>>,
+    stats: Arc<auxlink::SenderStats>,
+    /// Throughput measured with FILL when it connected, bit/s.
+    probe_bps: u64,
+    /// Areas refined over it lately (see `AUX_IN_FLIGHT`).
+    recent: VecDeque<(Instant, Rect)>,
+    tx_prev: u64,
+    promoted: bool,
+}
+
+/// An aux stream turned into the primary.
+struct Promoted {
+    writer: Writer,
+    shutdown: Arc<dyn Fn() + Send + Sync>,
+    shared: Arc<Shared>,
+    reader: std::thread::JoinHandle<Result<()>>,
+    /// Refinement that was still queued (never written): re-send it.
+    unsent: Vec<Rect>,
+    bps: u64,
+}
+
+impl Aux {
+    fn alive(&self) -> bool {
+        !self.shared.closed.load(Ordering::SeqCst)
+    }
+
+    /// Estimated throughput: measured while refinement was backlogged, else
+    /// the probe at connect.
+    fn bps(&self) -> u64 {
+        match self.stats.busy_bps.load(Ordering::Relaxed) {
+            0 => self.probe_bps,
+            b => b,
+        }
+    }
+
+    fn push_refines(&mut self, base_frame_id: u32, config_id: u32, ups: Vec<Update>) {
+        let now = Instant::now();
+        while self
+            .recent
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > AUX_IN_FLIGHT)
+        {
+            self.recent.pop_front();
+        }
+        for u in ups {
+            let rect = update_rect(&u);
+            if let Update::Tile { hdr, data } = u {
+                self.queue.push(auxlink::Item {
+                    bytes: auxlink::refine_msg(base_frame_id, config_id, &hdr, &data),
+                    rect,
+                });
+                self.recent.push_back((now, rect));
+            }
+        }
+    }
+
+    /// (bit/s, bytes sent since the last call) for the stats.
+    fn tick_stats(&mut self) -> (u64, u64) {
+        let t = self.stats.tx_bytes.load(Ordering::Relaxed);
+        let d = t - self.tx_prev;
+        self.tx_prev = t;
+        (self.bps(), d)
+    }
+
+    fn stop_sender(&mut self) -> Vec<Rect> {
+        let unsent = self.queue.stop();
+        if let Some(t) = self.sender.take() {
+            let _ = t.join();
+        }
+        unsent
+    }
+
+    /// The link died: everything refined over it lately may not have arrived.
+    fn lost_areas(&mut self) -> Vec<Rect> {
+        let mut r = self.stop_sender();
+        r.extend(self.recent.drain(..).map(|(_, r)| r));
+        r
+    }
+
+    fn into_primary(mut self) -> Promoted {
+        let unsent = self.stop_sender();
+        self.promoted = true;
+        Promoted {
+            writer: self.writer.clone(),
+            shutdown: self.shutdown.clone(),
+            shared: self.shared.clone(),
+            reader: self.reader.take().expect("aux reader"),
+            unsent,
+            bps: self.bps(),
+        }
+    }
+}
+
+impl Drop for Aux {
+    fn drop(&mut self) {
+        self.stop_sender();
+        if self.promoted {
+            return;
+        }
+        self.shared.closed.store(true, Ordering::SeqCst);
+        (self.shutdown)();
+        if let Some(t) = self.reader.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Waits for the tablet to connect to `offer`, starts the stream's reader
+/// (input copies, PONGs) and heartbeat, measures it, and sends the result.
+fn start_aux(
+    offer: auxlink::Offer,
+    sink: Arc<InputSink>,
+    tx: std::sync::mpsc::Sender<Result<Aux>>,
+) {
+    std::thread::spawn(move || {
+        let r = (|| -> Result<Aux> {
+            let s = offer.accept(Duration::from_secs(5))?;
+            let peer = s.peer_addr()?;
+            let r = s.try_clone()?;
+            let c = s.try_clone()?;
+            let shutdown: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = c.shutdown(std::net::Shutdown::Both);
+            });
+            let writer: Writer = Arc::new(Mutex::new(BufWriter::with_capacity(
+                256 << 10,
+                Box::new(s) as Box<dyn Write + Send>,
+            )));
+            let shared = Shared::new();
+            let reader = spawn_reader(Box::new(r), shared.clone(), sink, "inkwire-aux-rx")?;
+            spawn_heartbeat(
+                writer.clone(),
+                shared.clone(),
+                shutdown.clone(),
+                "Wi-Fi assist",
+            );
+            let mut ax = Aux {
+                writer: writer.clone(),
+                shutdown: shutdown.clone(),
+                shared: shared.clone(),
+                reader: Some(reader),
+                queue: Arc::default(),
+                sender: None,
+                stats: Arc::default(),
+                probe_bps: 0,
+                recent: VecDeque::new(),
+                tx_prev: 0,
+                promoted: false,
+            };
+            debug!("Wi-Fi assist: tablet connected from {peer}; measuring");
+            ax.probe_bps = probe_throughput(&writer, &shared)? as u64;
+            shared.link_bps.store(ax.probe_bps, Ordering::SeqCst);
+            let (sh, sd) = (shared.clone(), shutdown.clone());
+            ax.sender = Some(auxlink::spawn_sender(
+                ax.queue.clone(),
+                writer,
+                ax.stats.clone(),
+                move || {
+                    sh.closed.store(true, Ordering::SeqCst);
+                    sd();
+                },
+            ));
+            Ok(ax)
+        })();
+        let _ = tx.send(r);
+    });
+}
+
 const PROBE_SEQ: u32 = 0xFFFF_0000;
 
 pub fn hostname() -> String {
@@ -1431,6 +1904,120 @@ mod tests {
         let mut t = touch(contacts);
         gate.filter(&mut t);
         t.contacts.iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn input_from_both_links_is_injected_once_in_order() {
+        let mut st = InputState {
+            gate: TouchGate::default(),
+            gestures: None,
+            last_seq: None,
+        };
+        // USB delivers 1..3, then Wi-Fi delivers the same 1..3, then 4 first.
+        let got: Vec<u16> = [1u16, 2, 3, 1, 2, 3, 4, 4, 5]
+            .into_iter()
+            .filter(|&q| InputSink::fresh(&mut st, q))
+            .collect();
+        assert_eq!(got, vec![1, 2, 3, 4, 5]);
+        // Wraps around.
+        st.last_seq = Some(u16::MAX);
+        assert!(InputSink::fresh(&mut st, 0));
+        assert!(!InputSink::fresh(&mut st, u16::MAX));
+    }
+
+    /// The Wi-Fi assist stream end to end against a fake tablet: connect with
+    /// the token, answer the throughput probe and pings, receive REFINE,
+    /// deliver input copies, then promotion hands over the stream.
+    #[test]
+    fn aux_stream_connects_refines_and_promotes() {
+        use std::net::TcpStream;
+        let token = [5u8; 16];
+        let offer = auxlink::Offer::listen("127.0.0.1", "127.0.0.1".into(), token).unwrap();
+        let port = offer.port;
+        let sink = Arc::new(InputSink::new(Arc::new(Mutex::new(None)), None));
+        let (tx, rx) = std::sync::mpsc::channel();
+        start_aux(offer, sink.clone(), tx);
+
+        // Fake tablet: a wrong token first (rejected), then the right one.
+        let mut bad = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        proto::write_msg(&mut bad, msg::AUX_HELLO, 0, &[0u8; 16]).unwrap();
+        let mut dev = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        proto::write_msg(&mut dev, msg::AUX_HELLO, 0, &token).unwrap();
+        let mut dev_w = dev.try_clone().unwrap();
+        let (got_tx, got_rx) = std::sync::mpsc::channel();
+        let tablet = std::thread::spawn(move || {
+            while let Ok(m) = proto::read_msg(&mut dev) {
+                if m.ty == msg::PING {
+                    let mut c = proto::Cur::new(&m.payload);
+                    let seq = c.u32().unwrap();
+                    c.skip(4).unwrap();
+                    let host_us = c.u64().unwrap();
+                    let mut b = Buf::default();
+                    b.u32(seq).u32(0).u64(host_us).u64(proto::now_us());
+                    proto::write_msg(&mut dev_w, msg::PONG, 0, &b.0).unwrap();
+                } else if m.ty != msg::FILL {
+                    let _ = got_tx.send(m.ty);
+                }
+            }
+        });
+
+        let mut ax = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        assert!(ax.alive());
+        assert!(ax.bps() > 0);
+
+        // Refinement goes out as REFINE.
+        let hdr = TileHeader {
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 64,
+            encoding: proto::ENC_LZ4,
+            format: proto::FMT_RGB888,
+            raw_len: 64 * 64 * 3,
+        };
+        ax.push_refines(
+            4,
+            1,
+            vec![Update::Tile {
+                hdr,
+                data: vec![1, 2, 3],
+            }],
+        );
+        assert_eq!(
+            got_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            msg::REFINE
+        );
+        // Everything refined lately counts as possibly lost if the link dies.
+        assert_eq!(ax.recent.len(), 1);
+
+        // Promotion: the stream keeps working as a primary (reader running).
+        let p = ax.into_primary();
+        assert!(p.unsent.is_empty());
+        assert!(!p.shared.closed.load(Ordering::SeqCst));
+        send(&p.writer, msg::AUX_PROMOTE, 0, &[]).unwrap();
+        assert_eq!(
+            got_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            msg::AUX_PROMOTE
+        );
+        (p.shutdown)();
+        p.reader.join().unwrap().unwrap();
+        tablet.join().unwrap();
+    }
+
+    #[test]
+    fn update_rect_covers_copy_destination() {
+        let u = Update::Copy {
+            src: Rect {
+                x: 100,
+                y: 50,
+                w: 64,
+                h: 32,
+            },
+            dx: -20,
+            dy: 10,
+        };
+        let r = update_rect(&u);
+        assert_eq!((r.x, r.y, r.w, r.h), (80, 60, 64, 32));
     }
 
     #[test]
