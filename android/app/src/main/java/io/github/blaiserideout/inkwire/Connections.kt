@@ -20,7 +20,8 @@ import java.net.Socket
  *  - aoa: the host switches the tablet into Android Open Accessory mode; Android
  *    launches us with the accessory and we read/write its bulk endpoints as an fd.
  *  - adb: we listen on 127.0.0.1:47820; the host runs `adb forward`.
- *  - tcp: with Wi-Fi enabled we listen on all interfaces and advertise _inkwire._tcp.
+ *  - tcp: with Wi-Fi enabled we listen on all interfaces and advertise _inkwire._tcp, with
+ *    TXT host=<id> naming the computer we picked (HostDiscovery); that host connects to us.
  *
  * Connections are never refused while one is active: when a link comes back (USB
  * replugged while running over Wi-Fi), the host opens a second stream and the native
@@ -39,11 +40,19 @@ class Connections(
     private var nsdListener: NsdManager.RegistrationListener? = null
     @Volatile private var allowWifi = false
     @Volatile private var listening = false
+    private var deviceName = ""
+    /** Host id advertised in TXT `host` ("" until one is picked). */
+    private var hostId = ""
+    // An advertisement is being withdrawn; register again once that is done.
+    private var unregistering = false
+    private var readvertise = false
 
     /** (Re)starts the listener. Running sessions are not affected. */
-    fun listen(allowWifi: Boolean, deviceName: String) {
+    fun listen(allowWifi: Boolean, deviceName: String, hostId: String) {
         stopListener()
         this.allowWifi = allowWifi
+        this.deviceName = deviceName
+        this.hostId = hostId
         listening = true
         val bindAddr = if (allowWifi) InetAddress.getByName("0.0.0.0") else InetAddress.getLoopbackAddress()
         val ss = try {
@@ -58,16 +67,42 @@ class Connections(
         }
         server = ss
         if (ss != null) acceptThread = Thread({ acceptLoop(ss) }, "inkwire-accept").apply { start() }
-        if (allowWifi) advertise(deviceName)
+        if (allowWifi) advertise()
         checkAccessories()
+    }
+
+    /** Names the host we want to connect us (re-advertises if it changed). Main thread. */
+    fun setHost(id: String) {
+        if (id == hostId) return
+        hostId = id
+        if (!listening || !allowWifi) return
+        readvertise = true
+        if (!unregistering) readvertiseStep()
+    }
+
+    /** Withdraws the current advertisement, or once none is up, advertises again. */
+    private fun readvertiseStep() {
+        if (!readvertise || !listening || !allowWifi) return
+        if (withdraw()) return  // continues from onServiceUnregistered
+        readvertise = false
+        advertise()
+    }
+
+    /** Starts withdrawing the advertisement; true if one was up. */
+    private fun withdraw(): Boolean {
+        val l = nsdListener ?: return false
+        nsdListener = null
+        return try {
+            (context.getSystemService(Context.NSD_SERVICE) as NsdManager).unregisterService(l)
+            unregistering = true
+            true
+        } catch (_: Exception) { false }
     }
 
     private fun stopListener() {
         listening = false
-        nsdListener?.let {
-            try { (context.getSystemService(Context.NSD_SERVICE) as NsdManager).unregisterService(it) } catch (_: Exception) {}
-        }
-        nsdListener = null
+        readvertise = false
+        withdraw()
         try { server?.close() } catch (_: IOException) {}
         server = null
         acceptThread?.join(500)
@@ -149,7 +184,7 @@ class Connections(
         } catch (_: Exception) { "" }
     }
 
-    private fun advertise(deviceName: String) {
+    private fun advertise() {
         val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
         val info = NsdServiceInfo().apply {
             serviceName = deviceName
@@ -157,12 +192,18 @@ class Connections(
             port = Proto.DEFAULT_PORT
             setAttribute("v", Proto.VERSION)
             setAttribute("name", deviceName)
+            setAttribute("host", hostId)
+        }
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val unregistered = Runnable {
+            unregistering = false
+            readvertiseStep()
         }
         val l = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(i: NsdServiceInfo) { Log.i(TAG, "mDNS registered ${i.serviceName}") }
+            override fun onServiceRegistered(i: NsdServiceInfo) { Log.i(TAG, "mDNS registered ${i.serviceName} (host ${hostId.ifEmpty { "none" }})") }
             override fun onRegistrationFailed(i: NsdServiceInfo, code: Int) { Log.w(TAG, "mDNS failed $code") }
-            override fun onServiceUnregistered(i: NsdServiceInfo) {}
-            override fun onUnregistrationFailed(i: NsdServiceInfo, code: Int) {}
+            override fun onServiceUnregistered(i: NsdServiceInfo) { main.post(unregistered) }
+            override fun onUnregistrationFailed(i: NsdServiceInfo, code: Int) { main.post(unregistered) }
         }
         nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, l)
         nsdListener = l

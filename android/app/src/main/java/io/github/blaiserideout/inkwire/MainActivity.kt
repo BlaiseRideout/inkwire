@@ -52,6 +52,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var holdButton: TextView
     private lateinit var resumeButton: TextView
     private lateinit var qualityToggle: CheckBox
+    private lateinit var wifiToggle: CheckBox
+    private lateinit var hostList: LinearLayout
+    private lateinit var discovery: HostDiscovery
     private lateinit var statsText: TextView
     private var applyingHostPreset = false
     private lateinit var bridge: NativeBridge
@@ -100,10 +103,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         hideSystemBars()
 
         connections = Connections(this, bridge, ::onStatus)
+        discovery = HostDiscovery(this, ::onHosts)
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, handler)
         for (uri in DeviceProbe.REFRESH_SETTINGS) contentResolver.registerContentObserver(uri, false, refreshSettingObserver)
         setUi(Ui.WAITING, if (bridge.ok) null else "Vulkan is not available on this device")
         listen()
+        showHosts(discovery.current, pickedHost())
     }
 
     // ---------------- overlay ----------------
@@ -142,7 +147,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (!applyingHostPreset) bridge.setPreset(if (it) 1 else 0)
         }
         settings.addView(qualityToggle)
-        settings.addView(toggle("Allow Wi-Fi connections", KEY_WIFI, false) { listen() })
+        hostList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        settings.addView(hostList)
+        wifiToggle = toggle("Allow Wi-Fi connections", KEY_WIFI, false) { listen() }
+        settings.addView(wifiToggle)
         settings.addView(toggle("Use Wi-Fi to add bandwidth while on USB", KEY_WIFI_ASSIST, false) {
             statusText.text = "Restart the app to apply"
         })
@@ -213,8 +221,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         holdButton.text = "Hold to end session"
         settings.visibility = if (state == Ui.RECONNECTING) View.GONE else View.VISIBLE
         statusText.text = message ?: when (state) {
-            Ui.WAITING -> if (prefs.getBoolean(KEY_WIFI, false)) "Waiting for the computer (USB or Wi-Fi)"
-                          else "Waiting for the computer (USB)"
+            Ui.WAITING -> {
+                val name = discovery.current.firstOrNull { it.id == pickedHost() }?.name ?: "the computer"
+                if (prefs.getBoolean(KEY_WIFI, false)) "Waiting for $name (USB or Wi-Fi)"
+                else "Waiting for the computer (USB)"
+            }
             Ui.MENU -> "Session menu"
             Ui.RECONNECTING -> "Reconnecting…"
             Ui.ENDED -> "Session ended"
@@ -250,13 +261,64 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (on) statsTick.run()
     }
 
-    private fun listen() = connections.listen(prefs.getBoolean(KEY_WIFI, false), info.name)
+    private fun listen() = connections.listen(prefs.getBoolean(KEY_WIFI, false), info.name, pickedHost())
+
+    // ---------------- computers on the network ----------------
+
+    private fun pickedHost() = pickHost(prefs.getString(KEY_HOST, "").orEmpty(), discovery.current)
+
+    /** Hosts on the network changed: pick one, tell the hosts, refresh the list. */
+    private fun onHosts(hosts: List<HostDiscovery.Host>) {
+        // Wi-Fi connections were never turned on or off by hand: a computer running
+        // Inkwire on this network is reason enough to accept it.
+        if (hosts.isNotEmpty() && !prefs.contains(KEY_WIFI)) wifiToggle.isChecked = true
+        val picked = pickedHost()
+        if (picked.isNotEmpty() && prefs.getString(KEY_HOST, "").isNullOrEmpty()) {
+            prefs.edit().putString(KEY_HOST, picked).apply()
+        }
+        connections.setHost(picked)
+        showHosts(hosts, picked)
+        if (ui == Ui.WAITING && bridge.ok) setUi(Ui.WAITING)
+    }
+
+    /** The user tapped a computer: connect to that one from now on. */
+    private fun chooseHost(h: HostDiscovery.Host) {
+        prefs.edit().putString(KEY_HOST, h.id).apply()
+        if (!wifiToggle.isChecked) wifiToggle.isChecked = true  // listens with the new pick
+        else connections.setHost(h.id)
+        showHosts(discovery.current, h.id)
+        if (ui == Ui.WAITING && bridge.ok) setUi(Ui.WAITING)
+    }
+
+    private fun showHosts(hosts: List<HostDiscovery.Host>, picked: String) {
+        hostList.removeAllViews()
+        hostList.addView(TextView(this).apply {
+            setTextColor(0xFF999999.toInt())
+            setPadding(0, 8, 0, 8)
+            text = if (hosts.isEmpty()) "Looking for computers running Inkwire on this network…"
+                   else "Computers on this network (tap to choose):"
+        })
+        for (h in hosts.distinctBy { it.id }.sortedBy { it.name.lowercase() }) {
+            val mine = h.id == picked
+            hostList.addView(button(
+                (if (mine) "● " else "○ ") + h.name + (if (mine) " (connects automatically)" else "")
+            ).apply {
+                textSize = 16f
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setPadding(32, 20, 32, 20)
+                setBackgroundColor(if (mine) 0xFF2E4A62.toInt() else 0xFF3A3A3A.toInt())
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8 }
+                setOnClickListener { chooseHost(h) }
+            })
+        }
+    }
 
     // ---------------- life cycle ----------------
 
     override fun onStart() {
         super.onStart()
         sendDeviceEvent(Proto.DEV_FOREGROUND)
+        discovery.start()
         handleAccessoryIntent(intent)
         showStats(prefs.getBoolean(KEY_STATS, false))
     }
@@ -265,6 +327,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // Screen off or app hidden: tell the host to pause frames, but keep the stream.
         sendDeviceEvent(Proto.DEV_BACKGROUND)
         handler.removeCallbacks(statsTick)
+        // Only stops looking for computers: our own advertisement stays up, so the
+        // picked host can still (re)connect while we're in the background.
+        discovery.stop()
         super.onStop()
     }
 
@@ -428,6 +493,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     companion object {
         private const val KEY_WIFI = "allow_wifi"
         private const val KEY_WIFI_ASSIST = "wifi_assist"
+        private const val KEY_HOST = "host_id"
         private const val KEY_PALM = "palm_size_check"
         private const val KEY_LOW_LATENCY = "low_latency"
         private const val KEY_QUALITY = "prefer_quality"

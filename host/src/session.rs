@@ -1402,7 +1402,7 @@ impl TouchGate {
 
 const PROBE_SEQ: u32 = 0xFFFF_0000;
 
-fn hostname() -> String {
+pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "linux".into())

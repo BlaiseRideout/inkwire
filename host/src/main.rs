@@ -35,6 +35,10 @@ struct Args {
     /// Tablet's Wi-Fi address (host[:port]); used for --via tcp, and as a fallback when USB is unplugged.
     #[arg(long)]
     addr: Option<String>,
+    /// Don't advertise this computer on the network or look for tablets
+    /// there (mDNS). Wi-Fi then needs --addr, or a USB connection first.
+    #[arg(long)]
+    no_discovery: bool,
     /// TCP port.
     #[arg(long, default_value_t = inkwire_host::proto::DEFAULT_PORT)]
     port: u16,
@@ -218,6 +222,16 @@ fn main() -> Result<()> {
         warn!("not watching for desktop suspend: {e:#}");
     }
 
+    // Tablets on Wi-Fi that picked this computer in the app (no typing of
+    // addresses). Failure is not fatal: USB and --addr still work.
+    let discovery = if a.no_discovery {
+        None
+    } else {
+        let name = session::hostname();
+        inkwire_host::discovery::Discovery::start(&inkwire_host::discovery::host_id(), &name)
+            .inspect_err(|e| warn!("Wi-Fi discovery is off: {e:#}"))
+            .ok()
+    };
     let mut wifi: Vec<String> = a.addr.iter().cloned().collect();
     let mut session_id = new_session_id();
     let mut desk: Option<session::Desk> = None;
@@ -270,11 +284,21 @@ fn main() -> Result<()> {
         // USB first (accessory mode, then adb); fall back to Wi-Fi addresses
         // the tablet told us about.
         let paired = paired_serials(&ctl, a.serial.as_deref());
+        // Wi-Fi: --addr and addresses the tablet sent earlier, then tablets
+        // found on the network that picked this computer.
+        let mut targets = wifi.clone();
+        if let Some(d) = &discovery {
+            for t in d.addrs_for_us() {
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+        }
         let wifi_fallback = |e: anyhow::Error| {
-            if wifi.is_empty() {
+            if targets.is_empty() {
                 Err(e)
             } else {
-                transport::connect_any_tcp(&wifi)
+                transport::connect_any_tcp(&targets)
             }
         };
         let link = match a.via {
@@ -290,7 +314,7 @@ fn main() -> Result<()> {
             }
             Via::Aoa => inkwire_host::aoa::connect(&paired).or_else(wifi_fallback),
             Via::Adb => transport::connect_adb(a.serial.as_deref(), a.port).or_else(wifi_fallback),
-            Via::Tcp => transport::connect_any_tcp(&wifi),
+            Via::Tcp => transport::connect_any_tcp(&targets),
         };
         let link = match link {
             Ok(l) => l,
