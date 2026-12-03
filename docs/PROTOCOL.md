@@ -20,7 +20,7 @@ Bindings, in order of preference:
 |---|---|---|
 | `aoa` | Host puts the device into Android Open Accessory mode (manufacturer `Inkwire`, model `InkwireDesktop`, version `0.1`). The stream is the accessory's bulk IN/OUT endpoint pair. | No adb, no TCP overhead. Fastest on USB 2.0. |
 | `adb` | Device app listens on TCP `127.0.0.1:47820`. Host asks the adb server (`127.0.0.1:5037`) for `host:transport-usb` then `tcp:47820`, and the socket becomes the stream (same as `adb forward`, without a local port). | Default during development. |
-| `tcp` | Device listens on TCP `0.0.0.0:47820` when the user enables Wi-Fi connections, and advertises mDNS/DNS-SD service `_inkwire._tcp` (TXT `v=0.1`, `name=<device name>`). Host connects to it. | Wi-Fi-only mode: the full protocol (video + input) runs over it when USB is absent. |
+| `tcp` | Device listens on TCP `0.0.0.0:47820` when the user enables Wi-Fi connections, and advertises mDNS/DNS-SD service `_inkwire._tcp` (TXT `v=0.1`, `name=<device name>`, `host=<host id>`, §1.2). Host connects to it. | Wi-Fi-only mode: the full protocol (video + input) runs over it when USB is absent. |
 
 **Link selection.** The host prefers USB (`aoa`, then `adb`) as the primary
 stream. If no USB device is present it uses `tcp` as the primary (Wi-Fi
@@ -83,6 +83,23 @@ session; the device returns to its "waiting for host" screen.
   it reconnects as after a lost link if the device is still waiting.
 
 On TCP bindings both sides set `TCP_NODELAY`.
+
+### 1.2 Discovery on Wi-Fi
+
+Nobody types addresses. Both sides use mDNS/DNS-SD on the local network:
+
+- The **host** advertises `_inkwire-host._tcp` (port 47820, unused) with TXT
+  `v=0.1`, `id=<host id>` (16 hex digits, random, kept across restarts) and
+  `name=<host name>`.
+- The **device** browses `_inkwire-host._tcp` and picks one host: the one the
+  user chose or used last, otherwise the only one it sees. It never switches
+  to another host on its own. It puts the pick in its own `_inkwire._tcp`
+  TXT as `host=<id>` (empty while it has none) and re-advertises when it
+  changes.
+- The host browses `_inkwire._tcp` and connects only to devices whose `host`
+  equals its own id, so several computers on one network don't take each
+  other's tablet. The device's `HELLO_DEVICE.wifi_addrs` and a manually given
+  address remain fallbacks.
 
 ## 2. Encoding rules
 

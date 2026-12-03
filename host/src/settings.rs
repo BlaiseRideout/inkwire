@@ -87,3 +87,12 @@ pub fn prefer_quality() -> Option<bool> {
 pub fn set_prefer_quality(q: bool) {
     set("prefer", if q { "quality" } else { "responsiveness" });
 }
+
+/// Stable id this host advertises for Wi-Fi discovery (see discovery.rs).
+pub fn host_id() -> Option<String> {
+    get("host_id").filter(|v| !v.is_empty())
+}
+
+pub fn set_host_id(id: &str) {
+    set("host_id", id);
+}

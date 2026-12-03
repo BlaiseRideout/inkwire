@@ -67,7 +67,7 @@ Plug in the tablet with USB debugging enabled, open the Inkwire app, then:
 ```sh
 inkwire-host                         # adb over USB, tablet's native size and refresh
 inkwire-host --touch-gestures --pan space   # host-side gestures for apps without touch support
-inkwire-host --via tcp --addr 192.168.1.50   # Wi-Fi
+inkwire-host --via tcp --addr 192.168.1.50   # Wi-Fi to a fixed address (usually not needed, see below)
 inkwire-host --help
 ```
 
@@ -111,7 +111,12 @@ By default (`--via auto`) the host uses, in order:
    Android asks whether to open Inkwire for this accessory: tick *always*.
    While Inkwire uses it, the tablet's file transfer (MTP) is unavailable.
 2. **adb** (`adb` installed, USB debugging on).
-3. **Wi-Fi**, at the addresses the tablet announced.
+3. **Wi-Fi**, found on the network with no addresses to type: the host
+   advertises itself over mDNS (`_inkwire-host._tcp`), the app lists the
+   computers it sees and picks the one used last (or the only one, or the one
+   you tap), and the host connects to the tablet that picked it. Also the
+   addresses the tablet sent over USB, and `--addr`. `--no-discovery` turns
+   the mDNS part off (it needs UDP port 5353 open in a firewall).
 
 It moves up this list by itself when it can (replugging, pairing). `--via
 aoa|adb|tcp` limits it to one (plus Wi-Fi as the fallback).

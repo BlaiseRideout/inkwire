@@ -6,6 +6,7 @@ object Proto {
     const val AOA_MANUFACTURER = "Inkwire"
     const val AOA_MODEL = "InkwireDesktop"
     const val MDNS_SERVICE = "_inkwire._tcp"
+    const val MDNS_HOST_SERVICE = "_inkwire-host._tcp"
     const val VERSION = "0.1"
 
     const val MSG_TOUCH = 0x0020

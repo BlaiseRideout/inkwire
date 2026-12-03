@@ -2,6 +2,7 @@ pub mod aoa;
 pub mod autostart;
 pub mod capture;
 pub mod compositor;
+pub mod discovery;
 pub mod encoder;
 pub mod gbm;
 pub mod gestures;

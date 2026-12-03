@@ -10,7 +10,7 @@ wire protocol.
 |---|---|
 | `native/` | Platform-neutral C++17 client core: protocol engine (`session.cpp`), lossless tile decode (`tile_codec.cpp`), Vulkan compositor and swapchain (`compositor.cpp`, `targets.cpp`), PyroWave GPU decode (`pyrowave_stage_impl.cpp`). Built into the app and on Linux for tests. |
 | `app/src/main/cpp/` | JNI bridge (Android surface, session thread). |
-| `app/src/main/java/.../` | Kotlin: `MainActivity` (surface, panel-rate reporting, settings overlay), `InputCapture` (pen/touch/keys to PEN/TOUCH/KEY), `Connections` (AOA, adb, Wi-Fi + mDNS), `DeviceProbe` (capabilities for HELLO_DEVICE). |
+| `app/src/main/java/.../` | Kotlin: `MainActivity` (surface, panel-rate reporting, settings overlay), `InputCapture` (pen/touch/keys to PEN/TOUCH/KEY), `Connections` (AOA, adb, Wi-Fi + mDNS), `HostDiscovery` (finds hosts on the network), `DeviceProbe` (capabilities for HELLO_DEVICE). |
 | `third_party/` | Submodules built from source: PyroWave, Granite (volk, Vulkan backend for PyroWave), LZ4, zstd. No prebuilt binaries. |
 
 ## How a frame gets to the screen
@@ -48,7 +48,11 @@ own tests also crash on lavapipe.
 
 - USB, development: `adb forward tcp:47820 tcp:47820`, open the app, start the host.
 - USB, accessory mode: plug in; the host switches the tablet into AOA and Android offers to open Inkwire.
-- Wi-Fi only: enable "Allow Wi-Fi connections"; the app advertises `_inkwire._tcp`.
+- Wi-Fi only: start the host (e.g. from the tray at login) and open the app. It lists the
+  computers running Inkwire on the network and picks the last one used, or the only one
+  (tap another to switch). "Allow Wi-Fi connections" turns on by itself the first time a
+  computer is found, unless you've set it. The app advertises `_inkwire._tcp` with the
+  picked host's id, and that host connects.
 
 ## Status / to verify on the device
 
