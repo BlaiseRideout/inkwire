@@ -134,11 +134,15 @@ pub enum End {
     Rejected,
 }
 
-/// The previous stream during a link switch: closed with BYE 5 once the new
-/// stream's handshake succeeds.
+/// The previous stream during a link switch. It stays fully alive (its
+/// heartbeat keeps pinging and its reader keeps injecting input) until the
+/// new stream's handshake succeeds; then it's closed with BYE 5. Dropped
+/// without `retire` (the new stream failed), it's just closed.
 pub struct OldLink {
     writer: Writer,
-    shutdown: Box<dyn Fn() + Send + Sync>,
+    shutdown: Arc<dyn Fn() + Send + Sync>,
+    shared: Arc<Shared>,
+    reader: Option<std::thread::JoinHandle<Result<()>>>,
 }
 
 impl OldLink {
@@ -149,7 +153,24 @@ impl OldLink {
             0,
             &proto::encode_bye(proto::bye::REPLACED, "switched link"),
         );
+        // Drop closes it.
+    }
+
+    fn close(&mut self) {
+        let Some(reader) = self.reader.take() else {
+            return;
+        };
+        self.shared.closed.store(true, Ordering::SeqCst);
+        self.shared.ack_cv.notify_all();
+        self.shared.pong_cv.notify_all();
         (self.shutdown)();
+        let _ = reader.join();
+    }
+}
+
+impl Drop for OldLink {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -319,11 +340,6 @@ pub fn run(
         0,
         &proto::encode_hello_host(&hostname(), env!("CARGO_PKG_VERSION"), &a.session_id),
     )?;
-    // The new stream is up: retire the one it replaces.
-    if let Some(old) = previous {
-        info!("switching link: retiring previous stream");
-        old.retire();
-    }
 
     let (width, height) = opts.size.unwrap_or((dev.panel_width, dev.panel_height));
     let max_mhz = opts
@@ -462,6 +478,13 @@ pub fn run(
         link_budget_kbps: (link_bps / 1000.0) as u32,
     };
     send(&writer, msg::CONFIGURE, 0, &cfg.encode())?;
+    // The tablet switches to this stream when it gets CONFIGURE: retire the
+    // one it replaces. (Until now the old stream kept the tablet's session
+    // alive, so a failed switch just closes it.)
+    if let Some(old) = previous {
+        info!("switching link: retiring previous stream");
+        old.retire();
+    }
     let preset_of = |q: bool| {
         if q {
             proto::preset::QUALITY
@@ -533,16 +556,15 @@ pub fn run(
             usb_check = Instant::now();
             if better(kind) {
                 info!("a faster link to the tablet is available; switching to it");
-                // Keep this stream open until the USB handshake succeeds.
+                // Keep this stream open, heartbeat and input included, until
+                // the new stream's handshake succeeds. (Stopping the pings
+                // here would let the tablet time this stream out first.)
                 let old = OldLink {
                     writer: writer.clone(),
-                    shutdown: Box::new({
-                        let s = shutdown.clone();
-                        move || s()
-                    }),
+                    shutdown: shutdown.clone(),
+                    shared: shared.clone(),
+                    reader: Some(reader_thread),
                 };
-                shared.closed.store(true, Ordering::SeqCst);
-                let _ = reader_thread.join();
                 a.ctl.set_status(|s| s.connected = false);
                 return Ok((End::Upgrade, Some(old)));
             }
@@ -1188,9 +1210,7 @@ fn reader_loop(
             }
         }
     };
-    // Pen on the screen, and touch contacts to ignore until they lift.
-    let mut pen_down = false;
-    let mut stale_touch = std::collections::HashSet::<u16>::new();
+    let mut gate = TouchGate::default();
     loop {
         let m = match proto::read_msg(r) {
             Ok(m) => m,
@@ -1231,7 +1251,7 @@ fn reader_loop(
                 // Touch is off while the pen is on the screen (not while it
                 // hovers), and back on the moment it lifts.
                 let touching = p.buttons & proto::pen::TOUCHING != 0;
-                if touching && !pen_down {
+                if gate.pen(touching) {
                     if let Some(g) = gestures.as_mut() {
                         perform(inj, g.cancel_all());
                     } else if let Some(i) = inj.lock().unwrap().as_mut()
@@ -1240,7 +1260,6 @@ fn reader_loop(
                         warn!("touch cancel: {e:#}");
                     }
                 }
-                pen_down = touching;
                 if let Some(i) = inj.lock().unwrap().as_mut()
                     && let Err(e) = i.pen(&p)
                 {
@@ -1251,19 +1270,7 @@ fn reader_loop(
             msg::TOUCH => {
                 let mut t = Touch::decode(&m.payload)?;
                 let t_dev = t.time_us;
-                // Contacts that were down while the pen was on the screen stay
-                // ignored until they lift; new ones after the pen lifts count.
-                t.contacts.retain(|c| {
-                    let stale = pen_down || stale_touch.contains(&c.id);
-                    if stale {
-                        if c.state == proto::TOUCH_DOWN {
-                            stale_touch.insert(c.id);
-                        } else {
-                            stale_touch.remove(&c.id);
-                        }
-                    }
-                    !stale
-                });
+                gate.filter(&mut t);
                 // Palms are the tablet's job: it classifies each contact by size
                 // and shape and sends palms as cancelled (or not at all).
                 if let Some(g) = gestures.as_mut() {
@@ -1278,8 +1285,10 @@ fn reader_loop(
             }
             msg::KEY => {
                 let k = Key::decode(&m.payload)?;
-                if let Some(i) = inj.lock().unwrap().as_mut() {
-                    i.key(k.code, k.pressed)?;
+                if let Some(i) = inj.lock().unwrap().as_mut()
+                    && let Err(e) = i.key(k.code, k.pressed)
+                {
+                    warn!("key inject: {e:#}");
                 }
             }
             msg::PONG => {
@@ -1343,10 +1352,122 @@ fn reader_loop(
     }
 }
 
+/// Touch is off while the pen is on the screen (not while it hovers) and
+/// back on the moment it lifts. Contacts that were down at any point while
+/// the pen touched (including ones already down when it landed, which are
+/// cancelled then) stay ignored until they lift, so a resting palm or finger
+/// doesn't come back as a new touch when it next moves.
+#[derive(Default)]
+struct TouchGate {
+    pen_down: bool,
+    /// Contacts the tablet reports as down right now.
+    down: std::collections::HashSet<u16>,
+    /// Contacts to ignore until they lift.
+    stale: std::collections::HashSet<u16>,
+}
+
+impl TouchGate {
+    /// Pen state from a PEN sample. True when the pen just touched down:
+    /// active touches must be cancelled.
+    fn pen(&mut self, touching: bool) -> bool {
+        let landed = touching && !self.pen_down;
+        self.pen_down = touching;
+        if landed {
+            self.stale.extend(self.down.iter().copied());
+        }
+        landed
+    }
+
+    /// Drop the contacts the desktop must not see.
+    fn filter(&mut self, t: &mut Touch) {
+        t.contacts.retain(|c| {
+            let is_down = c.state == proto::TOUCH_DOWN;
+            if is_down {
+                self.down.insert(c.id);
+            } else {
+                self.down.remove(&c.id);
+            }
+            let stale = self.pen_down || self.stale.contains(&c.id);
+            if stale {
+                if is_down {
+                    self.stale.insert(c.id);
+                } else {
+                    self.stale.remove(&c.id);
+                }
+            }
+            !stale
+        });
+    }
+}
+
 const PROBE_SEQ: u32 = 0xFFFF_0000;
 
 fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "linux".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::{TOUCH_CANCELLED, TOUCH_DOWN, TOUCH_LIFTED, TouchContact};
+
+    fn touch(contacts: &[(u16, u8)]) -> Touch {
+        Touch {
+            time_us: 0,
+            contacts: contacts
+                .iter()
+                .map(|&(id, state)| TouchContact {
+                    id,
+                    state,
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    fn ids(gate: &mut TouchGate, contacts: &[(u16, u8)]) -> Vec<u16> {
+        let mut t = touch(contacts);
+        gate.filter(&mut t);
+        t.contacts.iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn touch_resumes_the_moment_the_pen_lifts() {
+        let mut g = TouchGate::default();
+        assert!(!g.pen(false)); // hover doesn't block touch
+        assert_eq!(ids(&mut g, &[(1, TOUCH_DOWN)]), vec![1]);
+        assert_eq!(ids(&mut g, &[(1, TOUCH_LIFTED)]), vec![1]);
+        assert!(g.pen(true));
+        assert!(ids(&mut g, &[(2, TOUCH_DOWN)]).is_empty());
+        assert!(!g.pen(false));
+        // A new contact right after the lift counts.
+        assert_eq!(ids(&mut g, &[(3, TOUCH_DOWN)]), vec![3]);
+    }
+
+    #[test]
+    fn contacts_from_while_the_pen_touched_stay_ignored_until_they_lift() {
+        let mut g = TouchGate::default();
+        g.pen(true);
+        assert!(ids(&mut g, &[(1, TOUCH_DOWN)]).is_empty());
+        g.pen(false);
+        assert!(ids(&mut g, &[(1, TOUCH_DOWN)]).is_empty());
+        assert!(ids(&mut g, &[(1, TOUCH_LIFTED)]).is_empty());
+        // The id is free again once it lifted.
+        assert_eq!(ids(&mut g, &[(1, TOUCH_DOWN)]), vec![1]);
+    }
+
+    #[test]
+    fn a_still_contact_cancelled_by_the_pen_does_not_come_back() {
+        let mut g = TouchGate::default();
+        assert_eq!(ids(&mut g, &[(1, TOUCH_DOWN)]), vec![1]);
+        // Pen lands (the host cancels contact 1) and lifts while the resting
+        // contact sends nothing.
+        assert!(g.pen(true));
+        g.pen(false);
+        assert!(ids(&mut g, &[(1, TOUCH_DOWN), (2, TOUCH_DOWN)]) == vec![2]);
+        assert!(ids(&mut g, &[(1, TOUCH_CANCELLED)]).is_empty());
+        assert_eq!(ids(&mut g, &[(1, TOUCH_DOWN)]), vec![1]);
+    }
 }
