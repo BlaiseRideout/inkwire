@@ -81,6 +81,9 @@ pub struct Control {
     pub prefer_quality: AtomicBool,
     /// How prefer quality lowers the rate ([`crate::rate::StepDown`] as u8).
     pub step_down: AtomicU8,
+    /// The connected tablet's native refresh (mHz), 0 = none yet; the tray
+    /// offers the step-down modes that differ at this rate.
+    pub native_mhz: AtomicU32,
     /// Bumped when the preset is changed on the desktop, so the session
     /// tells the tablet.
     pub prefer_gen: AtomicU32,
@@ -533,6 +536,7 @@ pub fn run(
     let mut usb_check = Instant::now();
     let mut acc = Acc::default();
     let mut step_down = a.ctl.step_down();
+    a.ctl.native_mhz.store(refresh_mhz, Ordering::SeqCst);
     let mut rc =
         crate::rate::RateCtl::new(&dev.refresh_mhz, refresh_mhz, step_down, Instant::now());
     let mut target_mhz = refresh_mhz;
@@ -778,6 +782,7 @@ pub fn run(
                 target_mhz = t;
             }
         }
+        a.ctl.native_mhz.store(target_mhz, Ordering::SeqCst);
         let sd = a.ctl.step_down();
         if sd != step_down {
             info!("prefer quality now steps down by {}", sd.as_str());

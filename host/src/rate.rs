@@ -56,6 +56,40 @@ impl StepDown {
         Self::ALL.into_iter().find(|m| m.as_str() == s.trim())
     }
 
+    /// The mode actually used at native rate `native_mhz`: where half the
+    /// rate is already at least 60 Hz (a 120 Hz tablet), pacing to 60 is the
+    /// even half rate, so the two are the same option.
+    pub fn effective(self, native_mhz: u32) -> Self {
+        if self == StepDown::Pace60 && half_is_even_floor(native_mhz) {
+            StepDown::Half
+        } else {
+            self
+        }
+    }
+
+    /// The modes worth offering at `native_mhz` (0 = no tablet yet: all).
+    pub fn options(native_mhz: u32) -> Vec<Self> {
+        if half_is_even_floor(native_mhz) {
+            vec![StepDown::Half, StepDown::Panel]
+        } else {
+            Self::ALL.to_vec()
+        }
+    }
+
+    /// Menu label, with the rates of a tablet at `native_mhz` when known.
+    pub fn label(self, native_mhz: u32) -> String {
+        let hz = |m: u32| format!("{:.0}", m as f64 / 1000.0);
+        match (self, native_mhz) {
+            (StepDown::Pace60, 0) => "Sending 60 fps (uneven on a 90 Hz panel)".into(),
+            (StepDown::Pace60, n) => format!("Sending 60 fps (uneven on {} Hz)", hz(n)),
+            (StepDown::Half, 0) => "Sending half rate, evenly (45 fps on 90 Hz)".into(),
+            (StepDown::Half, n) => {
+                format!("Sending {} fps, evenly (half of {} Hz)", hz(n / 2), hz(n))
+            }
+            (StepDown::Panel, _) => "Switching the panel to a lower rate (experimental)".into(),
+        }
+    }
+
     pub fn to_u8(self) -> u8 {
         self as u8
     }
@@ -63,6 +97,10 @@ impl StepDown {
     pub fn from_u8(v: u8) -> Self {
         Self::ALL.get(v as usize).copied().unwrap_or_default()
     }
+}
+
+fn half_is_even_floor(native_mhz: u32) -> bool {
+    native_mhz != 0 && native_mhz / 2 + 500 >= crate::proto::QUALITY_MIN_REFRESH_MHZ
 }
 
 /// Half rate never goes below this.
@@ -82,7 +120,7 @@ pub struct RateCtl {
 impl RateCtl {
     /// `panel` is the device's rate list, `max` the session's chosen rate.
     pub fn new(panel: &[u32], max: u32, mode: StepDown, now: Instant) -> Self {
-        let mut rates: Vec<u32> = if mode == StepDown::Half {
+        let mut rates: Vec<u32> = if mode.effective(max) == StepDown::Half {
             // Only native and exactly half of it: anything in between lands
             // on an uneven vsync cadence.
             if max / 2 >= HALF_MIN_MHZ {
@@ -216,8 +254,13 @@ mod tests {
         );
         // Panel whose lowest rate is above 60 Hz: that is the floor.
         assert_eq!(
-            RateCtl::new(&[90_000, 120_000], 120_000, StepDown::Pace60, t).rates,
+            RateCtl::new(&[90_000, 120_000], 120_000, StepDown::Panel, t).rates,
             vec![120_000, 90_000]
+        );
+        // (Pace60 at 120 Hz is the even half rate, 60, which needs no panel mode.)
+        assert_eq!(
+            RateCtl::new(&[90_000, 120_000], 120_000, StepDown::Pace60, t).rates,
+            vec![120_000, 60_000]
         );
         // 59.94 counts as 60.
         assert_eq!(
@@ -239,6 +282,17 @@ mod tests {
             vec![90_000, 60_000]
         );
         assert_eq!(StepDown::parse("half"), Some(StepDown::Half));
+        // On 120 Hz, pacing to 60 is the even half rate: one option.
+        assert_eq!(
+            RateCtl::new(&RATES, 120_000, StepDown::Pace60, t).rates,
+            vec![120_000, 60_000]
+        );
+        assert_eq!(
+            StepDown::options(120_000),
+            vec![StepDown::Half, StepDown::Panel]
+        );
+        assert_eq!(StepDown::options(90_000).len(), 3);
+        assert_eq!(StepDown::Pace60.effective(90_000), StepDown::Pace60);
         assert_eq!(StepDown::from_u8(StepDown::Panel.to_u8()), StepDown::Panel);
     }
 

@@ -20,6 +20,7 @@ struct Tray {
     autostart: bool,
     prefer_quality: bool,
     step_down: crate::rate::StepDown,
+    native_mhz: u32,
     stats: Vec<String>,
     usb_candidates: Vec<crate::aoa::Candidate>,
 }
@@ -173,32 +174,31 @@ impl ksni::Tray for Tray {
         );
         // How quality lowers the frame rate (only used under quality).
         let q = self.prefer_quality;
+        let opts = crate::rate::StepDown::options(self.native_mhz);
+        let cur = self.step_down.effective(self.native_mhz);
+        let labels: Vec<RadioItem> = opts
+            .iter()
+            .map(|m| RadioItem {
+                label: m.label(self.native_mhz),
+                ..Default::default()
+            })
+            .collect();
         items.push(
             SubMenu {
                 label: "Lower the frame rate by…".into(),
                 enabled: q,
                 submenu: vec![
                     RadioGroup {
-                        selected: self.step_down.to_u8() as usize,
-                        select: Box::new(|t: &mut Self, i| {
-                            let m = crate::rate::StepDown::from_u8(i as u8);
+                        selected: opts.iter().position(|m| *m == cur).unwrap_or(0),
+                        select: Box::new(move |t: &mut Self, i| {
+                            let m = crate::rate::StepDown::options(t.native_mhz)
+                                .get(i)
+                                .copied()
+                                .unwrap_or_default();
                             t.step_down = m;
                             t.ctl.set_step_down(m);
                         }),
-                        options: vec![
-                            RadioItem {
-                                label: "Sending 60 fps (uneven on a 90 Hz panel)".into(),
-                                ..Default::default()
-                            },
-                            RadioItem {
-                                label: "Sending half rate, evenly (45 fps on 90 Hz)".into(),
-                                ..Default::default()
-                            },
-                            RadioItem {
-                                label: "Switching the panel to 60 Hz (experimental)".into(),
-                                ..Default::default()
-                            },
-                        ],
+                        options: labels,
                     }
                     .into(),
                 ],
@@ -271,6 +271,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
         autostart: crate::autostart::is_enabled(),
         prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst),
         step_down: ctl.step_down(),
+        native_mhz: 0,
         stats: Vec::new(),
         usb_candidates: Vec::new(),
     }
@@ -287,6 +288,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
                 let autostart = crate::autostart::is_enabled();
                 let prefer_quality = ctl.prefer_quality.load(Ordering::SeqCst);
                 let step_down = ctl.step_down();
+                let native_mhz = ctl.native_mhz.load(Ordering::SeqCst);
                 let stats = ctl.stats.lock().unwrap().clone();
                 let usb_candidates = ctl.aoa_candidates.lock().unwrap().clone();
                 if handle
@@ -297,6 +299,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
                         t.autostart = autostart;
                         t.prefer_quality = prefer_quality;
                         t.step_down = step_down;
+                        t.native_mhz = native_mhz;
                         t.stats = stats;
                         t.usb_candidates = usb_candidates;
                     })
