@@ -49,6 +49,7 @@ enum inkw_msg_type {
     INKW_AUX_OFFER = 0x0030,
     INKW_AUX_HELLO = 0x0031,
     INKW_REFINE = 0x0032,
+    INKW_AUX_PROMOTE = 0x0033,
 };
 
 enum inkw_codec_bits {

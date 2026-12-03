@@ -70,10 +70,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         try { window.setSustainedPerformanceMode(true) } catch (_: Exception) {}
+        // Pen and touch are read and sent on this thread. Give it the same priority
+        // as the frame decode thread (URGENT_DISPLAY), so heavy decoding on the
+        // tablet's CPU never delays input.
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        } catch (_: Exception) {}
 
         info = DeviceProbe.probe(this)
         bridge = NativeBridge(
-            info, prefs.getBoolean(KEY_WIFI_ASSIST, false), if (prefs.getBoolean(KEY_QUALITY, false)) 1 else 0,
+            info, prefs.getBoolean(KEY_WIFI_ASSIST, true), if (prefs.getBoolean(KEY_QUALITY, false)) 1 else 0,
             ::onConfigure, ::onStatus, ::onEnded, ::onRefresh, ::onPreset,
         )
         input = InputCapture(bridge)
@@ -151,7 +157,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         settings.addView(hostList)
         wifiToggle = toggle("Allow Wi-Fi connections", KEY_WIFI, false) { listen() }
         settings.addView(wifiToggle)
-        settings.addView(toggle("Use Wi-Fi to add bandwidth while on USB", KEY_WIFI_ASSIST, false) {
+        settings.addView(toggle("Use Wi-Fi alongside USB (sharper sooner, keeps going if the cable drops)", KEY_WIFI_ASSIST, true) {
             statusText.text = "Restart the app to apply"
         })
         settings.addView(toggle("Extra palm rejection by contact size (on top of the tablet's own)", KEY_PALM, true) {

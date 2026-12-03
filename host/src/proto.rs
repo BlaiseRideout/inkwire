@@ -37,6 +37,26 @@ pub mod msg {
     pub const AUX_OFFER: u16 = 0x0030;
     pub const AUX_HELLO: u16 = 0x0031;
     pub const REFINE: u16 = 0x0032;
+    pub const AUX_PROMOTE: u16 = 0x0033;
+}
+
+/// Input messages (`TOUCH`, `PEN`, `KEY`) carry a sequence number in the
+/// header's `flags`, so the same message arriving over both links is
+/// injected once (PROTOCOL.md §7, §8).
+pub fn is_input(ty: u16) -> bool {
+    matches!(ty, msg::TOUCH | msg::PEN | msg::KEY)
+}
+
+/// `a` comes after `b` in a wrapping u16 sequence.
+pub fn seq16_after(a: u16, b: u16) -> bool {
+    (a.wrapping_sub(b) as i16) > 0
+}
+
+/// `AUX_OFFER` payload (§8).
+pub fn encode_aux_offer(port: u16, token: &[u8; 16], addrs: &str) -> Vec<u8> {
+    let mut b = Buf::default();
+    b.u16(port).u16(0).bytes(token).string(addrs);
+    b.0
 }
 
 pub mod codec {

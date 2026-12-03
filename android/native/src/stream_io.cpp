@@ -101,4 +101,26 @@ bool FdWriter::send2(uint16_t type, const void *a, uint32_t alen, const void *b,
     return write_all(scratch_.data(), scratch_.size());
 }
 
+bool FdWriter::send_flags(uint16_t type, uint16_t flags, const void *payload, uint32_t len) {
+    std::lock_guard<std::mutex> lock(mu_);
+    inkw_header h{type, flags, len};
+    scratch_.resize(sizeof(h) + len);
+    std::memcpy(scratch_.data(), &h, sizeof(h));
+    if (len) std::memcpy(scratch_.data() + sizeof(h), payload, len);
+    return write_all(scratch_.data(), scratch_.size());
+}
+
+bool FdWriter::try_send(uint16_t type, uint16_t flags, const void *payload, uint32_t len) {
+    std::lock_guard<std::mutex> lock(mu_);
+    inkw_header h{type, flags, len};
+    scratch_.resize(sizeof(h) + len);
+    std::memcpy(scratch_.data(), &h, sizeof(h));
+    if (len) std::memcpy(scratch_.data() + sizeof(h), payload, len);
+    for (;;) {
+        ssize_t w = ::send(fd_, scratch_.data(), scratch_.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w < 0 && errno == EINTR) continue;
+        return w == ssize_t(scratch_.size());
+    }
+}
+
 }  // namespace inkwire

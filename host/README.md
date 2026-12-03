@@ -121,6 +121,15 @@ By default (`--via auto`) the host uses, in order:
 It moves up this list by itself when it can (replugging, pairing). `--via
 aoa|adb|tcp` limits it to one (plus Wi-Fi as the fallback).
 
+**USB and Wi-Fi together ("Wi-Fi assist").** When the tablet is on USB and
+also allows Wi-Fi, the host connects over both: USB carries new frames,
+Wi-Fi carries the lossless clean-up of areas sent compressed, and input
+comes over both (whichever is faster wins, each event is used once). If the
+cable is pulled, the session continues over Wi-Fi at once, with no
+reconnect and no full repaint; plugging back in moves it back to USB. The
+tablet's *Use Wi-Fi alongside USB* setting and the host's
+`--no-wifi-assist` turn it off.
+
 ## Disconnects, sleep and ending a session
 
 - **Tray icon** (StatusNotifierItem: Waybar's `tray` module, KDE, GNOME with

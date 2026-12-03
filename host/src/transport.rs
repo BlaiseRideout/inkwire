@@ -43,7 +43,7 @@ fn tcp(addr: SocketAddr, kind: &'static str) -> Result<Link> {
     })
 }
 
-fn set_sndbuf(s: &TcpStream, bytes: i32) -> std::io::Result<()> {
+pub fn set_sndbuf(s: &TcpStream, bytes: i32) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let r = unsafe {
         libc::setsockopt(

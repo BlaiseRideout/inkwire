@@ -530,9 +530,12 @@ fn dump(path: &str, fb: &[u8], w: u32, h: u32) -> Result<()> {
 /// A diagonal pen stroke with rising pressure, hover before and after.
 fn pen_stroke(w: Arc<Mutex<BufWriter<std::net::TcpStream>>>, fw: u32, fh: u32) {
     std::thread::sleep(Duration::from_millis(500));
+    // Input messages carry a sequence number in `flags` (PROTOCOL.md §7).
+    let seq = std::cell::Cell::new(0u16);
     let send = |p: Pen| {
+        seq.set(seq.get().wrapping_add(1));
         let mut w = w.lock().unwrap();
-        let _ = proto::write_msg(&mut *w, msg::PEN, 0, &p.encode());
+        let _ = proto::write_msg(&mut *w, msg::PEN, seq.get(), &p.encode());
         let _ = w.flush();
     };
     let n = 120;

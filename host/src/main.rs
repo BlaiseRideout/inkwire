@@ -39,6 +39,11 @@ struct Args {
     /// there (mDNS). Wi-Fi then needs --addr, or a USB connection first.
     #[arg(long)]
     no_discovery: bool,
+    /// Don't use Wi-Fi alongside USB (by default, when the tablet allows
+    /// Wi-Fi, refinement and a copy of the input also go over it, and it
+    /// takes over at once if the cable is pulled).
+    #[arg(long)]
+    no_wifi_assist: bool,
     /// TCP port.
     #[arg(long, default_value_t = inkwire_host::proto::DEFAULT_PORT)]
     port: u16,
@@ -186,7 +191,18 @@ fn main() -> Result<()> {
             other => anyhow::bail!("--pan must be middle or space, not {other}"),
         },
         stats_log: a.stats,
+        wifi_assist: !a.no_wifi_assist,
     };
+    // Encoder worker threads run slightly below normal priority, so the
+    // thread that injects pen and touch input always wins a busy CPU.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("inkwire-enc{i}"))
+        .start_handler(|_| unsafe {
+            // On Linux this applies to the calling thread only.
+            let cur = libc::getpriority(libc::PRIO_PROCESS, 0);
+            libc::setpriority(libc::PRIO_PROCESS, 0, cur + 2);
+        })
+        .build_global();
     let ctl = Arc::new(Control::default());
     let prefer_quality = match a.prefer {
         Some(p) => matches!(p, Prefer::Quality),
