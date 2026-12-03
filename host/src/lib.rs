@@ -12,6 +12,7 @@ pub mod input;
 pub mod proto;
 pub mod pyrowave;
 pub mod rate;
+pub mod restart;
 pub mod session;
 pub mod settings;
 pub mod sleep;

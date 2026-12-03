@@ -177,6 +177,9 @@ fn main() -> Result<()> {
     if let Some(v) = a.autostart {
         return inkwire_host::autostart::set(matches!(v, OnOff::On));
     }
+    // Before any thread starts (reads and clears an environment variable).
+    let start_idle = inkwire_host::restart::take_start_idle();
+    inkwire_host::restart::init();
     let Some(_lock) = inkwire_host::autostart::single_instance() else {
         info!("inkwire-host is already running");
         return Ok(());
@@ -233,6 +236,10 @@ fn main() -> Result<()> {
         None => inkwire_host::settings::step_down().unwrap_or_default(),
     };
     ctl.step_down.store(step_down.to_u8(), Ordering::SeqCst);
+    if start_idle {
+        // Restarted on a new version after the session was ended on purpose.
+        ctl.idle.store(true, Ordering::SeqCst);
+    }
     *ctl.aoa_paired.lock().unwrap() = inkwire_host::settings::aoa_paired();
     if !matches!(a.via, Via::Adb | Via::Tcp) {
         watch_usb_candidates(ctl.clone());
@@ -283,6 +290,7 @@ fn main() -> Result<()> {
     let mut upgrade_from: Option<&'static str> = None;
     let upgrade_block = Arc::new(std::sync::Mutex::new(None::<Instant>));
     let mut waiting_logged = false;
+    let mut restart_logged = false;
     loop {
         if ctl.quit.load(Ordering::SeqCst) {
             break;
@@ -291,6 +299,23 @@ fn main() -> Result<()> {
             ctl.suspend_handled.store(true, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(200));
             continue;
+        }
+        // A new binary was installed (install.sh sent SIGUSR1). Switch to it
+        // only between sessions: never while the virtual monitor exists,
+        // including the grace period while the tablet reconnects.
+        if inkwire_host::restart::requested() {
+            if desk.is_none() && old.is_none() && grace_until.is_none() {
+                info!(
+                    "switching to the newly installed {}",
+                    inkwire_host::restart::exe_path().display()
+                );
+                let e = inkwire_host::restart::reexec(ctl.idle.load(Ordering::SeqCst));
+                error!("could not start the new version ({e}); keeping this one");
+                restart_logged = false;
+            } else if !restart_logged {
+                info!("a new version was installed; switching to it when this session ends");
+                restart_logged = true;
+            }
         }
         if ctl.idle.load(Ordering::SeqCst) {
             if ctl.connect.swap(false, Ordering::SeqCst) {

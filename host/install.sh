@@ -57,6 +57,38 @@ if [ -n "$autostart" ]; then
     "$bin" --autostart "$autostart"
 fi
 
+# A host that is already running keeps the old binary until it restarts.
+# Ask it to switch (SIGUSR1): it does so at once if no tablet session is
+# active, otherwise when the session ends, so a session is never cut off.
+switch_running_host() {
+    local pid exe caught n
+    for pid in $(pgrep -u "$(id -u)" -x inkwire-host 2>/dev/null); do
+        exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+        case "$exe" in *" (deleted)") ;; *) continue ;; esac   # already current
+        # Hosts from before this feature don't handle SIGUSR1 (it would
+        # kill them, maybe mid-session): only signal one that catches it.
+        caught=$(awk '/^SigCgt:/ {print $2}' "/proc/$pid/status" 2>/dev/null)
+        if [ -z "$caught" ] || [ $(( 0x$caught & (1 << 9) )) -eq 0 ]; then
+            echo "Note: the running Inkwire host is an older version that can't switch by itself."
+            echo "      Quit it from the tray and start Inkwire again when no session is active."
+            continue
+        fi
+        kill -USR1 "$pid" 2>/dev/null || continue
+        for n in $(seq 50); do
+            exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || break
+            case "$exe" in *" (deleted)") sleep 0.1 ;; *) break ;; esac
+        done
+        case "$exe" in
+            "") echo "Note: the running Inkwire host exited instead of restarting; start Inkwire again." ;;
+            *" (deleted)")
+                echo "A tablet session is active, so the running host keeps the old version for now."
+                echo "It switches to the new one by itself when the session ends." ;;
+            *) echo "Restarted the running Inkwire host on the new version." ;;
+        esac
+    done
+}
+command -v pgrep >/dev/null && switch_running_host
+
 if [ "$uinput" = 1 ]; then
     echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' |
         sudo tee /etc/udev/rules.d/60-inkwire-uinput.rules >/dev/null
