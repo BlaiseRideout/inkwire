@@ -78,7 +78,7 @@ struct SessionCallbacks {
     // SET_REFRESH: the host wants a different panel refresh rate (live, no reset).
     std::function<void(uint32_t refresh_mhz)> on_refresh;
     // PREFERENCES from the host (tray toggle): keep the tablet menu in sync.
-    std::function<void(uint8_t preset)> on_preset;
+    std::function<void(uint8_t preset, uint8_t flags)> on_preset;
     // The session is over. kind is an EndKind; message is for the UI.
     std::function<void(int kind, const std::string &message)> on_ended;
     // Per frame, on the receive thread: time from the frame's first byte to its

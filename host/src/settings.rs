@@ -88,6 +88,22 @@ pub fn set_prefer_quality(q: bool) {
     set("prefer", if q { "quality" } else { "responsiveness" });
 }
 
+/// How prefer quality lowers the frame rate, if saved.
+pub fn step_down() -> Option<crate::rate::StepDown> {
+    crate::rate::StepDown::parse(&get("step_down")?)
+}
+
+pub fn set_step_down(m: crate::rate::StepDown) {
+    set("step_down", m.as_str());
+}
+
+/// Whether the virtual monitor follows the tablet's panel when step-down
+/// mode "panel" switches it (`panel_switch_monitor = off` keeps the monitor
+/// at the native rate and only paces sends, in case the mode change hitches).
+pub fn panel_switch_monitor() -> bool {
+    get("panel_switch_monitor").is_none_or(|v| v.trim() != "off")
+}
+
 /// Stable id this host advertises for Wi-Fi discovery (see discovery.rs).
 pub fn host_id() -> Option<String> {
     get("host_id").filter(|v| !v.is_empty())

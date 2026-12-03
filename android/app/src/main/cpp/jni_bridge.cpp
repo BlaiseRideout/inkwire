@@ -268,12 +268,12 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
         hint.set_refresh(mhz);  // the host's stream rate sets the frame budget
         call_int(on_refresh, int(mhz));
     };
-    cb.on_preset = [=](uint8_t v) {
+    cb.on_preset = [=](uint8_t v, uint8_t flags) {
         {
             std::lock_guard<std::mutex> lock(a->mu);
             a->info.preset = v;  // new connections announce the latest choice
         }
-        call_int(on_preset, v);
+        call_int(on_preset, v | (int(flags) << 8));  // Kotlin unpacks
     };
     Session session(&a->ctx, info, cb);
     self = &session;

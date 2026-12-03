@@ -1,7 +1,7 @@
 //! "Prefer quality" refresh control (PROTOCOL.md 4.7): when frames stop
-//! fitting the link at the current refresh, step down to the next rate the
-//! panel offers (never below 60 Hz) before letting PyroWave compress; step
-//! back up once frames would fit at the higher rate again.
+//! fitting the link at the current refresh, step down to a lower rate (see
+//! [`StepDown`]) before letting PyroWave compress; step back up once frames
+//! would fit at the higher rate again.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -22,6 +22,90 @@ const FLAP_WINDOW: Duration = Duration::from_secs(10);
 /// that rate's budget.
 const UP_HEADROOM: f64 = 0.8;
 
+/// How prefer quality lowers the frame rate (a host setting, chosen in the
+/// tray or with `--step-down`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StepDown {
+    /// Send at the panel's next lower rate (never below 60 Hz) while the
+    /// panel and virtual monitor stay at the native rate. 60 fps on a 90 Hz
+    /// panel lands on an uneven 2-1 vsync cadence.
+    #[default]
+    Pace60,
+    /// Send at exactly half the native rate (45 fps on 90 Hz), every other
+    /// vsync: lower, but evenly spaced.
+    Half,
+    /// Experimental: switch the tablet's panel (only when Android says the
+    /// switch is seamless) and the virtual monitor to the panel's next lower
+    /// rate (not below 60 Hz) during heavy motion, and back when it calms.
+    /// Without a seamless switch it behaves like `Pace60`.
+    Panel,
+}
+
+impl StepDown {
+    pub const ALL: [StepDown; 3] = [StepDown::Pace60, StepDown::Half, StepDown::Panel];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StepDown::Pace60 => "pace60",
+            StepDown::Half => "half",
+            StepDown::Panel => "panel",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == s.trim())
+    }
+
+    /// The mode actually used at native rate `native_mhz`: where half the
+    /// rate is already at least 60 Hz (a 120 Hz tablet), pacing to 60 is the
+    /// even half rate, so the two are the same option.
+    pub fn effective(self, native_mhz: u32) -> Self {
+        if self == StepDown::Pace60 && half_is_even_floor(native_mhz) {
+            StepDown::Half
+        } else {
+            self
+        }
+    }
+
+    /// The modes worth offering at `native_mhz` (0 = no tablet yet: all).
+    pub fn options(native_mhz: u32) -> Vec<Self> {
+        if half_is_even_floor(native_mhz) {
+            vec![StepDown::Half, StepDown::Panel]
+        } else {
+            Self::ALL.to_vec()
+        }
+    }
+
+    /// Menu label, with the rates of a tablet at `native_mhz` when known.
+    pub fn label(self, native_mhz: u32) -> String {
+        let hz = |m: u32| format!("{:.0}", m as f64 / 1000.0);
+        match (self, native_mhz) {
+            (StepDown::Pace60, 0) => "Sending 60 fps (uneven on a 90 Hz panel)".into(),
+            (StepDown::Pace60, n) => format!("Sending 60 fps (uneven on {} Hz)", hz(n)),
+            (StepDown::Half, 0) => "Sending half rate, evenly (45 fps on 90 Hz)".into(),
+            (StepDown::Half, n) => {
+                format!("Sending {} fps, evenly (half of {} Hz)", hz(n / 2), hz(n))
+            }
+            (StepDown::Panel, _) => "Switching the panel to a lower rate (experimental)".into(),
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        Self::ALL.get(v as usize).copied().unwrap_or_default()
+    }
+}
+
+fn half_is_even_floor(native_mhz: u32) -> bool {
+    native_mhz != 0 && native_mhz / 2 + 500 >= crate::proto::QUALITY_MIN_REFRESH_MHZ
+}
+
+/// Half rate never goes below this.
+const HALF_MIN_MHZ: u32 = 20_000;
+
 pub struct RateCtl {
     /// Allowed rates, highest first; `rates[0]` is the session's rate.
     rates: Vec<u32>,
@@ -35,14 +119,24 @@ pub struct RateCtl {
 
 impl RateCtl {
     /// `panel` is the device's rate list, `max` the session's chosen rate.
-    pub fn new(panel: &[u32], max: u32, now: Instant) -> Self {
-        let lowest = panel.iter().copied().min().unwrap_or(max);
-        let floor = crate::proto::QUALITY_MIN_REFRESH_MHZ.max(lowest);
-        let mut rates: Vec<u32> = panel
-            .iter()
-            .copied()
-            .filter(|&r| r <= max && r + 500 >= floor)
-            .collect();
+    pub fn new(panel: &[u32], max: u32, mode: StepDown, now: Instant) -> Self {
+        let mut rates: Vec<u32> = if mode.effective(max) == StepDown::Half {
+            // Only native and exactly half of it: anything in between lands
+            // on an uneven vsync cadence.
+            if max / 2 >= HALF_MIN_MHZ {
+                vec![max / 2]
+            } else {
+                vec![]
+            }
+        } else {
+            let lowest = panel.iter().copied().min().unwrap_or(max);
+            let floor = crate::proto::QUALITY_MIN_REFRESH_MHZ.max(lowest);
+            panel
+                .iter()
+                .copied()
+                .filter(|&r| r <= max && r + 500 >= floor)
+                .collect()
+        };
         rates.push(max);
         rates.sort_unstable_by(|a, b| b.cmp(a));
         rates.dedup_by(|a, b| a.abs_diff(*b) < 500);
@@ -150,27 +244,73 @@ mod tests {
     #[test]
     fn rates_respect_max_and_60hz_floor() {
         let t = Instant::now();
-        assert_eq!(RateCtl::new(&RATES, 90_000, t).rates, vec![90_000, 60_000]);
         assert_eq!(
-            RateCtl::new(&[60_000, 90_000], 60_000, t).rates,
+            RateCtl::new(&RATES, 90_000, StepDown::Pace60, t).rates,
+            vec![90_000, 60_000]
+        );
+        assert_eq!(
+            RateCtl::new(&[60_000, 90_000], 60_000, StepDown::Pace60, t).rates,
             vec![60_000]
         );
         // Panel whose lowest rate is above 60 Hz: that is the floor.
         assert_eq!(
-            RateCtl::new(&[90_000, 120_000], 120_000, t).rates,
+            RateCtl::new(&[90_000, 120_000], 120_000, StepDown::Panel, t).rates,
             vec![120_000, 90_000]
+        );
+        // (Pace60 at 120 Hz is the even half rate, 60, which needs no panel mode.)
+        assert_eq!(
+            RateCtl::new(&[90_000, 120_000], 120_000, StepDown::Pace60, t).rates,
+            vec![120_000, 60_000]
         );
         // 59.94 counts as 60.
         assert_eq!(
-            RateCtl::new(&[59_940, 90_000], 90_000, t).rates,
+            RateCtl::new(&[59_940, 90_000], 90_000, StepDown::Pace60, t).rates,
             vec![90_000, 59_940]
         );
     }
 
     #[test]
+    fn half_rate_is_exactly_half() {
+        let t = Instant::now();
+        let r = |max| RateCtl::new(&RATES, max, StepDown::Half, t).rates;
+        assert_eq!(r(90_000), vec![90_000, 45_000]);
+        assert_eq!(r(120_000), vec![120_000, 60_000]);
+        assert_eq!(r(59_940), vec![59_940, 29_970]);
+        // Panel mode uses the panel's own rates, like Pace60.
+        assert_eq!(
+            RateCtl::new(&RATES, 90_000, StepDown::Panel, t).rates,
+            vec![90_000, 60_000]
+        );
+        assert_eq!(StepDown::parse("half"), Some(StepDown::Half));
+        // On 120 Hz, pacing to 60 is the even half rate: one option.
+        assert_eq!(
+            RateCtl::new(&RATES, 120_000, StepDown::Pace60, t).rates,
+            vec![120_000, 60_000]
+        );
+        assert_eq!(
+            StepDown::options(120_000),
+            vec![StepDown::Half, StepDown::Panel]
+        );
+        assert_eq!(StepDown::options(90_000).len(), 3);
+        assert_eq!(StepDown::Pace60.effective(90_000), StepDown::Pace60);
+        assert_eq!(StepDown::from_u8(StepDown::Panel.to_u8()), StepDown::Panel);
+    }
+
+    #[test]
+    fn half_rate_steps_down_and_up() {
+        let t0 = Instant::now();
+        let mut rc = RateCtl::new(&RATES, 90_000, StepDown::Half, t0);
+        let ms = |n| t0 + Duration::from_millis(n);
+        rc.frame(ms(1100), true, true, 0, budget);
+        assert_eq!(rc.frame(ms(1200), true, true, 0, budget), Some(45_000));
+        assert_eq!(rc.frame(ms(6000), true, false, 1000, budget), None);
+        assert_eq!(rc.tick(ms(9100), true), Some(90_000));
+    }
+
+    #[test]
     fn steps_down_before_compressing_then_back_up() {
         let t0 = Instant::now();
-        let mut rc = RateCtl::new(&RATES, 90_000, t0);
+        let mut rc = RateCtl::new(&RATES, 90_000, StepDown::Pace60, t0);
         let ms = |n| t0 + Duration::from_millis(n);
         // One over-budget frame is a blip; two within a second step down.
         assert_eq!(rc.frame(ms(1100), true, true, 0, budget), None);
@@ -192,7 +332,7 @@ mod tests {
     #[test]
     fn responsiveness_never_steps_down_and_returns_to_max() {
         let t0 = Instant::now();
-        let mut rc = RateCtl::new(&RATES, 90_000, t0);
+        let mut rc = RateCtl::new(&RATES, 90_000, StepDown::Pace60, t0);
         let ms = |n| t0 + Duration::from_millis(n);
         assert_eq!(rc.frame(ms(1100), false, true, 0, budget), None);
         assert_eq!(rc.frame(ms(1200), false, true, 0, budget), None);
@@ -206,7 +346,7 @@ mod tests {
     #[test]
     fn flapping_backs_off() {
         let t0 = Instant::now();
-        let mut rc = RateCtl::new(&RATES, 90_000, t0);
+        let mut rc = RateCtl::new(&RATES, 90_000, StepDown::Pace60, t0);
         let ms = |n| t0 + Duration::from_millis(n);
         rc.frame(ms(1100), true, true, 0, budget);
         assert_eq!(rc.frame(ms(1200), true, true, 0, budget), Some(60_000));

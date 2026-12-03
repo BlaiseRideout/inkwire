@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
 use std::collections::VecDeque;
 use std::io::{BufWriter, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,11 @@ pub struct Control {
     /// "Prefer quality" preset (PROTOCOL.md 4.7): step the refresh down
     /// before compressing. Otherwise "prefer responsiveness".
     pub prefer_quality: AtomicBool,
+    /// How prefer quality lowers the rate ([`crate::rate::StepDown`] as u8).
+    pub step_down: AtomicU8,
+    /// The connected tablet's native refresh (mHz), 0 = none yet; the tray
+    /// offers the step-down modes that differ at this rate.
+    pub native_mhz: AtomicU32,
     /// Bumped when the preset is changed on the desktop, so the session
     /// tells the tablet.
     pub prefer_gen: AtomicU32,
@@ -119,6 +124,17 @@ impl Control {
         self.prefer_quality.store(q, Ordering::SeqCst);
         self.prefer_gen.fetch_add(1, Ordering::SeqCst);
         crate::settings::set_prefer_quality(q);
+    }
+
+    /// Change how prefer quality steps down (tray): save it, tell the tablet.
+    pub fn set_step_down(&self, m: crate::rate::StepDown) {
+        self.step_down.store(m.to_u8(), Ordering::SeqCst);
+        self.prefer_gen.fetch_add(1, Ordering::SeqCst);
+        crate::settings::set_step_down(m);
+    }
+
+    pub fn step_down(&self) -> crate::rate::StepDown {
+        crate::rate::StepDown::from_u8(self.step_down.load(Ordering::SeqCst))
     }
 
     pub fn set_status(&self, f: impl FnOnce(&mut Status)) {
@@ -486,20 +502,22 @@ pub fn run(
         info!("switching link: retiring previous stream");
         old.retire();
     }
-    let preset_of = |q: bool| {
-        if q {
+    let prefs_of = |ctl: &Control| {
+        let q = ctl.prefer_quality.load(Ordering::SeqCst);
+        let preset = if q {
             proto::preset::QUALITY
         } else {
             proto::preset::RESPONSIVENESS
-        }
+        };
+        let flags = if q && ctl.step_down() == crate::rate::StepDown::Panel {
+            proto::pref_flags::PANEL_FOLLOWS
+        } else {
+            0
+        };
+        proto::encode_preferences(preset, flags)
     };
     let mut sent_gen = a.ctl.prefer_gen.load(Ordering::SeqCst);
-    send(
-        &writer,
-        msg::PREFERENCES,
-        0,
-        &proto::encode_preferences(preset_of(a.ctl.prefer_quality.load(Ordering::SeqCst))),
-    )?;
+    send(&writer, msg::PREFERENCES, 0, &prefs_of(a.ctl))?;
     let mut link_name = if is_usb { "USB" } else { "Wi-Fi" };
     a.ctl.set_status(|s| {
         s.connected = true;
@@ -517,7 +535,10 @@ pub fn run(
     let mut stats_t = Instant::now();
     let mut usb_check = Instant::now();
     let mut acc = Acc::default();
-    let mut rc = crate::rate::RateCtl::new(&dev.refresh_mhz, refresh_mhz, Instant::now());
+    let mut step_down = a.ctl.step_down();
+    a.ctl.native_mhz.store(refresh_mhz, Ordering::SeqCst);
+    let mut rc =
+        crate::rate::RateCtl::new(&dev.refresh_mhz, refresh_mhz, step_down, Instant::now());
     let mut target_mhz = refresh_mhz;
     let mut cur_mhz = refresh_mhz;
     // The virtual monitor always runs at the tablet's native rate, so apps
@@ -528,7 +549,11 @@ pub fn run(
     // The tablet never changes its panel for us: we follow it.
     let mut modes = dev.refresh_mhz.clone();
     let mut last_panel = 0u32;
+    let mut last_target_panel = 0u32;
     let mut last_frame = Instant::now();
+    // When the last capture became ready: even pacing at a whole fraction of
+    // the monitor's rate is timed from it.
+    let mut last_capture = Instant::now();
     let mut still = false;
     // Areas each not-yet-acknowledged frame touched: re-sent if its link dies.
     let mut unacked: VecDeque<(u32, Vec<Rect>)> = VecDeque::new();
@@ -722,12 +747,27 @@ pub fn run(
                 "tablet refresh setting changed: now {:.2} Hz (modes {modes:?})",
                 t as f64 / 1000.0
             );
-            rc = crate::rate::RateCtl::new(&modes, t, Instant::now());
+            rc = crate::rate::RateCtl::new(&modes, t, step_down, Instant::now());
             target_mhz = t;
         }
         let panel = shared.device_refresh_mhz.load(Ordering::SeqCst);
+        // Step-down mode "panel": the tablet switched its panel to the rate we
+        // stream at. That's our own step, not a new refresh setting.
+        let panel_switched = step_down == crate::rate::StepDown::Panel
+            && panel != 0
+            && cur_mhz + 500 < target_mhz
+            && panel.abs_diff(cur_mhz) < 500;
         if panel != 0 && panel != last_panel {
             last_panel = panel;
+            if panel_switched {
+                info!(
+                    "tablet panel switched to {:.2} Hz (step down)",
+                    panel as f64 / 1000.0
+                );
+            }
+        }
+        if panel != 0 && panel != last_target_panel && !panel_switched {
+            last_target_panel = panel;
             let t = if panel <= max_mhz.saturating_add(500) {
                 panel
             } else {
@@ -738,9 +778,16 @@ pub fn run(
                     "tablet panel now runs at {:.2} Hz; following it",
                     panel as f64 / 1000.0
                 );
-                rc = crate::rate::RateCtl::new(&modes, t, Instant::now());
+                rc = crate::rate::RateCtl::new(&modes, t, step_down, Instant::now());
                 target_mhz = t;
             }
+        }
+        a.ctl.native_mhz.store(target_mhz, Ordering::SeqCst);
+        let sd = a.ctl.step_down();
+        if sd != step_down {
+            info!("prefer quality now steps down by {}", sd.as_str());
+            step_down = sd;
+            rc = crate::rate::RateCtl::new(&modes, target_mhz, step_down, Instant::now());
         }
         let peer = shared.peer_preset.swap(u32::MAX, Ordering::SeqCst);
         if peer != u32::MAX {
@@ -755,12 +802,7 @@ pub fn run(
         let g = a.ctl.prefer_gen.load(Ordering::SeqCst);
         if g != sent_gen {
             sent_gen = g;
-            let _ = send(
-                &writer,
-                msg::PREFERENCES,
-                0,
-                &proto::encode_preferences(preset_of(a.ctl.prefer_quality.load(Ordering::SeqCst))),
-            );
+            let _ = send(&writer, msg::PREFERENCES, 0, &prefs_of(a.ctl));
         }
         let prefer_quality = a.ctl.prefer_quality.load(Ordering::SeqCst);
         let mut want = rc.tick(Instant::now(), prefer_quality);
@@ -776,16 +818,29 @@ pub fn run(
         if let Some(new) = want {
             switch_refresh(&writer, &mut cur_mhz, new, why);
         }
-        if target_mhz.abs_diff(vout_mhz) >= 500 {
+        // The virtual monitor runs at the tablet's native rate, except while
+        // step-down mode "panel" has actually switched the panel lower: then
+        // it follows, so desktop apps draw at the rate that's shown.
+        let want_vout = if panel_switched && crate::settings::panel_switch_monitor() {
+            cur_mhz
+        } else {
+            target_mhz
+        };
+        if want_vout.abs_diff(vout_mhz) >= 500 {
             info!(
-                "virtual monitor {:.0} → {:.0} Hz (tablet's native rate)",
+                "virtual monitor {:.0} → {:.0} Hz ({})",
                 vout_mhz as f64 / 1000.0,
-                target_mhz as f64 / 1000.0
+                want_vout as f64 / 1000.0,
+                if want_vout == target_mhz {
+                    "tablet's native rate"
+                } else {
+                    "following the tablet's panel"
+                }
             );
-            if let Err(e) = d.vout.set_refresh(target_mhz) {
+            if let Err(e) = d.vout.set_refresh(want_vout) {
                 warn!("could not change the virtual monitor's refresh: {e:#}");
             }
-            vout_mhz = target_mhz;
+            vout_mhz = want_vout;
         }
         let bps = shared.link_bps.load(Ordering::SeqCst);
         budget = budget_at(bps, cur_mhz);
@@ -820,7 +875,22 @@ pub fn run(
         // monitor): pace captures. Skipped compositor frames aren't lost: the
         // next capture's damage covers everything since the last one.
         let interval = Duration::from_micros(1_000_000_000 / cur_mhz.max(1) as u64);
-        if cur_mhz + 500 < vout_mhz && last_frame.elapsed() < interval.mul_f64(0.9) {
+        let every = vsync_multiple(vout_mhz, cur_mhz);
+        // At a whole fraction of the monitor's rate (45 of 90 Hz), request
+        // each capture half a vsync before the one it should land on, timed
+        // from when the last one was ready (itself right after a vsync), so
+        // frames are fresh and land on every Nth vsync. (An early request
+        // would complete on the very next vsync and then sit there going
+        // stale until the pacing let us take it.)
+        d.cap.early_request = every.is_none();
+        if let Some(n) = every {
+            let vsync = Duration::from_micros(1_000_000_000 / vout_mhz.max(1) as u64);
+            let at = last_capture + vsync.mul_f64(n as f64 - 0.5);
+            let now = Instant::now();
+            if at > now {
+                std::thread::sleep(at - now);
+            }
+        } else if cur_mhz + 500 < vout_mhz && last_frame.elapsed() < interval.mul_f64(0.9) {
             std::thread::sleep(interval.mul_f64(0.9) - last_frame.elapsed());
         }
         // The compositor sends nothing once the screen stops changing, so lossy
@@ -836,6 +906,7 @@ pub fn run(
         };
         let (updates, full, st, capture_us) = if d.cap.next_frame_timeout(wait)? {
             still = false;
+            last_capture = Instant::now();
             let frame = d.cap.take_frame();
             acc.captured += 1;
             let capture_us = frame.time_us;
@@ -946,6 +1017,16 @@ fn target_refresh(modes: &[u32], max_mhz: u32) -> u32 {
 /// (which keeps its panel mode), and the virtual monitor stays at the
 /// tablet's native rate (input and apps run at full rate); only captures
 /// are paced.
+/// `Some(n)` when `cur` is the monitor's rate divided by a whole `n >= 2`
+/// (45 of 90 Hz), so sends can land on every nth vsync.
+fn vsync_multiple(vout_mhz: u32, cur_mhz: u32) -> Option<u32> {
+    if cur_mhz == 0 || cur_mhz + 500 >= vout_mhz {
+        return None;
+    }
+    let n = (vout_mhz as f64 / cur_mhz as f64).round() as u32;
+    (n >= 2 && (vout_mhz / n).abs_diff(cur_mhz) < 500).then_some(n)
+}
+
 fn switch_refresh(writer: &Writer, cur: &mut u32, new: u32, why: &str) {
     if new == *cur {
         return;
@@ -1898,6 +1979,17 @@ pub fn hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vsync_multiple_only_for_whole_fractions() {
+        assert_eq!(vsync_multiple(90_000, 45_000), Some(2));
+        assert_eq!(vsync_multiple(120_000, 60_000), Some(2));
+        assert_eq!(vsync_multiple(120_000, 40_000), Some(3));
+        assert_eq!(vsync_multiple(59_940, 29_970), Some(2));
+        assert_eq!(vsync_multiple(90_000, 60_000), None);
+        assert_eq!(vsync_multiple(90_000, 90_000), None);
+        assert_eq!(vsync_multiple(60_000, 60_000), None);
+    }
     use proto::{TOUCH_CANCELLED, TOUCH_DOWN, TOUCH_LIFTED, TouchContact};
 
     fn touch(contacts: &[(u16, u8)]) -> Touch {

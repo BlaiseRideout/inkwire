@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use inkwire_host::gestures::parse_combo;
 use inkwire_host::input::PanMode;
+use inkwire_host::rate::StepDown;
 use inkwire_host::session::{Control, End};
 use inkwire_host::{session, transport};
 use log::{error, info, warn};
@@ -117,6 +118,15 @@ struct Args {
     /// the last choice from the tray or tablet, else responsiveness.
     #[arg(long, value_enum)]
     prefer: Option<Prefer>,
+    /// How "quality" lowers the frame rate: "pace60" sends 60 fps while the
+    /// monitor stays at the tablet's rate (uneven on 90 Hz); "half" sends
+    /// evenly at half the rate (45 fps on 90 Hz); "panel" (experimental)
+    /// switches the tablet's panel and the virtual monitor to 60 Hz during
+    /// heavy motion when the tablet can do so seamlessly, else like pace60.
+    /// On a 120 Hz tablet pace60 and half are the same (60 fps, even).
+    /// Default: the last choice from the tray, else pace60.
+    #[arg(long, value_enum)]
+    step_down: Option<StepDownArg>,
     /// Log debug stats (frame rate, latency, compression, bitrate, link use)
     /// every second. They're always in the tray's Stats submenu.
     #[arg(long)]
@@ -130,6 +140,13 @@ struct Args {
 enum Prefer {
     Quality,
     Responsiveness,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum StepDownArg {
+    Pace60,
+    Half,
+    Panel,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -212,6 +229,13 @@ fn main() -> Result<()> {
         None => inkwire_host::settings::prefer_quality().unwrap_or(false),
     };
     ctl.prefer_quality.store(prefer_quality, Ordering::SeqCst);
+    let step_down = match a.step_down {
+        Some(StepDownArg::Pace60) => StepDown::Pace60,
+        Some(StepDownArg::Half) => StepDown::Half,
+        Some(StepDownArg::Panel) => StepDown::Panel,
+        None => inkwire_host::settings::step_down().unwrap_or_default(),
+    };
+    ctl.step_down.store(step_down.to_u8(), Ordering::SeqCst);
     if start_idle {
         // Restarted on a new version after the session was ended on purpose.
         ctl.idle.store(true, Ordering::SeqCst);
@@ -221,12 +245,13 @@ fn main() -> Result<()> {
         watch_usb_candidates(ctl.clone());
     }
     info!(
-        "prefer {}",
+        "prefer {} (steps down by {})",
         if prefer_quality {
             "quality"
         } else {
             "responsiveness"
-        }
+        },
+        step_down.as_str()
     );
     {
         let ctl = ctl.clone();

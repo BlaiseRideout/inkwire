@@ -98,6 +98,8 @@ enum inkw_bye_reason {
 enum inkw_preset { INKW_PRESET_RESPONSIVENESS = 0, INKW_PRESET_QUALITY = 1 };
 /* Prefer quality never steps below this (or the panel's lowest rate, if higher). */
 #define INKW_QUALITY_MIN_REFRESH_MHZ 60000
+/* PREFERENCES.flags (host to device only). */
+enum inkw_pref_flags { INKW_PREF_PANEL_FOLLOWS = 1u << 0 };
 
 /* Liveness (PROTOCOL.md 1.1). */
 #define INKW_PING_INTERVAL_MS 1000

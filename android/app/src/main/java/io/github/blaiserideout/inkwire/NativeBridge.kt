@@ -11,7 +11,7 @@ class NativeBridge(
     private val onStatusCb: (String) -> Unit,
     private val onEndedCb: (kind: Int, message: String) -> Unit,
     private val onRefreshCb: (refreshMhz: Int) -> Unit,
-    private val onPresetCb: (preset: Int) -> Unit,
+    private val onPresetCb: (preset: Int, flags: Int) -> Unit,
 ) {
     private var handle: Long = nativeCreate(
         info.panelWidth, info.panelHeight, info.physicalWidthUm, info.physicalHeightUm,
@@ -59,7 +59,8 @@ class NativeBridge(
     @Suppress("unused")
     private fun onRefresh(mhz: Int) = onRefreshCb(mhz)
     @Suppress("unused")
-    private fun onPreset(preset: Int) = onPresetCb(preset)
+    /** [packed]: preset in the low byte, PREFERENCES flags above it. */
+    private fun onPreset(packed: Int) = onPresetCb(packed and 0xff, (packed shr 8) and 0xff)
     @Suppress("unused")
     private fun onEnded(kind: Int, message: String) = onEndedCb(kind, message)
 

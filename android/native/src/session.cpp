@@ -697,7 +697,9 @@ Session::Served Session::serve(FdReader &reader) {
             // Bidirectional: the last change from either side wins.
             if (h.length >= 1) {
                 preset_ = p[0];
-                if (cb_.on_preset) cb_.on_preset(p[0]);
+                // flags (host to device): bit 0 = the panel may follow
+                // SET_REFRESH down when the switch is seamless.
+                if (cb_.on_preset) cb_.on_preset(p[0], h.length >= 2 ? p[1] : 0);
             }
             break;
         case INKW_AUX_OFFER:

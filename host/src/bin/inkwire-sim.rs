@@ -144,11 +144,11 @@ fn main() -> Result<()> {
                         }
                         "quality" => send(
                             msg::PREFERENCES,
-                            &proto::encode_preferences(proto::preset::QUALITY),
+                            &proto::encode_preferences(proto::preset::QUALITY, 0),
                         ),
                         "responsive" => send(
                             msg::PREFERENCES,
-                            &proto::encode_preferences(proto::preset::RESPONSIVENESS),
+                            &proto::encode_preferences(proto::preset::RESPONSIVENESS, 0),
                         ),
                         "mute" => muted.store(true, std::sync::atomic::Ordering::SeqCst),
                         "drop" => {
@@ -204,7 +204,7 @@ fn main() -> Result<()> {
         if a.prefer_quality {
             send(
                 msg::PREFERENCES,
-                &proto::encode_preferences(proto::preset::QUALITY),
+                &proto::encode_preferences(proto::preset::QUALITY, 0),
             )?;
         }
 

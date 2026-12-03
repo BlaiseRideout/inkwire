@@ -164,6 +164,10 @@ pub struct Capturer {
     pending_ext: Option<ExtImageCopyCaptureFrameV1>,
     pending_wlr: Option<(ZwlrScreencopyFrameV1, bool)>,
     pub paint_cursor: bool,
+    /// Request the next frame as soon as one is taken (overlapping the
+    /// caller's work). Off while sends are paced to every nth vsync, so the
+    /// request goes out when the caller is ready and the frame is fresh.
+    pub early_request: bool,
     dmabuf: Option<ZwpLinuxDmabufV1>,
     /// GBM device for dma-buf capture (None: shared memory). Declared after
     /// `buffers` would be safer for drop order; buffers are cleared in Drop.
@@ -281,6 +285,7 @@ impl Capturer {
             fill: 0,
             shown: 0,
             first: true,
+            early_request: true,
             pending_ext: None,
             pending_wlr: None,
             paint_cursor,
@@ -559,6 +564,7 @@ impl Capturer {
         // Start capturing the next frame into the other buffer right away, so
         // it overlaps the caller's work on this one.
         if let Backend::Ext { .. } = self.backend
+            && self.early_request
             && let Err(e) = self.request_ext()
         {
             debug!("early capture request failed: {e:#}");
