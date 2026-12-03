@@ -223,6 +223,10 @@ fn main() -> Result<()> {
     let mut desk: Option<session::Desk> = None;
     let mut grace_until: Option<Instant> = None;
     let mut old: Option<session::OldLink> = None;
+    // Link kind we last left for a "better" one, and until when not to try
+    // that again (the better link was offered but didn't connect).
+    let mut upgrade_from: Option<&'static str> = None;
+    let upgrade_block = Arc::new(std::sync::Mutex::new(None::<Instant>));
     let mut waiting_logged = false;
     loop {
         if ctl.quit.load(Ordering::SeqCst) {
@@ -291,6 +295,11 @@ fn main() -> Result<()> {
         let link = match link {
             Ok(l) => l,
             Err(e) => {
+                // Mid-switch with nothing to switch to: close the old stream
+                // too, and keep the monitor for the usual grace period.
+                if old.take().is_some() && desk.is_some() && grace_until.is_none() {
+                    grace_until = Some(Instant::now() + Duration::from_millis(RECONNECT_MS));
+                }
                 if !waiting_logged {
                     info!("waiting for the tablet ({e:#})");
                     waiting_logged = true;
@@ -303,11 +312,28 @@ fn main() -> Result<()> {
             }
         };
         waiting_logged = false;
+        if let Some(from) = upgrade_from.take()
+            && link_rank(link.kind) <= link_rank(from)
+        {
+            // E.g. adb sees another Android device, or USB is plugged in but
+            // unusable: don't tear the stream down every 2 s retrying.
+            warn!(
+                "switching from {from} found no faster link (got {}); not trying again for {} s",
+                link.kind,
+                UPGRADE_BACKOFF.as_secs()
+            );
+            *upgrade_block.lock().unwrap() = Some(Instant::now() + UPGRADE_BACKOFF);
+        }
+        let link_kind = link.kind;
         // Upgrades while connected: Wi-Fi → USB (accessory or adb), adb → accessory.
         let via = a.via;
         let serial = a.serial.clone();
         let ctl2 = ctl.clone();
+        let block = upgrade_block.clone();
         let better_link = move |kind: &str| -> bool {
+            if block.lock().unwrap().is_some_and(|t| Instant::now() < t) {
+                return false;
+            }
             let paired = paired_serials(&ctl2, serial.as_deref());
             let aoa = !matches!(via, Via::Adb) && inkwire_host::aoa::available(&paired);
             match kind {
@@ -361,6 +387,7 @@ fn main() -> Result<()> {
             }
             Ok((End::Upgrade, o)) => {
                 old = o;
+                upgrade_from = Some(link_kind);
                 upgrading = true;
             }
             Ok((End::Rejected, _)) => {
@@ -386,6 +413,18 @@ fn main() -> Result<()> {
     }
     drop(desk);
     Ok(())
+}
+
+/// How long not to look for a faster link after a switch found none.
+const UPGRADE_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Faster links rank higher.
+fn link_rank(kind: &str) -> u8 {
+    match kind {
+        "aoa" => 2,
+        "adb" => 1,
+        _ => 0,
+    }
 }
 
 const RECONNECT_MS: u64 = inkwire_host::proto::RECONNECT_GRACE_MS;
