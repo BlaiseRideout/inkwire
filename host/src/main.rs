@@ -123,6 +123,7 @@ struct Args {
     /// evenly at half the rate (45 fps on 90 Hz); "panel" (experimental)
     /// switches the tablet's panel and the virtual monitor to 60 Hz during
     /// heavy motion when the tablet can do so seamlessly, else like pace60.
+    /// On a 120 Hz tablet pace60 and half are the same (60 fps, even).
     /// Default: the last choice from the tray, else pace60.
     #[arg(long, value_enum)]
     step_down: Option<StepDownArg>,
