@@ -156,8 +156,10 @@ tablet's *Use Wi-Fi alongside USB* setting and the host's
   changes live. `--refresh HZ` caps it.
 - **Prefer responsiveness** (default) keeps that refresh and compresses busy
   frames with PyroWave, refining them to lossless once still. **Prefer quality**
-  first steps down to 60 Hz (never lower), and only compresses if lossless
-  can't hold 60 Hz either. It steps back up after a few calm seconds. Pick it in
+  first sends fewer frames, down to 60 per second (never lower), and only
+  compresses if lossless can't hold 60 either. The virtual monitor itself
+  always stays at the native rate, so apps get and draw every pen sample at
+  full rate. It steps back up after a few calm seconds. Pick it in
   the tray, on the tablet, or with `--prefer quality|responsiveness`; the last
   choice is saved in `~/.config/inkwire/host.conf`.
 - Link speed is measured at connect and re-estimated from frame timing, so a
