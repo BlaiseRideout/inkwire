@@ -17,8 +17,14 @@ def load(run, skip):
     for line in open(os.path.join(run, 'sim.csv')):
         f = line.strip().split(',')
         if f[0] == 'frame':
-            frames.append(dict(id=int(f[1]), cap=int(f[2]), begin=int(f[3]), end=int(f[4]),
-                               bytes=int(f[5]), pyro=int(f[6]), stream=int(f[7])))
+            x = dict(id=int(f[1]), cap=int(f[2]), begin=int(f[3]), end=int(f[4]),
+                     bytes=int(f[5]), pyro=int(f[6]), stream=int(f[7]),
+                     aux_n=0, aux_missing=0, aux_bytes=0)
+            if len(f) >= 12:
+                # Striping (§8.3): shown at present_us, after its Wi-Fi part.
+                x.update(aux_n=int(f[8]), aux_missing=int(f[9]), end=int(f[10]),
+                         aux_bytes=int(f[11]), primary_end=int(f[4]))
+            frames.append(x)
         elif f[0] == 'refine':
             refines.append(dict(base=int(f[1]), t=int(f[2]), bytes=int(f[3]), what=f[4]))
         elif f[0] == 'sec':
@@ -33,7 +39,7 @@ def load(run, skip):
     return frames, refines, secs, events
 
 def host_stats(run, skip):
-    pen, rtt, budget = [], [], []
+    pen, rtt, budget, stripe_sec = [], [], [], []
     try:
         lines = [l for l in open(os.path.join(run, 'host.log')) if 'fps sent' in l][int(skip):]
     except FileNotFoundError:
@@ -41,11 +47,16 @@ def host_stats(run, skip):
     for l in lines:
         m = re.search(r'Pen to desktop ([\d.]+) ms \(max (\d+)\)', l)
         if m: pen.append((float(m[1]), float(m[2])))
+        m = re.search(r'Striping (\d+) of (\d+) frames', l)
+        if m: stripe_sec.append('S')
+        elif 'Striping paused' in l: stripe_sec.append('P')
+        elif 'Wi-Fi stalling' in l: stripe_sec.append('X')
+        elif 'Striping: waiting' in l: stripe_sec.append('-')
         m = re.search(r'Round trip ([\d.]+) ms', l)
         if m: rtt.append(float(m[1]))
         m = re.search(r'\| (?:USB|adb|Wi-Fi|tcp|aoa)[^|]*? (\d+) Mbit/s', l)
         if m: budget.append(float(m[1]))
-    return dict(pen=pen, rtt=rtt, est=budget)
+    return dict(pen=pen, rtt=rtt, est=budget, stripe=''.join(stripe_sec))
 
 def summary(run, skip=3.0, rate_mbit=None):
     d = load(run, skip)
@@ -55,6 +66,8 @@ def summary(run, skip=3.0, rate_mbit=None):
     dur = (frames[-1]['end'] - frames[0]['end']) / 1e6
     fps = (len(frames) - 1) / dur if dur > 0 else 0
     mbit = sum(x['bytes'] for x in frames) * 8 / dur / 1e6 if dur > 0 else 0
+    stripe_mbit = sum(x['aux_bytes'] for x in frames) * 8 / dur / 1e6 if dur > 0 else 0
+    striped = [x for x in frames if x['aux_n'] > 0]
     # Arrival irregularity: deviation of the arrival gap from the capture gap.
     dev = [abs((b['end'] - a['end']) - (b['cap'] - a['cap'])) / 1e3 for a, b in zip(frames, frames[1:])]
     pyro = sum(1 for x in frames if x['pyro'] > 0)
@@ -67,10 +80,19 @@ def summary(run, skip=3.0, rate_mbit=None):
     h = host_stats(run, skip)
     out = [f'{os.path.basename(run)}: {len(frames)} frames over {dur:.1f} s, {fps:.1f} fps, '
            f'{mbit:.0f} Mbit/s primary' + (f' ({mbit / rate_mbit * 100:.0f}% of {rate_mbit:.0f})' if rate_mbit else '')
-           + (f', {aux_mbit:.0f} Mbit/s Wi-Fi assist' if aux_mbit else ''),
+           + (f', {aux_mbit:.0f} Mbit/s Wi-Fi assist' if aux_mbit else '')
+           + (f' (of which {stripe_mbit:.0f} striped frame parts)' if stripe_mbit else ''),
            f'  capture→arrival ms: p50 {pct(lat,50):.1f}  p90 {pct(lat,90):.1f}  p99 {pct(lat,99):.1f}  max {max(lat):.1f}  '
            f'(jitter: sd {st.pstdev(lat):.1f}, p99-p50 {pct(lat,99)-pct(lat,50):.1f})',
            f'  arrival-gap deviation ms: p50 {pct(dev,50):.2f}  p99 {pct(dev,99):.2f}  max {max(dev) if dev else 0:.1f}']
+    if striped:
+        sl = [(x['end'] - x['cap']) / 1e3 for x in striped]
+        wait = [(x['end'] - x['primary_end']) / 1e3 for x in striped]
+        miss = [x for x in striped if x['aux_missing']]
+        out.append(f'  striped frames {len(striped)} ({len(striped)*100/len(frames):.0f}%), '
+                   f'Wi-Fi share {sum(x["aux_bytes"] for x in striped)*100/max(1,sum(x["aux_bytes"]+x["bytes"] for x in striped)):.0f}% of their bytes, '
+                   f'missed deadline {len(miss)}; latency p50 {pct(sl,50):.1f} p99 {pct(sl,99):.1f} ms; '
+                   f'wait for Wi-Fi part after USB part p50 {pct(wait,50):.1f} p99 {pct(wait,99):.1f} ms')
     if small:
         out.append(f'  small frames (<32 KB, n={len(small)}) ms: p50 {pct(small,50):.1f}  p99 {pct(small,99):.1f}')
     if big:
@@ -84,6 +106,8 @@ def summary(run, skip=3.0, rate_mbit=None):
         out.append(f'  pen→host ms (host, per-second mean): p50 {pct([p[0] for p in h["pen"]],50):.1f}  worst-second mean {max(p[0] for p in h["pen"]):.1f}  max {max(p[1] for p in h["pen"]):.0f}')
     if h.get('est'):
         out.append(f'  host link estimate Mbit/s: min {min(h["est"]):.0f} median {pct(h["est"],50):.0f} max {max(h["est"]):.0f}')
+    if h.get('stripe'):
+        out.append(f'  host striping per second (S=on P=paused X=Wi-Fi stalled): {h["stripe"]}')
     ev = [e for e in events if e[1] not in ('connect',)]
     if ev:
         t0 = events[0][0]

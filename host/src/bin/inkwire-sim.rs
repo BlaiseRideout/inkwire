@@ -190,7 +190,11 @@ fn listen(addr: &str, dev: Option<&str>) -> Result<TcpListener> {
             4,
         );
         bind_dev(fd, dev)?;
-        if libc::bind(fd, (&sa as *const libc::sockaddr_in).cast(), size_of_val(&sa) as u32) != 0
+        if libc::bind(
+            fd,
+            (&sa as *const libc::sockaddr_in).cast(),
+            size_of_val(&sa) as u32,
+        ) != 0
             || libc::listen(fd, 8) != 0
         {
             bail!("listening on {addr}: {}", std::io::Error::last_os_error());
@@ -212,8 +216,11 @@ fn connect(addr: &str, dev: Option<&str>) -> Result<TcpStream> {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
         let s = TcpStream::from_raw_fd(fd);
         bind_dev(fd, dev)?;
-        if libc::connect(fd, (&sa as *const libc::sockaddr_in).cast(), size_of_val(&sa) as u32)
-            != 0
+        if libc::connect(
+            fd,
+            (&sa as *const libc::sockaddr_in).cast(),
+            size_of_val(&sa) as u32,
+        ) != 0
         {
             bail!("connecting to {addr}: {}", std::io::Error::last_os_error());
         }
@@ -271,7 +278,9 @@ fn at_or_before(a: u32, b: u32) -> bool {
 }
 
 /// CSV lines:
-///   frame,<id>,<capture_us>,<begin_us>,<end_us>,<bytes>,<pyro_bytes>,<stream>
+///   frame,<id>,<capture_us>,<begin_us>,<end_us>,<bytes>,<pyro_bytes>,<stream>,
+///         <aux_parts>,<aux_missing>,<present_us>,<aux_bytes>
+///   stripe_late,<frame>,<recv_us>
 ///   refine,<base>,<recv_us>,<bytes>,<result>      result: applied|stale|late
 ///   sec,<t_us>,<lossy_cells>,<aux_rx_bytes>,<primary_rx_bytes>,<stream>
 ///   event,<t_us>,<what>
@@ -296,6 +305,92 @@ struct Refine {
     hdr: TileHeader,
     data: Vec<u8>,
     recv_us: u64,
+}
+
+/// A frame whose primary part has been read, waiting for its striped part.
+struct Pending {
+    frame_id: u32,
+    need: u32,
+    deadline_us: u64,
+    received_us: u64,
+    capture_us: u64,
+    begin_us: u64,
+    bytes: u64,
+    pyro: u64,
+    stream: u32,
+}
+
+/// Applies a TILE payload; returns its data bytes.
+fn apply_tile(fb: &mut Fb, cells: &mut Cells, frame: u32, payload: &[u8]) -> Result<u64> {
+    let mut c = Cur::new(payload);
+    let t = TileHeader::read(&mut c)?;
+    let data = c.rest();
+    let raw = decode_tile(&t, data)?;
+    blit(fb, t.x as u32, t.y as u32, t.w as u32, t.h as u32, &raw)?;
+    cells.touch(t.x as u32, t.y as u32, t.w as u32, t.h as u32, frame, false);
+    Ok(data.len() as u64)
+}
+
+/// Applies a PYROWAVE payload; returns its packet bytes.
+fn apply_pyro(
+    decoder: Option<&mut pyrowave::Decoder>,
+    fb: &mut Fb,
+    cells: &mut Cells,
+    tile: u32,
+    frame: u32,
+    payload: &[u8],
+) -> Result<u64> {
+    let mut c = Cur::new(payload);
+    let (x, y, pw, ph) = (
+        c.u16()? as u32,
+        c.u16()? as u32,
+        c.u16()? as u32,
+        c.u16()? as u32,
+    );
+    let chroma = c.u8()?;
+    c.skip(3)?;
+    let n = c.u32()?;
+    let mut packets = vec![];
+    for _ in 0..n {
+        let len = c.u32()? as usize;
+        packets.push(c.bytes(len)?);
+    }
+    let pb = packets.iter().map(|p| p.len() as u64).sum::<u64>();
+    let dec = decoder.context("got PYROWAVE but have no decoder")?;
+    let mut planes = Planes::new(
+        pw as usize,
+        ph as usize,
+        if chroma == 1 {
+            pyrowave::CHROMA_444
+        } else {
+            pyrowave::CHROMA_420
+        },
+    );
+    dec.decode(&packets, &mut planes)?;
+    let mut rgb = vec![0u8; (pw * ph * 3) as usize];
+    pyrowave::planes_to_rgb(&planes, &mut rgb, pw as usize * 3);
+    // Write only the tiles in the mask; the rest keep their pixels.
+    let t = tile.max(1);
+    let (c0, r0, c1, r1) = (x / t, y / t, (x + pw).div_ceil(t), (y + ph).div_ceil(t));
+    let mask = c.bytes((((c1 - c0) * (r1 - r0)) as usize).div_ceil(8))?;
+    let mut bit = 0usize;
+    for tr in r0..r1 {
+        for tc in c0..c1 {
+            if mask[bit / 8] & (1 << (bit % 8)) != 0 {
+                let (tx0, ty0) = ((tc * t).max(x), (tr * t).max(y));
+                let (tx1, ty1) = (((tc + 1) * t).min(x + pw), ((tr + 1) * t).min(y + ph));
+                let mut part = Vec::with_capacity(((tx1 - tx0) * (ty1 - ty0) * 3) as usize);
+                for yy in ty0..ty1 {
+                    let o = (((yy - y) * pw + (tx0 - x)) * 3) as usize;
+                    part.extend_from_slice(&rgb[o..o + ((tx1 - tx0) * 3) as usize]);
+                }
+                blit(fb, tx0, ty0, tx1 - tx0, ty1 - ty0, &part)?;
+                cells.touch(tx0, ty0, tx1 - tx0, ty1 - ty0, frame, true);
+            }
+            bit += 1;
+        }
+    }
+    Ok(pb)
 }
 
 struct Fb {
@@ -458,28 +553,128 @@ fn main() -> Result<()> {
         let mut config_id = 0u32;
         let mut pen_started = false;
         let mut waiting: VecDeque<Refine> = VecDeque::new();
+        // Striping (§8.3): STRIPEs by frame id, the frame waiting for its
+        // striped part, and primary messages held back meanwhile.
+        let mut stripes: std::collections::HashMap<u32, Vec<(u16, Vec<u8>, u64)>> =
+            Default::default();
+        let mut pending: Option<Pending> = None;
+        let mut held: VecDeque<(u32, RawMsg)> = VecDeque::new();
+        let mut presented: Option<u32> = None;
+        let (mut cur_aux_n, mut cur_aux_wait) = (0u32, 0u32);
+        let (mut striped_frames, mut stripe_missing, mut stripe_late) = (0u64, 0u64, 0u64);
         // Primary died with an aux stream up: wait this long for AUX_PROMOTE.
         let mut promote_deadline: Option<Instant> = None;
         let mut last_rx = Instant::now();
         PANEL_MHZ.store((a.refresh * 1000.0) as u32, SeqCst);
 
         'conn: loop {
-            let ev = match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(ev) => ev,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(t) = promote_deadline
-                        && Instant::now() >= t
+            if let Some(p) = &pending {
+                let got = stripes.get(&p.frame_id).map_or(0, |v| v.len() as u32);
+                let now = now_us();
+                if got >= p.need || now >= p.deadline_us {
+                    let p = pending.take().unwrap();
+                    let parts = stripes.remove(&p.frame_id).unwrap_or_default();
+                    let mut aux_b = 0u64;
+                    let mut done = 0u64;
+                    for (ty, body, at) in &parts {
+                        done = done.max(*at);
+                        aux_b += match *ty {
+                            msg::TILE => apply_tile(&mut fb, &mut cells, p.frame_id, body)?,
+                            msg::PYROWAVE => apply_pyro(
+                                decoder.as_mut(),
+                                &mut fb,
+                                &mut cells,
+                                tile,
+                                p.frame_id,
+                                body,
+                            )?,
+                            other => bail!("STRIPE carries message 0x{other:04x}"),
+                        };
+                    }
+                    // Anything still filed under this or older frames is late.
+                    stripes.retain(|f, v| {
+                        let old = at_or_before(*f, p.frame_id);
+                        if old {
+                            stripe_late += v.len() as u64;
+                        }
+                        !old
+                    });
+                    let missing = p.need.saturating_sub(parts.len() as u32);
+                    if p.need > 0 {
+                        striped_frames += 1;
+                        stripe_missing += missing as u64;
+                    }
+                    let t = now_us();
+                    last_read = p.frame_id;
+                    presented = Some(p.frame_id);
+                    lat_sum += t.saturating_sub(p.capture_us); // same machine → same clock
+                    metrics.line(format_args!(
+                        "frame,{},{},{},{},{},{},{},{},{missing},{t},{aux_b}",
+                        p.frame_id,
+                        p.capture_us,
+                        p.begin_us,
+                        p.received_us,
+                        p.bytes,
+                        p.pyro,
+                        p.stream,
+                        p.need
+                    ));
+                    send(
+                        msg::FRAME_ACK,
+                        &FrameAck {
+                            frame_id: p.frame_id,
+                            aux_missing: missing,
+                            received_us: p.received_us,
+                            decoded_us: t,
+                            presented_us: t,
+                            aux_done_us: if p.need > 0 && missing == 0 { done } else { 0 },
+                        }
+                        .encode(),
+                    )?;
+                    // Refinement that was waiting for this frame.
+                    apply_refines(
+                        &mut waiting,
+                        last_read,
+                        config_id,
+                        &mut fb,
+                        &mut cells,
+                        &mut metrics,
+                    )?;
+                    frames += 1;
+                    total_frames += 1;
+                    if let Some(max) = a.frames
+                        && total_frames >= max
                     {
-                        info!("primary lost and no AUX_PROMOTE came; link lost");
                         break 'conn;
                     }
-                    if last_rx.elapsed() > Duration::from_millis(proto::LINK_TIMEOUT_MS) {
-                        info!("host silent for 3 s; link lost");
-                        break 'conn;
-                    }
-                    continue;
                 }
-                Err(_) => break 'conn,
+            }
+            let timeout = match &pending {
+                Some(p) => Duration::from_micros(p.deadline_us.saturating_sub(now_us()).max(100)),
+                None => Duration::from_millis(200),
+            };
+            let ev = if pending.is_none()
+                && let Some((id, m)) = held.pop_front()
+            {
+                Ev::Msg(id, m)
+            } else {
+                match rx.recv_timeout(timeout.min(Duration::from_millis(200))) {
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(t) = promote_deadline
+                            && Instant::now() >= t
+                        {
+                            info!("primary lost and no AUX_PROMOTE came; link lost");
+                            break 'conn;
+                        }
+                        if last_rx.elapsed() > Duration::from_millis(proto::LINK_TIMEOUT_MS) {
+                            info!("host silent for 3 s; link lost");
+                            break 'conn;
+                        }
+                        continue;
+                    }
+                    Err(_) => break 'conn,
+                }
             };
             let (id, m) = match ev {
                 Ev::Accepted(s) => {
@@ -487,7 +682,10 @@ fn main() -> Result<()> {
                     // new stream becomes the primary at its HELLO_HOST.
                     let id = next_id;
                     next_id += 1;
-                    info!("second connection from {:?} (a link switch?)", s.peer_addr());
+                    info!(
+                        "second connection from {:?} (a link switch?)",
+                        s.peer_addr()
+                    );
                     metrics.line(format_args!("event,{},accept_second", now_us()));
                     let _ = s.set_nodelay(true);
                     spawn_reader(id, s.try_clone()?, tx.clone());
@@ -572,6 +770,23 @@ fn main() -> Result<()> {
                 aux_bytes += m.payload.len() as u64;
                 match m.ty {
                     msg::FILL => {}
+                    msg::STRIPE => {
+                        let mut c = Cur::new(&m.payload);
+                        let frame = c.u32()?;
+                        let config = c.u32()?;
+                        let inner = proto::read_msg(&mut c.rest())?;
+                        let shown = presented.is_some_and(|p| at_or_before(frame, p));
+                        if config != config_id || shown {
+                            stripe_late += 1;
+                            metrics.line(format_args!("stripe_late,{frame},{rx_us}"));
+                        } else {
+                            stripes.entry(frame).or_default().push((
+                                inner.ty,
+                                inner.payload,
+                                rx_us,
+                            ));
+                        }
+                    }
                     msg::REFINE => {
                         let mut c = Cur::new(&m.payload);
                         let base = c.u32()?;
@@ -604,6 +819,10 @@ fn main() -> Result<()> {
                     }
                     other => warn!("unexpected message 0x{other:04x} on the aux stream"),
                 }
+                continue;
+            }
+            if pending.is_some() {
+                held.push_back((id, m));
                 continue;
             }
             bytes += m.payload.len() as u64;
@@ -772,116 +991,44 @@ fn main() -> Result<()> {
                     cur_frame = c.u32()?;
                     c.skip(4)?;
                     cur_capture = c.u64()?;
+                    c.skip(4)?; // num_updates
+                    cur_aux_n = c.u32().unwrap_or(0);
+                    cur_aux_wait = c.u32().unwrap_or(0);
                     cur_begin = rx_us;
                     cur_bytes = 0;
                     cur_pyro = 0;
                 }
                 msg::TILE => {
-                    let mut c = Cur::new(&m.payload);
-                    let t = TileHeader::read(&mut c)?;
-                    let data = c.rest();
-                    cur_bytes += data.len() as u64;
-                    let raw = decode_tile(&t, data)?;
-                    blit(&mut fb, t.x as u32, t.y as u32, t.w as u32, t.h as u32, &raw)?;
-                    cells.touch(
-                        t.x as u32, t.y as u32, t.w as u32, t.h as u32, cur_frame, false,
-                    );
+                    cur_bytes += apply_tile(&mut fb, &mut cells, cur_frame, &m.payload)?;
                 }
                 msg::PYROWAVE => {
-                    let mut c = Cur::new(&m.payload);
-                    let (x, y, pw, ph) = (
-                        c.u16()? as u32,
-                        c.u16()? as u32,
-                        c.u16()? as u32,
-                        c.u16()? as u32,
-                    );
-                    let chroma = c.u8()?;
-                    c.skip(3)?;
-                    let n = c.u32()?;
-                    let mut packets = vec![];
-                    for _ in 0..n {
-                        let len = c.u32()? as usize;
-                        packets.push(c.bytes(len)?);
-                    }
-                    let pb = packets.iter().map(|p| p.len() as u64).sum::<u64>();
-                    cur_bytes += pb;
-                    cur_pyro += pb;
-                    pyro_frames += 1;
-                    let dec = decoder
-                        .as_mut()
-                        .context("got PYROWAVE but have no decoder")?;
-                    let mut planes = Planes::new(
-                        pw as usize,
-                        ph as usize,
-                        if chroma == 1 {
-                            pyrowave::CHROMA_444
-                        } else {
-                            pyrowave::CHROMA_420
-                        },
-                    );
-                    dec.decode(&packets, &mut planes)?;
-                    let mut rgb = vec![0u8; (pw * ph * 3) as usize];
-                    pyrowave::planes_to_rgb(&planes, &mut rgb, pw as usize * 3);
-                    // Write only the tiles in the mask; the rest keep their pixels.
-                    let t = tile.max(1);
-                    let (c0, r0, c1, r1) =
-                        (x / t, y / t, (x + pw).div_ceil(t), (y + ph).div_ceil(t));
-                    let mask = c.bytes((((c1 - c0) * (r1 - r0)) as usize).div_ceil(8))?;
-                    let mut bit = 0usize;
-                    for tr in r0..r1 {
-                        for tc in c0..c1 {
-                            if mask[bit / 8] & (1 << (bit % 8)) != 0 {
-                                let (tx0, ty0) = ((tc * t).max(x), (tr * t).max(y));
-                                let (tx1, ty1) =
-                                    (((tc + 1) * t).min(x + pw), ((tr + 1) * t).min(y + ph));
-                                let mut part =
-                                    Vec::with_capacity(((tx1 - tx0) * (ty1 - ty0) * 3) as usize);
-                                for yy in ty0..ty1 {
-                                    let o = (((yy - y) * pw + (tx0 - x)) * 3) as usize;
-                                    part.extend_from_slice(&rgb[o..o + ((tx1 - tx0) * 3) as usize]);
-                                }
-                                blit(&mut fb, tx0, ty0, tx1 - tx0, ty1 - ty0, &part)?;
-                                cells.touch(tx0, ty0, tx1 - tx0, ty1 - ty0, cur_frame, true);
-                            }
-                            bit += 1;
-                        }
-                    }
-                }
-                msg::FRAME_END => {
-                    let frame_id = Cur::new(&m.payload).u32()?;
-                    let t = now_us();
-                    last_read = frame_id;
-                    lat_sum += t.saturating_sub(cur_capture); // same machine → same clock
-                    metrics.line(format_args!(
-                        "frame,{frame_id},{cur_capture},{cur_begin},{t},{cur_bytes},{cur_pyro},{id}"
-                    ));
-                    send(
-                        msg::FRAME_ACK,
-                        &FrameAck {
-                            frame_id,
-                            received_us: t,
-                            decoded_us: t,
-                            presented_us: t,
-                            ..Default::default()
-                        }
-                        .encode(),
-                    )?;
-                    // Refinement that was waiting for this frame.
-                    apply_refines(
-                        &mut waiting,
-                        last_read,
-                        config_id,
+                    let n = apply_pyro(
+                        decoder.as_mut(),
                         &mut fb,
                         &mut cells,
-                        &mut metrics,
+                        tile,
+                        cur_frame,
+                        &m.payload,
                     )?;
-                    frames += 1;
-                    total_frames += 1;
-                    if let Some(max) = a.frames
-                        && total_frames >= max
-                    {
-                        break 'conn;
-                    }
+                    cur_bytes += n;
+                    cur_pyro += n;
+                    pyro_frames += 1;
+                }
+                msg::FRAME_END => {
+                    // Shown once its striped part (§8.3) is in, or at the deadline.
+                    let frame_id = Cur::new(&m.payload).u32()?;
+                    let t = now_us();
+                    pending = Some(Pending {
+                        frame_id,
+                        need: cur_aux_n,
+                        deadline_us: t + cur_aux_wait as u64,
+                        received_us: t,
+                        capture_us: cur_capture,
+                        begin_us: cur_begin,
+                        bytes: cur_bytes,
+                        pyro: cur_pyro,
+                        stream: id,
+                    });
                 }
                 msg::BYE => {
                     let mut c = Cur::new(&m.payload);
@@ -906,6 +1053,14 @@ fn main() -> Result<()> {
                     pyro_frames,
                     lossy
                 );
+                if striped_frames > 0 || stripe_late > 0 {
+                    info!(
+                        "striped frames {striped_frames}, parts missed {stripe_missing}, late parts dropped {stripe_late}"
+                    );
+                    striped_frames = 0;
+                    stripe_missing = 0;
+                    stripe_late = 0;
+                }
                 metrics.line(format_args!(
                     "sec,{},{lossy},{aux_bytes},{bytes},{primary_id}",
                     now_us()
@@ -950,7 +1105,11 @@ fn main() -> Result<()> {
         l.primary = None;
         l.aux = None;
         for w in streams.values() {
-            let _ = w.lock().unwrap().get_ref().shutdown(std::net::Shutdown::Both);
+            let _ = w
+                .lock()
+                .unwrap()
+                .get_ref()
+                .shutdown(std::net::Shutdown::Both);
         }
         if a.frames.is_some_and(|max| total_frames >= max) {
             break;
@@ -998,14 +1157,24 @@ fn apply_refines(
     let mut keep = VecDeque::new();
     while let Some(r) = q.pop_front() {
         if r.config != config_id {
-            m.line(format_args!("refine,{},{},{},config", r.base, r.recv_us, r.data.len()));
+            m.line(format_args!(
+                "refine,{},{},{},config",
+                r.base,
+                r.recv_us,
+                r.data.len()
+            ));
             continue;
         }
         if !at_or_before(r.base, last_read) {
             keep.push_back(r);
             continue;
         }
-        let (x, y, w, h) = (r.hdr.x as u32, r.hdr.y as u32, r.hdr.w as u32, r.hdr.h as u32);
+        let (x, y, w, h) = (
+            r.hdr.x as u32,
+            r.hdr.y as u32,
+            r.hdr.w as u32,
+            r.hdr.h as u32,
+        );
         let fresh = cells
             .range(x, y, w, h)
             .all(|i| at_or_before(cells.frame[i], r.base));
@@ -1155,10 +1324,13 @@ fn pen_input(links: Arc<Mutex<Links>>, fw: u32, fh: u32, hz: Option<f64>) {
     loop {
         for i in 0..=n + 20 {
             let t = i as f32 / n as f32;
-            let t = if stroke % 2 == 1 { 1.0 - t.min(1.0) } else { t.min(1.0) };
+            let t = if stroke % 2 == 1 {
+                1.0 - t.min(1.0)
+            } else {
+                t.min(1.0)
+            };
             let touching = (10..=n).contains(&i);
-            let buttons =
-                proto::pen::IN_RANGE | if touching { proto::pen::TOUCHING } else { 0 };
+            let buttons = proto::pen::IN_RANGE | if touching { proto::pen::TOUCHING } else { 0 };
             let ok = send(Pen {
                 time_us: now_us(),
                 tool: proto::pen::TOOL_PEN,

@@ -712,9 +712,14 @@ pub fn run(
             {
                 striped.pop_front();
             }
-            if missing > 0
-                && let Some((_, rects)) = striped.pop_front().filter(|f| f.0 == fid)
-            {
+            // Not tracked: striped over a Wi-Fi link that has since gone (or
+            // before a promotion). Its areas were re-sent when it went, and
+            // its missing parts say nothing about how late Wi-Fi is: counting
+            // them paused striping and doubled the next backoff.
+            let Some((_, rects)) = striped.pop_front_if(|f| f.0 == fid) else {
+                continue;
+            };
+            if missing > 0 {
                 for r in &rects {
                     d.enc.mark_unconfirmed(r);
                 }
@@ -1874,6 +1879,10 @@ const AUX_RETRY: Duration = Duration::from_secs(10);
 const AUX_QUEUE: Duration = Duration::from_millis(150);
 /// A Wi-Fi write blocked this long counts as a stall (fallback level 2).
 const WIFI_STALL: Duration = Duration::from_millis(300);
+/// No acknowledgement over Wi-Fi for this long (or two round trips, if
+/// longer) with data outstanding: don't stripe the next frame (see
+/// `Aux::model`).
+const STRIPE_STALL_MIN: Duration = Duration::from_millis(4);
 /// While frames are being striped, refinement stays off Wi-Fi for this long
 /// after the last striped frame, so it doesn't queue ahead of the next one.
 const STRIPE_QUIET: Duration = Duration::from_millis(200);
@@ -2092,6 +2101,10 @@ struct Aux {
     promoted: bool,
     /// The socket, for how much it still has to send.
     sock: std::net::TcpStream,
+    /// Bytes the tablet had acknowledged at the last `model` call, and when
+    /// that last grew (or nothing was outstanding): how a stall shows while
+    /// it happens.
+    progress: Mutex<(u64, Instant)>,
 }
 
 /// An aux stream turned into the primary.
@@ -2128,10 +2141,42 @@ impl Aux {
             .unwrap()
             .best()
             .map_or(4000, |c| c.0);
+        let outq = auxlink::unsent_bytes(&self.sock);
+        // Stalled right now? Striped parts are written just after this is
+        // called, so data still outstanding with no acknowledgement since the
+        // last call (a frame interval ago) means the last frame's Wi-Fi part
+        // is stuck. Healthy Wi-Fi acknowledges it within a round trip. Keeping
+        // this frame off Wi-Fi spares it the same miss: without it, one stall
+        // made two or three frames in a row miss their deadline.
+        let acked = self
+            .stats
+            .tx_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(outq as u64);
+        let now = Instant::now();
+        let stuck = {
+            let mut p = self.progress.lock().unwrap();
+            if outq == 0 || acked > p.0 {
+                *p = (acked, now);
+            }
+            now.duration_since(p.1)
+        };
+        let stalled = outq > 0 && stuck > STRIPE_STALL_MIN.max(Duration::from_micros(2 * rtt));
+        if stalled {
+            log::trace!(
+                "striping: Wi-Fi has acknowledged nothing for {} ms ({outq} B outstanding); frame stays on USB",
+                stuck.as_millis()
+            );
+        }
         crate::stripe::LinkModel {
             bps: self.bps() as f64,
-            latency_us: rtt as f64 / 2.0 + margin_us,
-            backlog: self.queue.queued_bytes() + auxlink::unsent_bytes(&self.sock),
+            // A stalled link is never picked (and adds nothing to the budget).
+            latency_us: if stalled {
+                1e12
+            } else {
+                rtt as f64 / 2.0 + margin_us
+            },
+            backlog: self.queue.queued_bytes() + outq,
         }
     }
 
@@ -2257,6 +2302,7 @@ fn start_aux(
                 tx_prev: 0,
                 promoted: false,
                 sock,
+                progress: Mutex::new((0, Instant::now())),
             };
             debug!("Wi-Fi assist: tablet connected from {peer}; measuring");
             ax.probe_bps = probe_throughput(&writer, &shared)? as u64;
@@ -2447,7 +2493,11 @@ mod tests {
             }
             arrival = arrival.max(last_arrival);
             last_arrival = arrival;
-            shared.sent.lock().unwrap().push_back((i, send, bytes, send));
+            shared
+                .sent
+                .lock()
+                .unwrap()
+                .push_back((i, send, bytes, send));
             update_throughput(
                 &shared,
                 &FrameAck {
@@ -2455,6 +2505,7 @@ mod tests {
                     received_us: arrival,
                     decoded_us: arrival,
                     presented_us: 0,
+                    ..Default::default()
                 },
             );
             out.push(shared.link_bps.load(Ordering::SeqCst) as f64 / 1e6);

@@ -244,6 +244,19 @@ mod tests {
     };
 
     #[test]
+    fn a_stalled_wifi_link_gets_nothing_and_adds_no_budget() {
+        // What `Aux::model` reports while Wi-Fi has stopped acknowledging.
+        let stalled = LinkModel {
+            latency_us: 1e12,
+            ..WIFI
+        };
+        let sizes: Vec<Option<usize>> = (0..20).map(|_| Some(60_000)).collect();
+        assert!(assign(&sizes, USB, WIFI).iter().any(|w| *w));
+        assert!(assign(&sizes, USB, stalled).iter().all(|w| !*w));
+        assert_eq!(wifi_budget(11_111.0, stalled), 0);
+    }
+
+    #[test]
     fn small_frames_stay_on_usb() {
         let a = assign(&[Some(5_000), Some(8_000), None], USB, WIFI);
         assert_eq!(a, vec![false, false, false]);

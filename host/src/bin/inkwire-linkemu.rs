@@ -64,6 +64,12 @@ struct Args {
     /// Stall length range, ms: "20-60".
     #[arg(long)]
     stall: Option<String>,
+    /// Stalls in time instead of per chunk: on average one every this many
+    /// ms (Poisson), whatever the traffic, lasting `--stall`. Anything due to
+    /// arrive during one arrives when it ends. Real Wi-Fi stalls (scans,
+    /// contention, retries) happen in time, not per byte sent.
+    #[arg(long)]
+    stall_every: Option<f64>,
     /// Bytes allowed to wait for the link before the sender is held back.
     #[arg(long)]
     buffer: Option<usize>,
@@ -86,6 +92,8 @@ struct Profile {
     jitter_us: f64,
     stall_prob: f64,
     stall_us: (f64, f64),
+    /// Mean µs between time-based stalls (0 = none).
+    stall_every_us: f64,
     buffer: usize,
     chunk: usize,
 }
@@ -102,6 +110,7 @@ impl Profile {
                 jitter_us: 60.0,
                 stall_prob: 0.0,
                 stall_us: (0.0, 0.0),
+                stall_every_us: 0.0,
                 buffer: 128 << 10,
                 chunk: a.chunk,
             },
@@ -111,7 +120,11 @@ impl Profile {
                 jitter_us: 1000.0,
                 stall_prob: 0.01,
                 stall_us: (20e3, 60e3),
-                buffer: 512 << 10,
+                stall_every_us: 0.0,
+                // About one bandwidth-delay product: data held up by a stall
+                // stays unacknowledged in the sender's socket, as it does on
+                // real Wi-Fi (where only the tablet acknowledges it).
+                buffer: 64 << 10,
                 chunk: a.chunk,
             },
             "none" => Profile {
@@ -120,6 +133,7 @@ impl Profile {
                 jitter_us: 0.0,
                 stall_prob: 0.0,
                 stall_us: (0.0, 0.0),
+                stall_every_us: 0.0,
                 buffer: 1 << 20,
                 chunk: a.chunk,
             },
@@ -140,6 +154,12 @@ impl Profile {
         if let Some(s) = &a.stall {
             let (lo, hi) = s.split_once('-').unwrap_or((s, s));
             p.stall_us = (lo.parse::<f64>()? * 1e3, hi.parse::<f64>()? * 1e3);
+        }
+        if let Some(e) = a.stall_every {
+            p.stall_every_us = e * 1e3;
+            if a.stall_prob.is_none() {
+                p.stall_prob = 0.0;
+            }
         }
         if let Some(b) = a.buffer {
             p.buffer = b;
@@ -191,6 +211,7 @@ fn sleep_until(g: &Global, t_us: f64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Forward `src` → `dst` through the link model. `dir` 0 = toward the
 /// listener's upstream (host → device for the primary), 1 = back.
 fn pump(
@@ -225,6 +246,18 @@ fn pump(
     let mut rng = Rng(seed | 1);
     let mut buf = vec![0u8; p.chunk];
     let mut last_arrival = 0.0f64;
+    // Time-based stalls: the current or next one, [start, end) in µs.
+    let mut stall_rng = Rng((seed ^ 0xA5A5_5A5A) | 1);
+    let next_stall = |after: f64, r: &mut Rng| -> (f64, f64) {
+        let gap = -p.stall_every_us * (1.0 - r.unit()).ln();
+        let len = p.stall_us.0 + r.unit() * (p.stall_us.1 - p.stall_us.0);
+        (after + gap, after + gap + len)
+    };
+    let mut stall = if p.stall_every_us > 0.0 {
+        next_stall(0.0, &mut stall_rng)
+    } else {
+        (f64::INFINITY, f64::INFINITY)
+    };
     loop {
         if g.epoch.load(SeqCst) != epoch {
             break;
@@ -247,7 +280,13 @@ fn pump(
         if p.stall_prob > 0.0 && rng.unit() < p.stall_prob {
             extra += p.stall_us.0 + rng.unit() * (p.stall_us.1 - p.stall_us.0);
         }
-        let arrival = (depart + p.delay_us + extra).max(last_arrival);
+        let mut arrival = (depart + p.delay_us + extra).max(last_arrival);
+        while arrival >= stall.1 {
+            stall = next_stall(stall.1, &mut stall_rng);
+        }
+        if arrival >= stall.0 {
+            arrival = stall.1;
+        }
         last_arrival = arrival;
         if tx.send((arrival, buf[..n].to_vec())).is_err() {
             break;
@@ -416,7 +455,11 @@ fn main() -> Result<()> {
         seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let bus = bus.clone();
         if adb {
-            let (to, p, g) = (a.to.clone().context("--adb needs --to")?, p.clone(), g.clone());
+            let (to, p, g) = (
+                a.to.clone().context("--adb needs --to")?,
+                p.clone(),
+                g.clone(),
+            );
             std::thread::spawn(move || {
                 if let Err(e) = adb_client(s, to, p, bus, g, seed) {
                     log::debug!("adb client: {e:#}");
