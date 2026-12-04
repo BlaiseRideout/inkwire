@@ -757,7 +757,11 @@ The host splits a frame's updates between the primary and the aux stream so
 the frame is complete as early as possible: each update, largest first, goes
 to the stream that would finish it sooner, given its throughput, half its
 best round trip, how late earlier striped parts were, and what it already
-has queued. Small frames therefore stay on the primary entirely. It queues
+has queued. Small frames therefore stay on the primary entirely. Since an
+update goes whole over one stream, the host gives no `PYROWAVE` more bytes
+than one stream delivers in a frame interval, and cuts a region bigger than
+that into two rectangles (one per stream, along its longer side, at a
+multiple of 128 px from its start), each with its own mask (§5.4). It queues
 the aux part (ahead of any refinement) before writing the primary part, and
 sends `FRAME_BEGIN.aux_updates` = the number of `STRIPE`s.
 
