@@ -170,6 +170,9 @@ pub enum End {
 /// new stream's handshake succeeds; then it's closed with BYE 5. Dropped
 /// without `retire` (the new stream failed), it's just closed.
 pub struct OldLink {
+    /// The link kind the session was on when it asked to switch, which is
+    /// not the kind it connected over once Wi-Fi assist took over from USB.
+    pub kind: &'static str,
     writer: Writer,
     shutdown: Arc<dyn Fn() + Send + Sync>,
     shared: Arc<Shared>,
@@ -251,6 +254,8 @@ struct Shared {
     link_fixed: AtomicBool,
     /// Host µs when the previous acked frame finished arriving.
     prev_recv_host_us: AtomicU64,
+    /// Recent throughput samples (bytes, µs), see `update_throughput`.
+    tput_window: Mutex<std::collections::VecDeque<(u64, u64)>>,
     /// Capture → presented on the tablet (from FRAME_ACK), this window.
     present_lat: Mutex<LatAcc>,
     /// Tablet input event → injected on the desktop, this window.
@@ -258,8 +263,11 @@ struct Shared {
     /// Latest STATS from the device.
     dev_stats: Mutex<Option<proto::DeviceStats>>,
     /// Acks of frames that had a striped part: (frame_id, updates that
-    /// missed the deadline, Wi-Fi part's finish minus USB part's, µs).
-    stripe_acks: Mutex<Vec<(u32, u32, i64)>>,
+    /// missed the deadline, Wi-Fi part's finish minus USB part's, µs,
+    /// whether the tablet reports its late parts with STRIPE_LATE).
+    stripe_acks: Mutex<Vec<(u32, u32, i64, bool)>>,
+    /// STRIPE_LATE reports: (frame_id, applied).
+    stripe_late: Mutex<Vec<(u32, bool)>>,
 }
 
 impl Shared {
@@ -317,6 +325,9 @@ impl LatAcc {
 struct ClockSync {
     samples: Vec<(u64, i64)>, // (rtt, offset = device - host)
     probe_done: bool,
+    /// PINGs sent before this (host µs) waited behind the throughput probe's
+    /// FILL data: their round trip says nothing about the link.
+    ignore_before_us: u64,
 }
 
 impl ClockSync {
@@ -580,6 +591,10 @@ pub fn run(
     // not yet acknowledged (re-sent if they miss the deadline or Wi-Fi drops).
     let mut stripe_ctl = crate::stripe::Ctl::default();
     let mut striped: VecDeque<(u32, Vec<Rect>)> = VecDeque::new();
+    // Striped frames whose late parts the tablet may still show (§8.3).
+    let mut late_wait: VecDeque<LateWait> = VecDeque::new();
+    // Refinement stays off Wi-Fi until then: late parts were overdue.
+    let mut usb_refine_until: Option<Instant> = None;
     let mut last_stripe: Option<Instant> = None;
     let mut stripe_level = crate::stripe::Level::Off;
     let end = loop {
@@ -599,6 +614,7 @@ pub fn run(
                 p.shared.inherit(&shared, frame_id);
                 let mut resend = p.unsent;
                 resend.extend(unacked.drain(..).flat_map(|(_, r)| r));
+                resend.extend(late_wait.drain(..).flat_map(|w| w.rects));
                 striped.clear();
                 stripe_ctl.reset_link();
                 for r in &resend {
@@ -653,6 +669,7 @@ pub fn run(
             let mut lost = ax.lost_areas();
             // Striped parts of frames not yet acknowledged may not have arrived.
             lost.extend(striped.drain(..).flat_map(|(_, r)| r));
+            lost.extend(late_wait.drain(..).flat_map(|w| w.rects));
             stripe_ctl.reset_link();
             for r in &lost {
                 d.enc.mark_unconfirmed(r);
@@ -697,16 +714,32 @@ pub fn run(
         // deadline, and judge Wi-Fi's timing (fallback level 1).
         let interval_us = 1e9 / cur_mhz.max(1) as f64;
         let now = Instant::now();
-        for (fid, missing, gap) in std::mem::take(&mut *shared.stripe_acks.lock().unwrap()) {
+        for (fid, missing, gap, reports) in std::mem::take(&mut *shared.stripe_acks.lock().unwrap())
+        {
             while striped
                 .front()
                 .is_some_and(|f| (fid.wrapping_sub(f.0) as i32) > 0)
             {
                 striped.pop_front();
             }
-            if missing > 0
-                && let Some((_, rects)) = striped.pop_front().filter(|f| f.0 == fid)
-            {
+            // Not tracked: striped over a Wi-Fi link that has since gone (or
+            // before a promotion). Its areas were re-sent when it went, and
+            // its missing parts say nothing about how late Wi-Fi is: counting
+            // them paused striping and doubled the next backoff.
+            let Some((_, rects)) = striped.pop_front_if(|f| f.0 == fid) else {
+                continue;
+            };
+            if missing > 0 && reports {
+                // The tablet may still show the late parts (§8.3): wait
+                // for its STRIPE_LATE reports before re-sending.
+                late_wait.push_back(LateWait {
+                    frame_id: fid,
+                    rects,
+                    missing,
+                    applied: 0,
+                    until: now + LATE_WAIT,
+                });
+            } else if missing > 0 {
                 for r in &rects {
                     d.enc.mark_unconfirmed(r);
                 }
@@ -728,6 +761,45 @@ pub fn run(
             .is_some_and(|f| (acked.wrapping_sub(f.0) as i32) >= 0)
         {
             striped.pop_front();
+        }
+        // Reports on late striped parts: done once all were shown; re-send
+        // on the first one dropped, or when they're overdue.
+        for (fid, applied) in std::mem::take(&mut *shared.stripe_late.lock().unwrap()) {
+            let Some(i) = late_wait.iter().position(|w| w.frame_id == fid) else {
+                continue;
+            };
+            acc.late_shown += applied as u64;
+            acc.late_dropped += !applied as u64;
+            let w = &mut late_wait[i];
+            w.applied += applied as u32;
+            if !applied || w.applied >= w.missing {
+                let w = late_wait.remove(i).unwrap();
+                if !applied {
+                    for r in &w.rects {
+                        d.enc.mark_unconfirmed(r);
+                    }
+                }
+            }
+        }
+        let mut overdue = false;
+        while let Some(w) = late_wait.pop_front_if(|w| now >= w.until) {
+            acc.late_overdue += 1;
+            overdue = true;
+            for r in &w.rects {
+                d.enc.mark_unconfirmed(r);
+            }
+        }
+        if overdue {
+            // Wi-Fi is holding parts back (a freeze can fill the socket
+            // buffers long before a write blocks, so it needn't look stalled
+            // yet). A re-send over it would queue behind them: refine over
+            // USB for a while, including what's queued for Wi-Fi.
+            usb_refine_until = Some(now + LATE_USB_REFINE);
+            if let Some(ax) = aux.as_mut() {
+                for r in &ax.queue.take_refinement() {
+                    d.enc.mark_unconfirmed(r);
+                }
+            }
         }
         // Wi-Fi health (fallback level 2): a stalled Wi-Fi link gets no
         // refinement; what's queued for it goes over USB instead.
@@ -758,7 +830,8 @@ pub fn run(
         // stalls, nor right after striped frames (it would queue ahead of
         // the next frame's Wi-Fi part).
         let wifi_refine = level != crate::stripe::Level::WifiStalled
-            && !(striping && last_stripe.is_some_and(|t| t.elapsed() < STRIPE_QUIET));
+            && !(striping && last_stripe.is_some_and(|t| t.elapsed() < STRIPE_QUIET))
+            && usb_refine_until.is_none_or(|t| now >= t);
         if let Some(ax) = aux.as_mut()
             && wifi_refine
             && d.enc.lossy_tiles() > 0
@@ -806,6 +879,7 @@ pub fn run(
                 // the new stream's handshake succeeds. (Stopping the pings
                 // here would let the tablet time this stream out first.)
                 let old = OldLink {
+                    kind,
                     writer: writer.clone(),
                     shutdown: shutdown.clone(),
                     shared: shared.clone(),
@@ -1201,6 +1275,11 @@ fn switch_refresh(writer: &Writer, cur: &mut u32, new: u32, why: &str) {
 /// took to arrive (from when it could start moving: after it was written and
 /// after the previous frame had arrived, less one-way latency). Rises fast,
 /// falls slowly, so a faster link (e.g. USB 3) is picked up mid-session.
+///
+/// Each sample is total bytes over total time of the last few frames, not
+/// one frame's rate: after a Wi-Fi stall (power save, retries) the frames
+/// queued behind it arrive in one burst, and the burst frame alone would
+/// read as several times the link's rate (the stalled frame, as far less).
 fn update_throughput(shared: &Shared, a: &FrameAck) {
     const MIN_BYTES: u64 = 128 * 1024;
     let Some((rtt, offset)) = shared.clock.lock().unwrap().best() else {
@@ -1235,10 +1314,29 @@ fn update_throughput(shared: &Shared, a: &FrameAck) {
     if dt < 500 {
         return;
     }
-    let sample = bytes as f64 * 8.0 / (dt as f64 / 1e6);
+    let (wb, wt) = {
+        let mut w = shared.tput_window.lock().unwrap();
+        w.push_back((bytes, dt));
+        if w.len() > TPUT_WINDOW {
+            w.pop_front();
+        }
+        w.iter().fold((0, 0), |(b, t), (x, y)| (b + x, t + y))
+    };
+    let sample = wb as f64 * 8.0 / (wt as f64 / 1e6);
     let old = shared.link_bps.load(Ordering::SeqCst) as f64;
     let alpha = if sample > old { 0.5 } else { 0.15 };
     let new = (old + alpha * (sample - old)).clamp(1e6, 1e11);
+    log::trace!(
+        "throughput: frame {} {} B in {} us (send {} prev {} rtt {}) → sample {:.0} Mbit/s, estimate {:.0}",
+        a.frame_id,
+        bytes,
+        dt,
+        send_us,
+        prev,
+        rtt,
+        sample / 1e6,
+        new / 1e6
+    );
     shared.link_bps.store(new as u64, Ordering::SeqCst);
 }
 
@@ -1367,6 +1465,11 @@ struct Acc {
     /// Frames split across USB and Wi-Fi, and their Wi-Fi data bytes.
     striped: u64,
     striped_bytes: u64,
+    /// Late striped parts (§8.3) the tablet showed or dropped, and frames
+    /// whose reports didn't come in time.
+    late_shown: u64,
+    late_dropped: u64,
+    late_overdue: u64,
 }
 
 struct ReportCtx {
@@ -1498,6 +1601,12 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
             ),
             Level::WifiStalled => "Wi-Fi stalling: refining over USB".into(),
         });
+        if acc.late_shown + acc.late_dropped + acc.late_overdue > 0 {
+            lines.push(format!(
+                "Late Wi-Fi parts shown {}, dropped {}, overdue frames {}",
+                acc.late_shown, acc.late_dropped, acc.late_overdue
+            ));
+        }
     }
     if let Some(c) = clock {
         lines.push(format!("Round trip {:.1} ms", ms(c.0)));
@@ -1644,7 +1753,32 @@ fn probe_throughput(w: &Writer, shared: &Shared) -> Result<f64> {
             .unwrap()
             .0;
     }
-    let dt = (proto::now_us() - t0) as f64 / 1e6;
+    let done = proto::now_us();
+    let dt = (done - t0) as f64 / 1e6;
+    // The link is idle now. Any PING that went out during the probe queued
+    // behind FILL; were it the only sample, the first throughput samples
+    // would subtract half the probe's duration as "latency" and overshoot
+    // (2.4x on USB 2.0). Seed the clock with a few clean round trips instead.
+    c.ignore_before_us = done;
+    c.samples.clear();
+    drop(c);
+    for i in 0..SYNC_PINGS {
+        let mut b = Buf::default();
+        b.u32(SYNC_SEQ + i).u32(0).u64(proto::now_us());
+        send(w, msg::PING, 0, &b.0)?;
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut c = shared.clock.lock().unwrap();
+    while c.samples.len() < SYNC_PINGS as usize && Instant::now() < deadline {
+        if shared.closed.load(Ordering::SeqCst) {
+            bail!("link closed");
+        }
+        c = shared
+            .pong_cv
+            .wait_timeout(c, Duration::from_millis(20))
+            .unwrap()
+            .0;
+    }
     Ok(TOTAL as f64 * 8.0 / dt)
 }
 
@@ -1674,16 +1808,23 @@ fn reader_loop(
                     } else {
                         0
                     };
-                    shared
-                        .stripe_acks
-                        .lock()
-                        .unwrap()
-                        .push((a.frame_id, a.aux_missing, gap));
+                    shared.stripe_acks.lock().unwrap().push((
+                        a.frame_id,
+                        a.aux_missing,
+                        gap,
+                        m.flags & 1 != 0,
+                    ));
                 }
                 let _g = shared.ack_lock.lock().unwrap();
                 shared.ack_cv.notify_all();
                 update_throughput(shared, &a);
                 shared.acks.lock().unwrap().push(a);
+            }
+            msg::STRIPE_LATE => {
+                let mut c = proto::Cur::new(&m.payload);
+                let fid = c.u32()?;
+                let applied = c.u8()? != 0;
+                shared.stripe_late.lock().unwrap().push((fid, applied));
             }
             msg::PREFERENCES => {
                 if let Some(&p) = m.payload.first() {
@@ -1711,7 +1852,7 @@ fn reader_loop(
                 let mut cs = shared.clock.lock().unwrap();
                 if seq == PROBE_SEQ {
                     cs.probe_done = true;
-                } else {
+                } else if host_us >= cs.ignore_before_us {
                     cs.add(rtt, dev_us as i64 - (host_us + rtt / 2) as i64);
                 }
                 shared.pong_cv.notify_all();
@@ -1816,6 +1957,26 @@ const AUX_RETRY: Duration = Duration::from_secs(10);
 const AUX_QUEUE: Duration = Duration::from_millis(150);
 /// A Wi-Fi write blocked this long counts as a stall (fallback level 2).
 const WIFI_STALL: Duration = Duration::from_millis(300);
+/// No acknowledgement over Wi-Fi for this long (or two round trips, if
+/// longer) with data outstanding: don't stripe the next frame (see
+/// `Aux::model`).
+const STRIPE_STALL_MIN: Duration = Duration::from_millis(4);
+/// How long the host waits for STRIPE_LATE reports on a frame's late parts
+/// before re-sending its striped areas (PROTOCOL.md §8.3).
+const LATE_WAIT: Duration = Duration::from_millis(100);
+/// After late parts were overdue, refinement goes over USB for this long.
+const LATE_USB_REFINE: Duration = Duration::from_millis(500);
+
+/// A striped frame that missed its deadline, whose late parts the tablet
+/// may still show.
+struct LateWait {
+    frame_id: u32,
+    rects: Vec<Rect>,
+    missing: u32,
+    applied: u32,
+    until: Instant,
+}
+
 /// While frames are being striped, refinement stays off Wi-Fi for this long
 /// after the last striped frame, so it doesn't queue ahead of the next one.
 const STRIPE_QUIET: Duration = Duration::from_millis(200);
@@ -2034,6 +2195,10 @@ struct Aux {
     promoted: bool,
     /// The socket, for how much it still has to send.
     sock: std::net::TcpStream,
+    /// Bytes the tablet had acknowledged at the last `model` call, and when
+    /// that last grew (or nothing was outstanding): how a stall shows while
+    /// it happens.
+    progress: Mutex<(u64, Instant)>,
 }
 
 /// An aux stream turned into the primary.
@@ -2070,10 +2235,42 @@ impl Aux {
             .unwrap()
             .best()
             .map_or(4000, |c| c.0);
+        let outq = auxlink::unsent_bytes(&self.sock);
+        // Stalled right now? Striped parts are written just after this is
+        // called, so data still outstanding with no acknowledgement since the
+        // last call (a frame interval ago) means the last frame's Wi-Fi part
+        // is stuck. Healthy Wi-Fi acknowledges it within a round trip. Keeping
+        // this frame off Wi-Fi spares it the same miss: without it, one stall
+        // made two or three frames in a row miss their deadline.
+        let acked = self
+            .stats
+            .tx_bytes
+            .load(Ordering::Relaxed)
+            .saturating_sub(outq as u64);
+        let now = Instant::now();
+        let stuck = {
+            let mut p = self.progress.lock().unwrap();
+            if outq == 0 || acked > p.0 {
+                *p = (acked, now);
+            }
+            now.duration_since(p.1)
+        };
+        let stalled = outq > 0 && stuck > STRIPE_STALL_MIN.max(Duration::from_micros(2 * rtt));
+        if stalled {
+            log::trace!(
+                "striping: Wi-Fi has acknowledged nothing for {} ms ({outq} B outstanding); frame stays on USB",
+                stuck.as_millis()
+            );
+        }
         crate::stripe::LinkModel {
             bps: self.bps() as f64,
-            latency_us: rtt as f64 / 2.0 + margin_us,
-            backlog: self.queue.queued_bytes() + auxlink::unsent_bytes(&self.sock),
+            // A stalled link is never picked (and adds nothing to the budget).
+            latency_us: if stalled {
+                1e12
+            } else {
+                rtt as f64 / 2.0 + margin_us
+            },
+            backlog: self.queue.queued_bytes() + outq,
         }
     }
 
@@ -2199,6 +2396,7 @@ fn start_aux(
                 tx_prev: 0,
                 promoted: false,
                 sock,
+                progress: Mutex::new((0, Instant::now())),
             };
             debug!("Wi-Fi assist: tablet connected from {peer}; measuring");
             ax.probe_bps = probe_throughput(&writer, &shared)? as u64;
@@ -2220,6 +2418,11 @@ fn start_aux(
 }
 
 const PROBE_SEQ: u32 = 0xFFFF_0000;
+/// Frames per throughput sample (see `update_throughput`).
+const TPUT_WINDOW: usize = 4;
+/// Clock-sync PINGs right after the probe.
+const SYNC_SEQ: u32 = 0xFFFF_0010;
+const SYNC_PINGS: u32 = 3;
 
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -2359,6 +2562,81 @@ mod tests {
         (p.shutdown)();
         p.reader.join().unwrap().unwrap();
         tablet.join().unwrap();
+    }
+
+    /// Frames of `bytes` sent back to back on a `mbps` link, acked as they
+    /// fully arrive; `stall_us` delays frame `stall_at` and everything queued
+    /// behind it, which then arrives in one burst (as Wi-Fi does after
+    /// retries or power save). Returns the estimate after each ack.
+    fn estimate_run(mbps: f64, bytes: u64, n: u32, stall_at: u32, stall_us: u64) -> Vec<f64> {
+        let shared = Shared::new();
+        shared.link_bps.store((mbps * 1e6) as u64, Ordering::SeqCst);
+        shared.clock.lock().unwrap().add(1000, 0);
+        let per_frame = (bytes as f64 * 8.0 / mbps) as u64; // µs on the wire
+        let t0 = 1_000_000u64;
+        let mut out = vec![];
+        let mut wire_free = t0;
+        let mut last_arrival = 0;
+        for i in 1..=n {
+            let send = t0 + i as u64 * 11_111; // 90 Hz
+            let start = send.max(wire_free) + 500;
+            wire_free = start + per_frame;
+            let mut arrival = wire_free;
+            if i == stall_at {
+                arrival += stall_us;
+            }
+            arrival = arrival.max(last_arrival);
+            last_arrival = arrival;
+            shared
+                .sent
+                .lock()
+                .unwrap()
+                .push_back((i, send, bytes, send));
+            update_throughput(
+                &shared,
+                &FrameAck {
+                    frame_id: i,
+                    received_us: arrival,
+                    decoded_us: arrival,
+                    presented_us: 0,
+                    ..Default::default()
+                },
+            );
+            out.push(shared.link_bps.load(Ordering::SeqCst) as f64 / 1e6);
+        }
+        out
+    }
+
+    #[test]
+    fn throughput_estimate_tracks_a_saturated_link() {
+        let est = estimate_run(300.0, 400_000, 40, 0, 0);
+        let last = *est.last().unwrap();
+        assert!((last - 300.0).abs() < 15.0, "{est:?}");
+    }
+
+    #[test]
+    fn a_burst_after_a_stall_does_not_inflate_the_estimate() {
+        // A 40 ms stall on frame 10: frames 11.. pile up behind it and
+        // arrive together.
+        let est = estimate_run(300.0, 400_000, 40, 10, 40_000);
+        let max = est.iter().copied().fold(0.0, f64::max);
+        assert!(max < 330.0, "estimate overshot to {max:.0} Mbit/s: {est:?}");
+        // And it comes back to the link's rate afterwards.
+        assert!((est.last().unwrap() - 300.0).abs() < 20.0, "{est:?}");
+    }
+
+    #[test]
+    fn pings_sent_during_the_probe_are_not_clock_samples() {
+        let mut c = ClockSync {
+            ignore_before_us: 5_000,
+            ..Default::default()
+        };
+        // What the PONG handler does with a PING that left at 4_000 µs.
+        let accept = |c: &ClockSync, host_us: u64| host_us >= c.ignore_before_us;
+        assert!(!accept(&c, 4_000));
+        assert!(accept(&c, 5_000));
+        c.add(700, 0);
+        assert_eq!(c.best(), Some((700, 0)));
     }
 
     #[test]

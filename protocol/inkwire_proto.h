@@ -51,6 +51,7 @@ enum inkw_msg_type {
     INKW_REFINE = 0x0032,
     INKW_AUX_PROMOTE = 0x0033,
     INKW_STRIPE = 0x0034,
+    INKW_STRIPE_LATE = 0x0035,
 };
 
 enum inkw_codec_bits {
@@ -329,6 +330,15 @@ struct inkw_refine {
 struct inkw_stripe {
     uint32_t frame_id;
     uint32_t config_id;
+};
+
+/* FRAME_ACK header flags */
+#define INKW_ACK_REPORTS_LATE 0x0001u /* late STRIPEs of this frame get STRIPE_LATE */
+
+struct inkw_stripe_late {
+    uint32_t frame_id;
+    uint8_t applied;          /* 1 = shown, 0 = dropped */
+    uint8_t reserved[3];
 };
 
 #pragma pack(pop)
