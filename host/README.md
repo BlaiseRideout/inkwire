@@ -151,7 +151,7 @@ parts are in, or after half a frame interval. A part that missed the
 deadline is shown when it arrives, unless a newer frame has changed that
 area since; if it doesn't arrive within 100 ms, or the tablet drops it, the
 area is re-sent losslessly (over USB if Wi-Fi is holding parts back). If Wi-Fi parts arrive late (90th percentile
-over half a frame behind USB) or miss the deadline more than once in 30
+over half a frame behind USB) or miss the deadline more than 3 times in 30
 frames, striping pauses and the plain USB + Wi-Fi clean-up mode takes over,
 retrying after 5 s, then 10, 20, 40, 60. The tray's stats show which mode
 is active.

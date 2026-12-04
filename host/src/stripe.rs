@@ -106,8 +106,11 @@ pub struct Ctl {
 const WINDOW: usize = 30;
 /// Judge only with at least this many samples.
 const MIN_SAMPLES: usize = 10;
-/// More missed deadlines than this in the window: pause.
-const MAX_MISSED: usize = 1;
+/// More missed deadlines than this in the window: pause. A late part is
+/// still shown when it arrives (§8.3), on real Wi-Fi typically 2-4 ms past
+/// the deadline, and 3-5% of striped frames missed it with no worse
+/// trouble; pausing at the second miss kept striping off most of the time.
+const MAX_MISSED: usize = 3;
 const BASE_COOLDOWN: Duration = Duration::from_secs(5);
 const MAX_COOLDOWN: Duration = Duration::from_secs(60);
 /// Striping this long without trouble forgets earlier failures.
@@ -332,7 +335,9 @@ mod tests {
         let t1 = t0 + first;
         assert_eq!(c.level(true, t1), Level::Striping);
         // Missed deadlines pause again, for longer.
-        assert!(!c.on_ack(0, true, iv, t1));
+        for _ in 0..MAX_MISSED {
+            assert!(!c.on_ack(0, true, iv, t1));
+        }
         assert!(c.on_ack(0, true, iv, t1));
         assert_eq!(c.retry_in(t1).unwrap(), BASE_COOLDOWN * 2);
     }

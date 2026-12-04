@@ -789,7 +789,7 @@ primary for a while.) This repairs a miss as soon as the part arrives, and
 saves sending it twice.
 
 Fallback (host): from the acks of the last 30 striped frames, if more than
-one missed the deadline or the 90th percentile of `aux_done_us − received_us`
+three missed the deadline or the 90th percentile of `aux_done_us − received_us`
 exceeds half a frame interval, the host stops striping and sends frames on
 the primary alone (refinement still on the aux stream), and retries after
 5 s, doubling up to 60 s (reset after 30 s of striping without trouble). A
