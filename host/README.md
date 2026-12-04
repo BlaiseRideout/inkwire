@@ -135,7 +135,9 @@ comes over both (whichever is faster wins, each event is used once). If the
 cable is pulled, the session continues over Wi-Fi at once, with no
 reconnect and no full repaint; plugging back in moves it back to USB. The
 tablet's *Use Wi-Fi alongside USB* setting and the host's
-`--no-wifi-assist` turn it off. If Wi-Fi stalls (a write blocked for over
+`--no-wifi-assist` turn it off. No firewall rule is needed: if the tablet
+can't connect to the host (ufw and firewalld drop incoming connections by
+default), the host connects to the tablet instead. If Wi-Fi stalls (a write blocked for over
 300 ms, or throughput below a tenth of what was measured), the clean-up moves
 to USB's spare bandwidth until Wi-Fi has been fine for 10 s.
 

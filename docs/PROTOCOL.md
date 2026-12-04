@@ -667,6 +667,19 @@ takes over at once if USB drops.
    fails to come up (backing off). A device with Wi-Fi assist off ignores it.
 2. Device connects to one address on `port` and sends `AUX_HELLO`:
    `u8[16] token`. A wrong token closes the connection.
+
+   2b. If the device hasn't connected after 1 s (typically a host firewall
+   that drops incoming connections), the host also dials the device's
+   `wifi_addrs` itself and sends `AUX_HELLO` with the same token as its
+   first message. A device with a session running checks the first message
+   of any new Wi-Fi connection (waiting up to 300 ms): if it is `AUX_HELLO`
+   with the token of that session's last `AUX_OFFER`, and no aux stream is
+   up, the connection becomes the aux stream and the device answers with
+   `AUX_HELLO` (same token). Otherwise it closes it (wrong token) or treats
+   it as a new primary (any other message). The host sends nothing more until
+   the answer arrives, and skips anything else the device sends first (an
+   older device greets every connection with `HELLO_DEVICE`, then gives up
+   on it). Whichever direction comes up first is used.
 3. On the aux stream:
    - H→D: `PING` once a second (device answers `PONG` on the aux stream;
      the 3 s silence rule of §1.1 applies to this stream alone), a `FILL`
@@ -684,9 +697,12 @@ had sent on the primary when it made the refinement.
 
 The device tracks, per `tile_size` grid cell, the `frame_id` of the last
 update from the primary stream that touched it. It applies a `REFINE` only
-if `config_id` matches and **every** cell the rectangle touches was last
-updated at or before `base_frame_id`; otherwise it drops it (the area changed
-since). A `REFINE` whose `base_frame_id` is newer than the last frame the
+if `config_id` matches, and only to the cells the rectangle touches that
+were last updated at or before `base_frame_id`; the parts in cells updated
+since are dropped (the area changed). The host counts the whole rectangle as
+refined, so a device must not drop the fresh cells along with the changed
+ones. (Devices before this rule dropped the whole `REFINE` if any cell had
+changed, which left the others lossy.) A `REFINE` whose `base_frame_id` is newer than the last frame the
 device has read waits until that frame has been read (it may still
 overwrite the area), then gets the same check. Applied refinements become
 visible at the next present; the device may present on its own if no frame

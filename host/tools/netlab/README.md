@@ -17,5 +17,5 @@ an older tablet), `USB_PROF`/`WIFI_PROF` (linkemu options), `REAL_WIFI=1`,
 Real Wi-Fi: traffic between two of this machine's own addresses never leaves
 it, so a relay on another wired LAN machine sends it over the air once each way:
 
-    scp relay.py uhnet: && ssh uhnet python3 relay.py 47930=WLAN_IP:47901 47931=dynamic 47932=WLAN_IP:47940
+    scp relay.py uhnet: && ssh uhnet python3 relay.py 47930=WLAN_IP:47901 47931=dynamic 47932=WLAN_IP:47940 47933=WLAN_IP:47820
     python3 wifiprobe.py WLAN_IP:47940 192.168.0.4:47932 30   # raw TCP jitter, idle/down/up load

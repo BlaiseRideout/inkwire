@@ -13,6 +13,9 @@
 #   USB_PROF     linkemu options for USB (default --profile usb2)
 #   REAL_WIFI=1  Wi-Fi via the relay on uhnet and this machine's wlan0
 #   SIM_ARGS     extra sim args
+#   AUX_BLOCKED=1  the sim never connects to the host for Wi-Fi assist (as if
+#                the host's firewall dropped it); the host has to dial the
+#                sim's Wi-Fi listener instead (usb+wifi only)
 set -u
 NAME=$1 MODE=$2 WORKLOAD=$3 SECS=$4; shift 4
 SP=$(cd "$(dirname "$0")" && pwd)
@@ -55,11 +58,23 @@ case $MODE in
     HOST+=(--via adb)
     if [ $MODE = usb+wifi ]; then
       if [ "${REAL_WIFI:-0}" = 1 ]; then
-        SIM+=(--wifi-addr $WLAN_IP:47820 --aux-via $RELAY_AUX --aux-host $ETH_IP --bind-dev wlan0)
+        if [ "${AUX_BLOCKED:-0}" = 1 ]; then
+          # host → wire → uhnet relay (47933) → AP → air → wlan0 → sim
+          SIM+=(--wifi-addr 192.168.0.4:47933 --wifi-listen $WLAN_IP:47820 --aux-blocked --bind-dev wlan0)
+        else
+          SIM+=(--wifi-addr $WLAN_IP:47820 --aux-via $RELAY_AUX --aux-host $ETH_IP --bind-dev wlan0)
+        fi
       else
         $BIN/inkwire-linkemu --listen 127.0.0.1:47911 --dynamic $WIFI_PROF --events "${WIFI_EVENTS:-}" --stats >"$OUT/wifi.log" 2>&1 & PIDS+=($!)
         # Not loopback: the host offers only addresses it could reach a tablet on.
-        SIM+=(--wifi-addr $(ip -4 -br addr show enp4s0 | awk '{print $3}' | cut -d/ -f1):47820 --aux-via 127.0.0.1:47911)
+        ETH_IP=$(ip -4 -br addr show enp4s0 | awk '{print $3}' | cut -d/ -f1)
+        if [ "${AUX_BLOCKED:-0}" = 1 ]; then
+          # The host dials the sim through emulated Wi-Fi.
+          $BIN/inkwire-linkemu --listen $ETH_IP:47913 --to 127.0.0.1:47820 $WIFI_PROF --stats >"$OUT/wifi-in.log" 2>&1 & PIDS+=($!)
+          SIM+=(--wifi-addr $ETH_IP:47913 --wifi-listen 127.0.0.1:47820 --aux-blocked)
+        else
+          SIM+=(--wifi-addr $ETH_IP:47820 --aux-via 127.0.0.1:47911)
+        fi
       fi
     else
       HOST+=(--no-wifi-assist)

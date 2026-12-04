@@ -73,7 +73,7 @@ def summary(run, skip=3.0, rate_mbit=None):
     pyro = sum(1 for x in frames if x['pyro'] > 0)
     big = [x for x in frames if x['bytes'] > 256 * 1024]
     small = [(x['end'] - x['cap']) / 1e3 for x in frames if x['bytes'] < 32 * 1024]
-    app = [r for r in refines if r['what'] == 'applied']
+    app = [r for r in refines if r['what'] in ('applied', 'partial')]
     stale = [r for r in refines if r['what'] == 'stale']
     aux_mbit = sum(s['aux'] for s in secs) * 8 / max(1, len(secs)) / 1e6
     lossy = [s['lossy'] for s in secs]

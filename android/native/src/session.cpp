@@ -285,6 +285,36 @@ bool Session::cells_older_or_equal(uint32_t x, uint32_t y, uint32_t w, uint32_t 
     return true;
 }
 
+bool Session::apply_fresh_cells(Compositor::Slot *slot, const PendingRefine &r) {
+    const uint32_t t = tile_size_;
+    const uint32_t x1 = r.x + r.w, y1 = r.y + r.h;
+    bool any = false;
+    for (uint32_t cy = r.y / t; cy * t < y1 && cy < cells_y_; cy++) {
+        const uint32_t ry0 = std::max(r.y, cy * t), ry1 = std::min(y1, (cy + 1) * t);
+        uint32_t cx = r.x / t;
+        while (cx * t < x1 && cx < cells_x_) {
+            if (!seq_le(cell_frame_[size_t(cy) * cells_x_ + cx], r.base_frame_id)) {
+                cx++;
+                continue;
+            }
+            uint32_t ex = cx;  // run of fresh cells in this row
+            while ((ex + 1) * t < x1 && ex + 1 < cells_x_ &&
+                   seq_le(cell_frame_[size_t(cy) * cells_x_ + ex + 1], r.base_frame_id))
+                ex++;
+            const uint32_t rx0 = std::max(r.x, cx * t), rx1 = std::min(x1, (ex + 1) * t);
+            uint8_t *dst = slot->alloc_rgb(rx0, ry0, rx1 - rx0, ry1 - ry0);
+            if (!dst) return any;
+            const size_t row = size_t(rx1 - rx0) * 3;
+            for (uint32_t yy = ry0; yy < ry1; yy++)
+                std::memcpy(dst + size_t(yy - ry0) * row,
+                            r.rgb.data() + (size_t(yy - r.y) * r.w + (rx0 - r.x)) * 3, row);
+            any = true;
+            cx = ex + 1;
+        }
+    }
+    return any;
+}
+
 void Session::drain_refines(Compositor::Slot *slot) {
     {
         std::lock_guard<std::mutex> in(refine_in_mu_);
@@ -311,6 +341,12 @@ void Session::drain_refines(Compositor::Slot *slot) {
             }
         } else if (r.late) {
             late_reports_.emplace_back(r.base_frame_id, false);  // a newer frame touched it
+        } else if (r.config_id == config_id_) {
+            // A newer frame touched some of its cells: apply it to the
+            // others. (Dropping it all left them lossy for good, since the
+            // host counts them as refined.)
+            if (apply_fresh_cells(slot, r)) refines_applied_++;
+            else refines_dropped_++;
         } else {
             refines_dropped_++;
         }
@@ -993,6 +1029,11 @@ void Session::start_aux(const uint8_t *p, uint32_t len) {
     if (sizeof(off) + 2 + n > len) return;
     std::string addrs(reinterpret_cast<const char *>(p + sizeof(off) + 2), n);
     uint16_t port = off.port;
+    {
+        std::lock_guard<std::mutex> lock(aux_mu_);
+        std::memcpy(offered_token_, off.token, 16);
+        offered_ = true;
+    }
     auto *t = new std::thread([this, addrs, port, off]() {
         std::stringstream ss(addrs);
         std::string a;
@@ -1019,11 +1060,59 @@ void Session::start_aux(const uint8_t *p, uint32_t len) {
         }
         MV_LOGW("aux link: no reachable address in '%s'", addrs.c_str());
     });
+    std::lock_guard<std::mutex> lock(aux_mu_);  // accept_aux adds from another thread
     aux_threads_.push_back(t);
+}
+
+bool Session::read_aux_hello(int fd, int timeout_ms, uint8_t token[16]) {
+    pollfd pfd{fd, POLLIN, 0};
+    if (poll(&pfd, 1, timeout_ms) != 1 || !(pfd.revents & POLLIN)) return false;
+    uint8_t buf[sizeof(inkw_header) + sizeof(inkw_aux_hello)];
+    ssize_t n = recv(fd, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT);
+    if (n < ssize_t(sizeof(inkw_header))) return false;
+    inkw_header h;
+    std::memcpy(&h, buf, sizeof(h));
+    if (h.type != INKW_AUX_HELLO || h.length != sizeof(inkw_aux_hello)) return false;
+    // The host sends nothing else until we answer, so the whole message is
+    // here or about to be.
+    size_t got = 0;
+    while (got < sizeof(buf)) {
+        pollfd q{fd, POLLIN, 0};
+        if (poll(&q, 1, 1000) != 1) return false;
+        ssize_t r = recv(fd, buf + got, sizeof(buf) - got, 0);
+        if (r <= 0) return false;
+        got += size_t(r);
+    }
+    std::memcpy(token, buf + sizeof(inkw_header), 16);
+    return true;
+}
+
+bool Session::accept_aux(int fd, const uint8_t token[16]) {
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lock(aux_mu_);
+        ok = info_.wifi_assist && offered_ && !aux_connected_ && !stop_ &&
+             std::memcmp(token, offered_token_, 16) == 0;
+    }
+    if (!ok) {
+        MV_LOGW("aux link: refused a connection from the host (no matching offer, or one is up)");
+        ::close(fd);
+        return false;
+    }
+    uint8_t tok[16];
+    std::memcpy(tok, token, 16);
+    auto *t = new std::thread([this, fd, tok]() {
+        MV_LOGI("aux link: the host connected to us");
+        if (!run_aux(fd, tok)) ::close(fd);
+    });
+    std::lock_guard<std::mutex> lock(aux_mu_);
+    aux_threads_.push_back(t);
+    return true;
 }
 
 bool Session::run_aux(int fd, const uint8_t token[16]) {
     boost_this_thread();
+    if (aux_connected_) return false;  // the other direction got there first
     {
         std::lock_guard<std::mutex> lock(fds_mu_);
         fds_.push_back(fd);

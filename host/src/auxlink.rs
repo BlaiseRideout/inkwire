@@ -21,7 +21,13 @@ pub struct Offer {
     pub token: [u8; 16],
     /// Our addresses the tablet can reach, comma-separated.
     pub addrs: String,
+    /// The tablet's own Wi-Fi addresses ("ip:port"), dialled if it can't
+    /// reach us (a firewall that drops incoming connections).
+    pub device_addrs: Vec<String>,
 }
+
+/// How long to wait for the tablet to connect before also dialling it.
+const DIAL_AFTER: Duration = Duration::from_millis(1000);
 
 impl Offer {
     /// Listens on an ephemeral port. `device_addrs` ("ip:port" from
@@ -40,7 +46,9 @@ impl Offer {
         if addrs.is_empty() {
             bail!("no local address routes to the tablet's Wi-Fi addresses {device_addrs:?}");
         }
-        Self::listen("0.0.0.0", addrs.join(","), token)
+        let mut o = Self::listen("0.0.0.0", addrs.join(","), token)?;
+        o.device_addrs = device_addrs.to_vec();
+        Ok(o)
     }
 
     /// Listens on `bind` (port chosen by the kernel), offering `addrs`.
@@ -52,6 +60,7 @@ impl Offer {
             port,
             token,
             addrs,
+            device_addrs: vec![],
         })
     }
 
@@ -60,10 +69,16 @@ impl Offer {
     }
 
     /// Waits up to `timeout` for the tablet to connect and send the right
-    /// `AUX_HELLO`. Other connections are closed.
+    /// `AUX_HELLO`. Other connections are closed. If it hasn't connected
+    /// after `DIAL_AFTER`, also dials the tablet's Wi-Fi addresses (§8 step
+    /// 2b), so a host whose firewall drops incoming connections still gets
+    /// the aux link. Whichever comes up first is used.
     pub fn accept(&self, timeout: Duration) -> Result<TcpStream> {
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
+        let deadline = start + timeout;
         self.listener.set_nonblocking(true)?;
+        let (tx, rx) = std::sync::mpsc::channel::<TcpStream>();
+        let mut dialing = false;
         loop {
             match self.listener.accept() {
                 Ok((s, from)) => match self.check(s) {
@@ -71,8 +86,30 @@ impl Offer {
                     Err(e) => debug!("aux link: rejected {from}: {e:#}"),
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Ok(s) = rx.try_recv() {
+                        return finish(s);
+                    }
                     if Instant::now() >= deadline {
-                        bail!("the tablet didn't connect over Wi-Fi");
+                        bail!(
+                            "the tablet didn't connect over Wi-Fi, and couldn't be reached on it"
+                        );
+                    }
+                    if !dialing && start.elapsed() >= DIAL_AFTER && !self.device_addrs.is_empty() {
+                        dialing = true;
+                        let (addrs, token, tx) =
+                            (self.device_addrs.clone(), self.token, tx.clone());
+                        std::thread::spawn(move || {
+                            for a in &addrs {
+                                match dial(a, &token) {
+                                    Ok(s) => {
+                                        debug!("aux link: dialled the tablet at {a}");
+                                        let _ = tx.send(s);
+                                        return;
+                                    }
+                                    Err(e) => debug!("aux link: dialling {a}: {e:#}"),
+                                }
+                            }
+                        });
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -88,14 +125,43 @@ impl Offer {
         if m.ty != msg::AUX_HELLO || m.payload.len() < 16 || m.payload[..16] != self.token {
             bail!("bad AUX_HELLO");
         }
-        s.set_read_timeout(None)?;
-        s.set_nodelay(true)?;
-        // A small send buffer keeps queued refinement in our queue, where it
-        // can be taken back if the link is promoted or lost, and makes write
-        // times track the real link rate.
-        let _ = crate::transport::set_sndbuf(&s, 256 << 10);
-        Ok(s)
+        finish(s)
     }
+}
+
+/// Connects to the tablet's Wi-Fi listener, sends `AUX_HELLO`, and waits for
+/// the tablet to answer with the same token (skipping the `HELLO_DEVICE` a
+/// tablet may send first on any connection).
+fn dial(addr: &str, token: &[u8; 16]) -> Result<TcpStream> {
+    let sa: SocketAddr = addr.parse().context("bad address")?;
+    let mut s = TcpStream::connect_timeout(&sa, Duration::from_millis(1500))?;
+    s.set_nodelay(true)?;
+    proto::write_msg(&mut s, msg::AUX_HELLO, 0, token)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("no AUX_HELLO back");
+        }
+        s.set_read_timeout(Some(left))?;
+        let m = proto::read_msg(&mut s)?;
+        if m.ty == msg::AUX_HELLO {
+            if m.payload.len() < 16 || m.payload[..16] != *token {
+                bail!("bad AUX_HELLO");
+            }
+            return Ok(s);
+        }
+    }
+}
+
+fn finish(s: TcpStream) -> Result<TcpStream> {
+    s.set_read_timeout(None)?;
+    s.set_nodelay(true)?;
+    // A small send buffer keeps queued refinement in our queue, where it can
+    // be taken back if the link is promoted or lost, and makes write times
+    // track the real link rate.
+    let _ = crate::transport::set_sndbuf(&s, 256 << 10);
+    Ok(s)
 }
 
 fn parse_ip(addr: &str) -> Option<IpAddr> {

@@ -69,6 +69,15 @@ struct Args {
     /// Ignore AUX_OFFER (Wi-Fi assist off on the tablet).
     #[arg(long)]
     no_aux: bool,
+    /// Don't connect to the host after AUX_OFFER, as if the host's firewall
+    /// dropped it; wait for the host to dial us instead (§8 step 2b).
+    #[arg(long)]
+    aux_blocked: bool,
+    /// Also accept connections here (the tablet's Wi-Fi listener: the host
+    /// dials it for the aux link when it can't be reached). Bound to
+    /// --bind-dev if given.
+    #[arg(long)]
+    wifi_listen: Option<String>,
     /// Reach the host's aux port through this relay (host:port), which reads
     /// a "host:port\n" line and connects there (inkwire-linkemu --dynamic).
     #[arg(long)]
@@ -88,6 +97,10 @@ struct Args {
     /// STRIPE_LATE (PROTOCOL.md §8.3), like a device without that support.
     #[arg(long)]
     no_late_stripes: bool,
+    /// Drop a REFINE whole when a newer frame touched any of its cells, like
+    /// a tablet from before partial refinement (PROTOCOL.md §8).
+    #[arg(long)]
+    whole_refines: bool,
 }
 
 /// The simulated panel's actual refresh, reported in STATS.
@@ -429,12 +442,16 @@ fn main() -> Result<()> {
         None => None,
     });
 
-    let listener = listen(&a.listen, a.bind_dev.as_deref())?;
+    // A loopback listener is the emulated USB link: never bound to Wi-Fi.
+    let listen_dev = a
+        .bind_dev
+        .as_deref()
+        .filter(|_| !v4(&a.listen).is_ok_and(|s| s.ip().is_loopback()));
+    let listener = listen(&a.listen, listen_dev)?;
     info!(
         "waiting for host on {}{}",
         a.listen,
-        a.bind_dev
-            .as_deref()
+        listen_dev
             .map(|d| format!(" (bound to {d})"))
             .unwrap_or_default()
     );
@@ -453,6 +470,18 @@ fn main() -> Result<()> {
         let tx = tx.clone();
         std::thread::spawn(move || {
             for s in listener.incoming().flatten() {
+                if tx.send(Ev::Accepted(s)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    if let Some(wl) = &a.wifi_listen {
+        let l2 = listen(wl, a.bind_dev.as_deref())?;
+        info!("also accepting on {wl}");
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            for s in l2.incoming().flatten() {
                 if tx.send(Ev::Accepted(s)).is_err() {
                     return;
                 }
@@ -479,6 +508,8 @@ fn main() -> Result<()> {
         let mut primary_id = next_id;
         next_id += 1;
         let mut aux_id: Option<u32> = None;
+        // Token of the last AUX_OFFER: the host may dial us with it (§8 2b).
+        let mut offered_token: Option<[u8; 16]> = None;
         // Every open stream of this session, to answer PINGs on each.
         let mut streams: std::collections::HashMap<u32, Writer> = Default::default();
         spawn_reader(primary_id, sock.try_clone()?, tx.clone());
@@ -659,6 +690,7 @@ fn main() -> Result<()> {
                         &mut fb,
                         &mut cells,
                         &mut metrics,
+                        !a.whole_refines,
                     )?)?;
                     frames += 1;
                     total_frames += 1;
@@ -778,6 +810,23 @@ fn main() -> Result<()> {
                         links.lock().unwrap().primary = streams.get(&id).cloned();
                         promote_deadline = None;
                     }
+                    msg::AUX_HELLO => {
+                        // The host dialled us for the aux link (§8 step 2b).
+                        let ok = aux_id.is_none()
+                            && !a.no_aux
+                            && offered_token.is_some_and(|t| m.payload.get(..16) == Some(&t[..]));
+                        let Some(w) = streams.get(&id).cloned().filter(|_| ok) else {
+                            warn!("unexpected AUX_HELLO; closing that stream");
+                            streams.remove(&id);
+                            continue;
+                        };
+                        write(&w, msg::AUX_HELLO, 0, &m.payload[..16])?;
+                        info!("Wi-Fi assist stream up (the host dialled us)");
+                        metrics.line(format_args!("event,{},aux_up_dialled", now_us()));
+                        aux_id = Some(id);
+                        links.lock().unwrap().aux = Some(w);
+                        continue;
+                    }
                     msg::BYE => {
                         debug!("old stream said bye");
                         streams.remove(&id);
@@ -821,6 +870,7 @@ fn main() -> Result<()> {
                                 &mut fb,
                                 &mut cells,
                                 &mut metrics,
+                                !a.whole_refines,
                             )?)?;
                         } else if config != config_id || shown {
                             stripe_late += 1;
@@ -856,6 +906,7 @@ fn main() -> Result<()> {
                             &mut fb,
                             &mut cells,
                             &mut metrics,
+                            !a.whole_refines,
                         )?)?;
                     }
                     msg::AUX_PROMOTE => {
@@ -947,6 +998,11 @@ fn main() -> Result<()> {
                     c.skip(2)?;
                     let token: [u8; 16] = c.bytes(16)?.try_into().unwrap();
                     let addrs = c.string()?;
+                    offered_token = Some(token);
+                    if a.aux_blocked {
+                        debug!("AUX_OFFER: {addrs} port {port}; not connecting (--aux-blocked)");
+                        continue;
+                    }
                     let host = a
                         .aux_host
                         .clone()
@@ -1204,6 +1260,7 @@ fn apply_refines(
     fb: &mut Fb,
     cells: &mut Cells,
     m: &mut Metrics,
+    partial: bool,
 ) -> Result<Vec<(u32, bool)>> {
     let mut keep = VecDeque::new();
     let mut reports = vec![];
@@ -1240,6 +1297,29 @@ fn apply_refines(
                 cells.lossy[i] = false;
             }
             "applied"
+        } else if partial && !r.late {
+            // A newer frame touched some of its cells: apply it to the
+            // others (§8), as the tablet does.
+            let raw = decode_tile(&r.hdr, &r.data)?;
+            let t = cells.tile;
+            let mut any = false;
+            for i in cells.range(x, y, w, h).collect::<Vec<_>>() {
+                if !at_or_before(cells.frame[i], r.base) {
+                    continue;
+                }
+                let (cx, cy) = (i as u32 % cells.cols * t, i as u32 / cells.cols * t);
+                let (x0, y0) = (x.max(cx), y.max(cy));
+                let (x1, y1) = ((x + w).min(cx + t), (y + h).min(cy + t));
+                let mut sub = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 3) as usize);
+                for yy in y0..y1 {
+                    let s = (((yy - y) * w + (x0 - x)) * 3) as usize;
+                    sub.extend_from_slice(&raw[s..s + ((x1 - x0) * 3) as usize]);
+                }
+                blit(fb, x0, y0, x1 - x0, y1 - y0, &sub)?;
+                cells.lossy[i] = false;
+                any = true;
+            }
+            if any { "partial" } else { "stale" }
         } else {
             "stale"
         };
