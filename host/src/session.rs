@@ -597,6 +597,7 @@ pub fn run(
     let mut usb_refine_until: Option<Instant> = None;
     let mut last_stripe: Option<Instant> = None;
     let mut stripe_level = crate::stripe::Level::Off;
+    let stripe_split = crate::settings::stripe_split();
     let end = loop {
         if shared.closed.load(Ordering::SeqCst) {
             let end = link_end(&shared);
@@ -1014,8 +1015,17 @@ pub fn run(
             .as_ref()
             .filter(|_| striping)
             .map(|ax| ax.model(stripe_ctl.margin_us()));
+        // An update goes whole over one link: cap PyroWave regions at what one
+        // link carries per frame, and split bigger ones into a band per link.
+        d.enc.pieces = None;
         if let Some(m) = wifi_model {
-            budget += crate::stripe::wifi_budget(interval_us, m);
+            let usb = budget;
+            let wifi = crate::stripe::wifi_budget(interval_us, m);
+            budget += wifi;
+            d.enc.pieces = Some(crate::encoder::Pieces {
+                max_bytes: usb.max(wifi),
+                split: stripe_split.then(|| usb as f64 / (usb + wifi).max(1) as f64),
+            });
         }
         a.ctl.set_status(|s| {
             s.link = format!("{link_name} ({:.0} Mbit/s)", bps as f64 / 1e6);

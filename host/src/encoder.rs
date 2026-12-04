@@ -45,6 +45,86 @@ impl Update {
     }
 }
 
+/// How big one update may be while frames are striped across two links
+/// (PROTOCOL.md §8.3): an update goes whole over one link, so a PyroWave
+/// region sized for both links together would arrive late.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pieces {
+    /// Most bytes one link can deliver in a frame interval: no PyroWave
+    /// rectangle gets a bigger share than this.
+    pub max_bytes: usize,
+    /// Split a region bigger than `max_bytes` into two bands, the first
+    /// taking this fraction of it (the primary link's share of the frame).
+    /// `None`: don't split, only cap.
+    pub split: Option<f64>,
+}
+
+/// Fractions a split region's first band may take: a few fixed ones, so the
+/// set of rectangle sizes (one PyroWave encoder and decoder each) stays small.
+const SPLIT_FRACTIONS: [f64; 5] = [0.25, 0.375, 0.5, 0.625, 0.75];
+
+/// Splits `r` into two bands along its longer side, the first about `frac`
+/// of it, at a multiple of 128 px from its start. `None` if `r` is too small.
+pub fn split_rect(r: Rect, frac: f64) -> Option<(Rect, Rect)> {
+    const Q: u32 = 128;
+    let f = SPLIT_FRACTIONS
+        .iter()
+        .copied()
+        .min_by(|a, b| (a - frac).abs().total_cmp(&(b - frac).abs()))
+        .unwrap();
+    let len = r.w.max(r.h);
+    if len < 2 * Q {
+        return None;
+    }
+    let first = (((len as f64 * f) / Q as f64).round() as u32 * Q).clamp(Q, (len - Q) & !(Q - 1));
+    Some(if r.w >= r.h {
+        (
+            Rect { w: first, ..r },
+            Rect {
+                x: r.x + first,
+                w: r.w - first,
+                ..r
+            },
+        )
+    } else {
+        (
+            Rect { h: first, ..r },
+            Rect {
+                y: r.y + first,
+                h: r.h - first,
+                ..r
+            },
+        )
+    })
+}
+
+/// PyroWave jobs `(cluster, rect, byte share)` for this frame: while striping
+/// (`pieces`), a region too big for one link is split into a band per link,
+/// and no rectangle gets more than one link can carry.
+fn plan_pyro(
+    regions: impl Iterator<Item = (usize, Rect, usize)>,
+    pieces: Option<Pieces>,
+) -> Vec<(usize, Rect, usize)> {
+    let mut jobs = vec![];
+    for (k, r, share) in regions {
+        match pieces {
+            Some(p) if share > p.max_bytes => match p.split.and_then(|f| split_rect(r, f)) {
+                Some((a, b)) => {
+                    for part in [a, b] {
+                        let s = (share as u64 * (part.w as u64 * part.h as u64)
+                            / (r.w as u64 * r.h as u64).max(1))
+                            as usize;
+                        jobs.push((k, part, s.min(p.max_bytes)));
+                    }
+                }
+                None => jobs.push((k, r, p.max_bytes)),
+            },
+            _ => jobs.push((k, r, share)),
+        }
+    }
+    jobs
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct EncodeStats {
     pub changed_tiles: usize,
@@ -75,6 +155,8 @@ pub struct Encoder {
     /// Max tile run width merged into one TILE message, in tiles.
     max_run: u32,
     pub force_full: bool,
+    /// Set per frame while striping (see [`Pieces`]).
+    pub pieces: Option<Pieces>,
 }
 
 /// Wider than this fraction of the budget → PyroWave (if available).
@@ -122,6 +204,7 @@ impl Encoder {
             gpu_pyro_failed: false,
             max_run: 8,
             force_full: true,
+            pieces: None,
         }
     }
 
@@ -288,13 +371,33 @@ impl Encoder {
                 let rects: Vec<Rect> = pyro_k.iter().map(|k| self.snap_box(boxes[*k])).collect();
                 let area: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
                 let pool = budget.saturating_sub(rest + 4096);
-                for (k, r) in pyro_k.clone().into_iter().zip(rects) {
-                    let share = (pool as u64 * (r.w as u64 * r.h as u64) / area.max(1)) as usize;
+                // (cluster, rectangle, byte share). While striping, a region
+                // too big for one link is split into two bands (one per
+                // link), and no rectangle gets more than one link can carry.
+                let jobs = plan_pyro(
+                    pyro_k.iter().copied().zip(rects).map(|(k, r)| {
+                        let share =
+                            (pool as u64 * (r.w as u64 * r.h as u64) / area.max(1)) as usize;
+                        (k, r, share)
+                    }),
+                    self.pieces,
+                );
+                let mut done: Vec<usize> = vec![];
+                for (k, r, share) in jobs {
+                    if !pyro_k.contains(&k) {
+                        continue; // PyroWave failed meanwhile
+                    }
+                    // Bands of a split region: only the tiles inside each band.
                     let mask = self.mask(r, |i| label[i] == k as u16);
                     match self.encode_pyro(frame.gpu, r, share.max(16 * 1024), mask) {
                         Ok(u) => {
                             stats.pyro_bytes += u.wire_len();
                             cost[k] = 0;
+                            if done.contains(&k) {
+                                per[k].push(u);
+                                continue;
+                            }
+                            done.push(k);
                             per[k] = vec![u];
                             for (l, lossy) in label.iter().zip(self.lossy.iter_mut()) {
                                 if *l == k as u16 {
@@ -306,6 +409,15 @@ impl Encoder {
                             log::warn!("PyroWave encode failed; lossless only from now on: {e:#}");
                             self.pyro = None;
                             pyro_k.retain(|x| *x != k);
+                            if done.contains(&k) {
+                                // A band of it was already encoded: send the
+                                // whole region losslessly instead.
+                                per[k] = self.compress_runs(
+                                    &self.runs(|i| changed[i] && label[i] == k as u16),
+                                );
+                                cost[k] = size(&per[k]);
+                                stats.pyro_bytes = 0;
+                            }
                             break;
                         }
                     }
@@ -963,6 +1075,60 @@ mod tests {
         for (c, r) in pts {
             assert!((label[(r * enc.cols + c) as usize] as usize) < boxes.len());
         }
+    }
+
+    fn r(x: u32, y: u32, w: u32, h: u32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn split_rect_cuts_the_long_side_at_128px_steps() {
+        let (a, b) = split_rect(r(0, 0, 2200, 1440), 0.6).unwrap();
+        // 0.6 → 0.625 of 2200 = 1375 → 1408 (11 × 128).
+        assert_eq!((a.x, a.w, a.h), (0, 1408, 1440));
+        assert_eq!((b.x, b.w, b.h), (1408, 792, 1440));
+        let (a, b) = split_rect(r(256, 128, 512, 1024), 0.5).unwrap();
+        assert_eq!((a.y, a.h, a.w), (128, 512, 512));
+        assert_eq!((b.y, b.h), (640, 512));
+        // Both bands keep at least 128 px.
+        let (a, b) = split_rect(r(0, 0, 256, 128), 0.75).unwrap();
+        assert_eq!((a.w, b.w), (128, 128));
+        assert!(split_rect(r(0, 0, 128, 128), 0.5).is_none());
+    }
+
+    #[test]
+    fn striped_pyro_regions_are_capped_and_split_per_link() {
+        let big = r(0, 0, 2048, 1024);
+        let small = r(0, 1024, 256, 256);
+        // Not striping: shares unchanged.
+        let j = plan_pyro([(0, big, 600_000), (1, small, 40_000)].into_iter(), None);
+        assert_eq!(j, vec![(0, big, 600_000), (1, small, 40_000)]);
+        // Striping, no split: the big one is capped at one link's capacity.
+        let cap = Pieces {
+            max_bytes: 380_000,
+            split: None,
+        };
+        let j = plan_pyro(
+            [(0, big, 600_000), (1, small, 40_000)].into_iter(),
+            Some(cap),
+        );
+        assert_eq!(j, vec![(0, big, 380_000), (1, small, 40_000)]);
+        // Split: two bands of cluster 0 by the USB share, each within the cap.
+        let split = Pieces {
+            split: Some(0.6),
+            ..cap
+        };
+        let j = plan_pyro(
+            [(0, big, 600_000), (1, small, 40_000)].into_iter(),
+            Some(split),
+        );
+        assert_eq!(j.len(), 3);
+        assert_eq!((j[0].0, j[0].1.w, j[0].2), (0, 1280, 375_000));
+        assert_eq!(
+            (j[1].0, j[1].1.x, j[1].1.w, j[1].2),
+            (0, 1280, 768, 225_000)
+        );
+        assert_eq!(j[2], (1, small, 40_000));
     }
 
     #[test]

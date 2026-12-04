@@ -110,6 +110,12 @@ pub fn set_stripe(on: bool) {
     set("stripe", if on { "on" } else { "off" });
 }
 
+/// While striping, split a PyroWave region too big for one link into a band
+/// per link (`stripe_split = off` only caps it at one link's share, for A/B).
+pub fn stripe_split() -> bool {
+    get("stripe_split").is_none_or(|v| v.trim() != "off")
+}
+
 /// Whether the virtual monitor follows the tablet's panel when step-down
 /// mode "panel" switches it (`panel_switch_monitor = off` keeps the monitor
 /// at the native rate and only paces sends, in case the mode change hitches).

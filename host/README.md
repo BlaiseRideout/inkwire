@@ -156,6 +156,14 @@ frames, striping pauses and the plain USB + Wi-Fi clean-up mode takes over,
 retrying after 5 s, then 10, 20, 40, 60. The tray's stats show which mode
 is active.
 
+Each update travels whole over one link, so while striping no PyroWave
+region gets more bytes than one link carries in a frame. A region bigger
+than that (one large moving area) is cut once along its longer side into a
+band per link, sized to the links' shares (25–75% in 12.5% steps, cut on a
+128 px boundary so only a few PyroWave encoder and decoder sizes are ever
+needed). `stripe_split = off` in `~/.config/inkwire/host.conf` keeps only
+the cap, for comparison.
+
 ## Disconnects, sleep and ending a session
 
 - **Tray icon** (StatusNotifierItem: Waybar's `tray` module, KDE, GNOME with
