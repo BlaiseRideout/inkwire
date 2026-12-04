@@ -19,3 +19,10 @@ it, so a relay on another wired LAN machine sends it over the air once each way:
 
     scp relay.py uhnet: && ssh uhnet python3 relay.py 47930=WLAN_IP:47901 47931=dynamic 47932=WLAN_IP:47940 47933=WLAN_IP:47820
     python3 wifiprobe.py WLAN_IP:47940 192.168.0.4:47932 30   # raw TCP jitter, idle/down/up load
+
+With wired and Wi-Fi on the same subnet, Linux answers ARP for the Wi-Fi
+address on the wired port too, so the relay's traffic would skip the air.
+After each reboot: `sudo sysctl -w net.ipv4.conf.all.arp_ignore=1
+net.ipv4.conf.all.arp_announce=2`. A firewall must let the relay machine in
+(`sudo ufw allow from 192.168.0.4`). `AUX_BLOCKED=1` tests a host whose
+firewall blocks the tablet: the host dials the sim through port 47933.
