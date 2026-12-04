@@ -59,6 +59,10 @@ struct DebugStats {
     float lossless_mbps = 0, lossless_ratio = 0, lossless_share = 0;
     float pyrowave_mbps = 0, pyrowave_share = 0;
     float refine_mbps = 0, refines_per_s = 0;
+    // Striped frames (§8.3): per second, and parts that missed the deadline
+    // or arrived after their frame was shown.
+    float striped_fps = 0;
+    uint32_t stripe_missed = 0, stripe_late = 0;
     // From HOST_STATS.
     bool host_valid = false;
     float budget_primary_mbps = 0, budget_aux_mbps = 0, rtt_ms = 0;
@@ -147,6 +151,7 @@ public:
     uint64_t frames_presented() const { return frames_presented_; }
     uint64_t refines_applied() const { return refines_applied_; }
     uint64_t refines_dropped() const { return refines_dropped_; }
+    uint64_t stripes_late() const { return stripes_late_; }
     // Runs an aux link (normally started internally from AUX_OFFER). Returns
     // true if it was promoted to primary (AUX_PROMOTE): the primary thread then
     // owns fd and closes it.
@@ -178,6 +183,23 @@ private:
     void mark_cells(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t frame_id);
     bool cells_older_or_equal(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t base) const;
     void drain_refines(Compositor::Slot *slot);  // frame_mu_ held
+
+    // One update of a striped frame that came over Wi-Fi (§8.3). Tiles are
+    // decoded on the aux thread (rgb); PyroWave keeps its message payload.
+    struct StripedUpdate {
+        uint16_t type;
+        uint32_t x, y, w, h;
+        std::vector<uint8_t> data;
+    };
+    struct StripeSet {
+        uint32_t config_id = 0;
+        std::vector<StripedUpdate> ups;
+        uint64_t done_us = 0;  // when the latest one arrived
+    };
+    // Waits until frame_id's n striped updates have arrived or deadline_us
+    // passes, then takes what arrived. Later arrivals for it are dropped.
+    StripeSet take_stripes(uint32_t frame_id, uint32_t n, uint64_t deadline_us);
+    void handle_stripe(const uint8_t *p, uint32_t len);
     bool commit(Compositor::Slot *slot, uint64_t *present_ns);
     void start_aux(const uint8_t *p, uint32_t len);
     void maybe_send_stats();
@@ -215,6 +237,18 @@ private:
     uint32_t cells_x_ = 0, cells_y_ = 0;
     std::vector<uint32_t> cell_frame_;
     std::deque<PendingRefine> refines_;
+    // REFINEs from the aux thread, moved into refines_ under frame_mu_. (The
+    // aux thread never blocks on frame_mu_: the primary may hold it while it
+    // waits for a frame's striped part from that same thread.)
+    std::mutex refine_in_mu_;
+    std::deque<PendingRefine> refine_inbox_;
+    // Striped parts by frame id, and the last frame whose parts were taken.
+    std::mutex stripe_mu_;
+    std::condition_variable stripe_cv_;
+    std::deque<std::pair<uint32_t, StripeSet>> stripes_;
+    uint32_t stripes_taken_ = 0;
+    bool stripes_taken_any_ = false;
+    std::atomic<uint64_t> stripes_late_{0};
     // Last frame read from the primary; a REFINE based on a newer frame waits
     // for it (that frame may still be on its way and overwrite the area).
     uint32_t last_frame_id_ = 0;
@@ -248,6 +282,8 @@ private:
         uint64_t lat_sum = 0, local_sum = 0;
         uint32_t lat_max = 0, lat_n = 0;
         uint64_t lossless_bytes = 0, lossless_raw = 0, lossless_px = 0, pw_bytes = 0, pw_px = 0;
+        uint32_t striped = 0, stripe_missed = 0;
+        uint64_t stripes_late0 = 0;
     };
     Window win_;
     const FdReader *primary_reader_ = nullptr;

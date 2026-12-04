@@ -97,6 +97,19 @@ pub fn set_step_down(m: crate::rate::StepDown) {
     set("step_down", m.as_str());
 }
 
+/// Split frames across USB and Wi-Fi (striping), if saved.
+pub fn stripe() -> Option<bool> {
+    match get("stripe")?.as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn set_stripe(on: bool) {
+    set("stripe", if on { "on" } else { "off" });
+}
+
 /// Whether the virtual monitor follows the tablet's panel when step-down
 /// mode "panel" switches it (`panel_switch_monitor = off` keeps the monitor
 /// at the native rate and only paces sends, in case the mode change hitches).

@@ -432,6 +432,7 @@ fn main() -> Result<()> {
                             received_us: t,
                             decoded_us: t,
                             presented_us: t,
+                            ..Default::default()
                         }
                         .encode(),
                     )?;

@@ -161,6 +161,7 @@ Every message is an 8-byte header followed by `length` payload bytes.
 | 0x0031 | `AUX_HELLO` | D→H (aux) |
 | 0x0032 | `REFINE` | H→D (aux) |
 | 0x0033 | `AUX_PROMOTE` | H→D (aux) |
+| 0x0034 | `STRIPE` | H→D (aux) |
 
 ## 4. Handshake
 
@@ -369,7 +370,9 @@ doesn't need to track this.
 | 0 | u32 | `frame_id` — increments by 1 per frame, wraps |
 | 4 | u32 | `config_id` the frame was encoded for (drop frames for an old config) |
 | 8 | u64 | `capture_us` — host clock, when the compositor finished the frame |
-| 16 | u32 | `num_updates` — number of TILE + PYROWAVE messages that follow |
+| 16 | u32 | `num_updates` — number of TILE + PYROWAVE messages that follow on this stream |
+| 20 | u32 | `aux_updates` — number of this frame's updates sent as `STRIPE` on the aux stream (§8.3); 0 = none |
+| 24 | u32 | `aux_wait_us` — how long the device waits for them after this stream's `FRAME_END` |
 
 ### 5.3 `TILE` (H→D) — lossless rectangle
 
@@ -442,10 +445,11 @@ Sent for every frame, right after it is presented.
 | Off | Type | Field |
 |---|---|---|
 | 0 | u32 | `frame_id` |
-| 4 | u32 | reserved |
+| 4 | u32 | `aux_missing` — striped updates (§8.3) that hadn't arrived by the deadline |
 | 8 | u64 | `received_us` — device clock, when `FRAME_END` was read |
 | 16 | u64 | `decoded_us` — when all updates were applied |
 | 24 | u64 | `presented_us` — when the buffer was handed to the display (`eglSwapBuffers`/`vkQueuePresent` return; or Choreographer frame time) |
+| 32 | u64 | `aux_done_us` — when the frame's last striped update arrived; 0 if it had none or some missed the deadline |
 
 ### 5.7 Flow control
 
@@ -663,7 +667,8 @@ takes over at once if USB drops.
 3. On the aux stream:
    - H→D: `PING` once a second (device answers `PONG` on the aux stream;
      the 3 s silence rule of §1.1 applies to this stream alone), a `FILL`
-     probe right after `AUX_HELLO` to measure it, `REFINE`, `AUX_PROMOTE`.
+     probe right after `AUX_HELLO` to measure it, `REFINE`, `STRIPE`,
+     `AUX_PROMOTE`.
    - D→H: `PONG` and a copy of every input message (§7).
 4. The host prefers the aux stream for refinement, so USB keeps its budget
    for new pixels; refinement still uses spare USB budget as well. It keeps
@@ -689,12 +694,18 @@ If the aux stream drops, the host re-sends over the primary everything it
 refined over the aux stream in the last 5 s or still had queued, since it
 can't know what arrived.
 
-### 8.1 Why not split frames across both links
+If the aux stream stalls (a write blocked for over 300 ms, or its throughput
+under a tenth of the probe's) while still alive, the host takes back the
+refinement it still had queued for it and refines over the primary instead,
+until the aux stream has gone 10 s without stalling. Input copies and the
+stand-by role (§8.2) continue.
 
-Fresh frames stay on USB on purpose: a frame is shown only when all of it
-has arrived, so splitting one over both links would make every frame wait
-for Wi-Fi's worst moments (power save, retries, other traffic). That trade
-may become worth it once Wi-Fi jitter on real tablets is measured.
+### 8.1 Frames stay on the primary by default
+
+A frame is shown only when all of it has arrived, so splitting one over both
+links makes it wait for Wi-Fi's worst moments (power save, retries, other
+traffic). Fresh frames therefore stay on the primary unless the host's
+striping option is on (§8.3).
 
 ### 8.2 `AUX_PROMOTE` (H→D, aux) — take over from a lost primary
 
@@ -716,6 +727,40 @@ link timeout (3 s) for `AUX_PROMOTE` before treating the link as lost
 it abandons the primary. After a promotion there is no aux stream; when USB
 comes back the host upgrades to it as in §1.1, and offers Wi-Fi assist
 again on the new USB stream.
+
+### 8.3 `STRIPE` (H→D, aux) — part of a frame over Wi-Fi
+
+Optional, host setting (off by default). Payload: `u32 frame_id`,
+`u32 config_id`, then one whole `TILE` or `PYROWAVE` message (8-byte header
+and payload) belonging to that frame. `COPY` is never striped.
+
+The host splits a frame's updates between the primary and the aux stream so
+the frame is complete as early as possible: each update, largest first, goes
+to the stream that would finish it sooner, given its throughput, half its
+best round trip, how late earlier striped parts were, and what it already
+has queued. Small frames therefore stay on the primary entirely. It queues
+the aux part (ahead of any refinement) before writing the primary part, and
+sends `FRAME_BEGIN.aux_updates` = the number of `STRIPE`s.
+
+The device keeps `STRIPE`s by `frame_id` (they may arrive before or after
+the frame's primary part). After reading the primary part's `FRAME_END` it
+waits until all `aux_updates` have arrived or `aux_wait_us` has passed
+(measured from when `FRAME_END` was read), applies what arrived together with
+the primary part (same non-overlap rules as §5.1), presents, and reports
+`aux_missing` and `aux_done_us` in `FRAME_ACK`. `STRIPE`s for a frame that
+was already presented, or for another `config_id`, are dropped. The host
+re-sends the areas of a frame with `aux_missing > 0` losslessly, like
+refinement, and does the same for the striped areas of unacknowledged frames
+if the aux stream drops. A device must not block reading the aux stream while
+a frame waits for its striped part.
+
+Fallback (host): from the acks of the last 30 striped frames, if more than
+one missed the deadline or the 90th percentile of `aux_done_us − received_us`
+exceeds half a frame interval, the host stops striping and sends frames on
+the primary alone (refinement still on the aux stream), and retries after
+5 s, doubling up to 60 s (reset after 30 s of striping without trouble). A
+stalling aux stream (§8) also stops striping, and striping resumes 5 s after
+the stall ends.
 
 ## 9. Bandwidth notes (non-normative)
 

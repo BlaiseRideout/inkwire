@@ -20,6 +20,7 @@ struct Tray {
     autostart: bool,
     prefer_quality: bool,
     step_down: crate::rate::StepDown,
+    stripe: bool,
     native_mhz: u32,
     stats: Vec<String>,
     usb_candidates: Vec<crate::aoa::Candidate>,
@@ -218,6 +219,18 @@ impl ksni::Tray for Tray {
             }
             .into(),
         );
+        items.push(
+            CheckmarkItem {
+                label: "Split frames across USB and Wi-Fi".into(),
+                checked: self.stripe,
+                activate: Box::new(|t: &mut Self| {
+                    t.stripe = !t.stripe;
+                    t.ctl.set_stripe(t.stripe);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         items.push(MenuItem::Separator);
         items.push(
             CheckmarkItem {
@@ -283,6 +296,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
         autostart: crate::autostart::is_enabled(),
         prefer_quality: ctl.prefer_quality.load(Ordering::SeqCst),
         step_down: ctl.step_down(),
+        stripe: ctl.stripe.load(Ordering::SeqCst),
         native_mhz: 0,
         stats: Vec::new(),
         usb_candidates: Vec::new(),
@@ -301,6 +315,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
                 let autostart = crate::autostart::is_enabled();
                 let prefer_quality = ctl.prefer_quality.load(Ordering::SeqCst);
                 let step_down = ctl.step_down();
+                let stripe = ctl.stripe.load(Ordering::SeqCst);
                 let native_mhz = ctl.native_mhz.load(Ordering::SeqCst);
                 let stats = ctl.stats.lock().unwrap().clone();
                 let usb_candidates = ctl.aoa_candidates.lock().unwrap().clone();
@@ -313,6 +328,7 @@ pub fn spawn(ctl: Arc<Control>) -> anyhow::Result<()> {
                         t.autostart = autostart;
                         t.prefer_quality = prefer_quality;
                         t.step_down = step_down;
+                        t.stripe = stripe;
                         t.native_mhz = native_mhz;
                         t.stats = stats;
                         t.usb_candidates = usb_candidates;

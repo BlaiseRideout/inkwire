@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -69,6 +70,10 @@ void Session::stop() {
     {
         std::lock_guard<std::mutex> lock(aux_mu_);
         promote_cv_.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> lock(stripe_mu_);
+        stripe_cv_.notify_all();
     }
     std::lock_guard<std::mutex> lock(fds_mu_);
     for (int fd : fds_) ::shutdown(fd, SHUT_RDWR);  // sockets; AOA fds use wake_fd_
@@ -244,6 +249,14 @@ bool Session::handle_configure(const uint8_t *p, uint32_t len) {
         cells_y_ = (height_ + tile_size_ - 1) / tile_size_;
         cell_frame_.assign(size_t(cells_x_) * cells_y_, 0);
         refines_.clear();
+        {
+            std::lock_guard<std::mutex> in(refine_in_mu_);
+            refine_inbox_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> st(stripe_mu_);
+            stripes_.clear();
+        }
         if (pyrowave_) pyrowave_->reset();
         config_id_ = c.config_id;
         configured_ = status == 0;
@@ -271,6 +284,11 @@ bool Session::cells_older_or_equal(uint32_t x, uint32_t y, uint32_t w, uint32_t 
 }
 
 void Session::drain_refines(Compositor::Slot *slot) {
+    {
+        std::lock_guard<std::mutex> in(refine_in_mu_);
+        for (auto &r : refine_inbox_) refines_.push_back(std::move(r));
+        refine_inbox_.clear();
+    }
     std::deque<PendingRefine> later;
     while (!refines_.empty()) {
         PendingRefine &r = refines_.front();
@@ -352,9 +370,9 @@ static bool in_bounds(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t W
 
 bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16_t flags) {
     (void)flags;
-    if (len < sizeof(inkw_frame_begin)) return false;
-    inkw_frame_begin fb;
-    std::memcpy(&fb, begin, sizeof(fb));
+    if (len < offsetof(inkw_frame_begin, aux_updates)) return false;
+    inkw_frame_begin fb{};  // the striping fields (§8.3) are optional
+    std::memcpy(&fb, begin, std::min<size_t>(len, sizeof(fb)));
     uint64_t first_us = now_us();
     bool stale = !configured_ || fb.config_id != config_id_;
 
@@ -364,6 +382,21 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     uint32_t updates = 0;
     std::vector<uint32_t> rects;  // x,y,w,h for cell marking
     uint64_t decode_ns = 0;
+    // Decodes one PYROWAVE update (§5.4) into the slot.
+    auto apply_pyrowave = [&](const uint8_t *p, uint32_t n) {
+        inkw_pyrowave pw;
+        std::memcpy(&pw, p, sizeof(pw));
+        if (!pyrowave_ || !in_bounds(pw.x, pw.y, pw.w, pw.h, width_, height_)) return;
+        auto regions = pyrowave_regions(pw, p + sizeof(pw), n - sizeof(pw), tile_size_);
+        if (!pyrowave_->decode(slot, *compositor_, pw.x, pw.y, pw.w, pw.h, pw.chroma, pw.num_packets,
+                               p + sizeof(pw), n - sizeof(pw), regions))
+            MV_LOGW("PyroWave decode failed %ux%u", pw.w, pw.h);
+        for (auto &r : regions) {
+            rects.insert(rects.end(), {pw.x + r.x, pw.y + r.y, r.w, r.h});
+            win_.pw_px += uint64_t(r.w) * r.h;
+        }
+        win_.pw_bytes += n;
+    };
 
     for (;;) {
         inkw_header h;
@@ -388,19 +421,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
             }
             updates++;
         } else if (h.type == INKW_PYROWAVE && slot && h.length >= sizeof(inkw_pyrowave)) {
-            inkw_pyrowave pw;
-            std::memcpy(&pw, p, sizeof(pw));
-            if (pyrowave_ && in_bounds(pw.x, pw.y, pw.w, pw.h, width_, height_)) {
-                auto regions = pyrowave_regions(pw, p + sizeof(pw), h.length - sizeof(pw), tile_size_);
-                if (!pyrowave_->decode(slot, *compositor_, pw.x, pw.y, pw.w, pw.h, pw.chroma, pw.num_packets,
-                                       p + sizeof(pw), h.length - sizeof(pw), regions))
-                    MV_LOGW("PyroWave decode failed %ux%u", pw.w, pw.h);
-                for (auto &r : regions) {
-                    rects.insert(rects.end(), {pw.x + r.x, pw.y + r.y, r.w, r.h});
-                    win_.pw_px += uint64_t(r.w) * r.h;
-                }
-                win_.pw_bytes += h.length;
-            }
+            apply_pyrowave(p, h.length);
             updates++;
         } else if (h.type == INKW_COPY && slot && h.length >= sizeof(inkw_copy)) {
             // Lossless pan/scroll (§5.9): move our own pixels before this frame's updates.
@@ -437,6 +458,38 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
 
     uint64_t received_us = now_us();
     win_.frames_rx++;
+    // Striped frame (§8.3): the rest of its updates come over Wi-Fi. Wait
+    // for them until the host's deadline, then show what arrived; the host
+    // re-sends what missed it.
+    uint32_t aux_missing = 0;
+    uint64_t aux_done_us = 0;
+    if (fb.aux_updates) {
+        uint64_t t0 = now_ns();
+        StripeSet set = take_stripes(fb.frame_id, slot ? fb.aux_updates : 0, received_us + fb.aux_wait_us);
+        win_.striped++;
+        uint32_t got = 0;
+        for (auto &u : set.ups) {
+            if (!slot || set.config_id != fb.config_id) break;
+            if (u.type == INKW_TILE) {
+                uint8_t *dst = slot->alloc_rgb(u.x, u.y, u.w, u.h);
+                if (dst) std::memcpy(dst, u.data.data(), u.data.size());
+                rects.insert(rects.end(), {u.x, u.y, u.w, u.h});
+                win_.lossless_px += uint64_t(u.w) * u.h;
+            } else {
+                apply_pyrowave(u.data.data(), uint32_t(u.data.size()));
+            }
+            got++;
+        }
+        aux_missing = fb.aux_updates > got ? fb.aux_updates - got : 0;
+        if (aux_missing) {
+            win_.stripe_missed++;
+            MV_LOGW("frame %u: %u of %u striped updates missed the deadline", fb.frame_id, aux_missing,
+                    fb.aux_updates);
+        } else {
+            aux_done_us = set.done_us;
+        }
+        decode_ns += now_ns() - t0;
+    }
     if (!slot) return true;  // stale frame dropped
     // Mark this frame's cells first, then apply pending refinements: a refine
     // whose cells this frame changed (tiles, PyroWave or a COPY destination) is
@@ -452,7 +505,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     f.unlock();
 
     frames_presented_++;
-    inkw_frame_ack ack{fb.frame_id, 0, received_us, decoded_us, present_ns / 1000};
+    inkw_frame_ack ack{fb.frame_id, aux_missing, received_us, decoded_us, present_ns / 1000, aux_done_us};
     writer_->send(INKW_FRAME_ACK, &ack, sizeof(ack));
 
     uint64_t present_us = present_ns ? present_ns / 1000 : now_us();
@@ -472,6 +525,80 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     }
     maybe_send_stats();
     return true;
+}
+
+Session::StripeSet Session::take_stripes(uint32_t frame_id, uint32_t n, uint64_t deadline_us) {
+    std::unique_lock<std::mutex> l(stripe_mu_);
+    auto find = [&] {
+        for (auto &e : stripes_)
+            if (e.first == frame_id) return &e.second;
+        return static_cast<StripeSet *>(nullptr);
+    };
+    auto ready = [&] {
+        StripeSet *s = find();
+        return stop_ || (s && s->ups.size() >= n);
+    };
+    if (n && !ready()) {
+        uint64_t now = now_us();
+        if (deadline_us > now)
+            stripe_cv_.wait_for(l, std::chrono::microseconds(deadline_us - now), ready);
+    }
+    StripeSet out;
+    if (StripeSet *s = find()) out = std::move(*s);
+    // This frame and older ones are done: later parts for them are late.
+    while (!stripes_.empty() && seq_le(stripes_.front().first, frame_id)) stripes_.pop_front();
+    for (auto it = stripes_.begin(); it != stripes_.end();)
+        it = seq_le(it->first, frame_id) ? stripes_.erase(it) : it + 1;
+    stripes_taken_ = frame_id;
+    stripes_taken_any_ = true;
+    return out;
+}
+
+// STRIPE on the aux link (§8.3): u32 frame_id, u32 config_id, then one whole
+// TILE or PYROWAVE message.
+void Session::handle_stripe(const uint8_t *p, uint32_t len) {
+    if (len < sizeof(inkw_stripe) + sizeof(inkw_header)) return;
+    inkw_stripe st;
+    inkw_header ih;
+    std::memcpy(&st, p, sizeof(st));
+    std::memcpy(&ih, p + sizeof(st), sizeof(ih));
+    const uint8_t *q = p + sizeof(st) + sizeof(ih);
+    const uint32_t n = len - uint32_t(sizeof(st) + sizeof(ih));
+    if (ih.length != n || st.config_id != config_id_) return;
+    StripedUpdate u{ih.type, 0, 0, 0, 0, {}};
+    if (ih.type == INKW_TILE && n >= sizeof(inkw_tile)) {
+        inkw_tile t;
+        std::memcpy(&t, q, sizeof(t));
+        if (!in_bounds(t.x, t.y, t.w, t.h, width_, height_)) return;
+        u.x = t.x, u.y = t.y, u.w = t.w, u.h = t.h;
+        u.data.resize(size_t(t.w) * t.h * 3);
+        if (!decode_tile_rgb(t.encoding, t.format, q + sizeof(t), n - sizeof(t), t.w, t.h, t.raw_len,
+                             u.data.data())) {
+            MV_LOGW("bad striped tile %u,%u %ux%u", t.x, t.y, t.w, t.h);
+            return;
+        }
+    } else if (ih.type == INKW_PYROWAVE && n >= sizeof(inkw_pyrowave)) {
+        u.data.assign(q, q + n);
+    } else {
+        return;
+    }
+    std::lock_guard<std::mutex> l(stripe_mu_);
+    if (stripes_taken_any_ && seq_le(st.frame_id, stripes_taken_)) {
+        stripes_late_++;  // its frame was already shown; the host re-sends it
+        return;
+    }
+    StripeSet *set = nullptr;
+    for (auto &e : stripes_)
+        if (e.first == st.frame_id) set = &e.second;
+    if (!set) {
+        if (stripes_.size() >= 8) stripes_.pop_front();  // frames that never came
+        stripes_.emplace_back(st.frame_id, StripeSet{});
+        set = &stripes_.back().second;
+        set->config_id = st.config_id;
+    }
+    set->ups.push_back(std::move(u));
+    set->done_us = now_us();
+    stripe_cv_.notify_all();
 }
 
 void Session::handle_host_stats(const uint8_t *p, uint32_t len) {
@@ -560,6 +687,9 @@ void Session::maybe_send_stats() {
     d.pyrowave_mbps = mbps(w.pw_bytes);
     d.refine_mbps = mbps(rb - w.refine_bytes0);
     d.refines_per_s = float(rn - w.refines0) / dt;
+    d.striped_fps = w.striped / dt;
+    d.stripe_missed = w.stripe_missed;
+    d.stripe_late = uint32_t(stripes_late_ - w.stripes_late0);
     uint64_t px = w.lossless_px + w.pw_px + (rpx - w.refine_px0);
     if (px) {
         d.lossless_share = float(w.lossless_px + (rpx - w.refine_px0)) / float(px);
@@ -576,6 +706,7 @@ void Session::maybe_send_stats() {
     win_.refine_bytes0 = rb;
     win_.refine_px0 = rpx;
     win_.refines0 = rn;
+    win_.stripes_late0 = stripes_late_;
 }
 
 std::string format_debug_stats(const DebugStats &s) {
@@ -605,6 +736,9 @@ std::string format_debug_stats(const DebugStats &s) {
     line("PyroWave %.1f Mb/s, %.0f%% of pixels", s.pyrowave_mbps, s.pyrowave_share * 100.f);
     if (s.aux_connected || s.refine_mbps > 0)
         line("Refine %.1f Mb/s, %.0f tiles/s", s.refine_mbps, s.refines_per_s);
+    if (s.striped_fps > 0 || s.stripe_missed || s.stripe_late)
+        line("Striped %.0f frames/s, %u missed deadline, %u late parts", s.striped_fps, s.stripe_missed,
+             s.stripe_late);
     if (s.host_valid) {
         line("Primary link %.1f of %.0f Mb/s", s.primary_rx_mbps, s.budget_primary_mbps);
         if (s.aux_connected || s.budget_aux_mbps > 0)
@@ -884,7 +1018,7 @@ bool Session::run_aux(int fd, const uint8_t token[16]) {
             signal_fd(primary_wake_fd_);  // in case the primary read hasn't failed yet
             return true;
         }
-        if (h.type != INKW_REFINE && h.type != INKW_PING) {
+        if (h.type != INKW_REFINE && h.type != INKW_PING && h.type != INKW_STRIPE) {
             if (!r->skip(h.length)) break;  // FILL (throughput probe) and anything unknown
             continue;
         }
@@ -897,6 +1031,10 @@ bool Session::run_aux(int fd, const uint8_t token[16]) {
                 inkw_pong pong{ping.seq, 0, ping.host_us, now_us()};
                 if (!w->send(INKW_PONG, &pong, sizeof(pong))) break;
             }
+            continue;
+        }
+        if (h.type == INKW_STRIPE) {
+            handle_stripe(payload.data(), h.length);
             continue;
         }
         if (h.length < sizeof(inkw_refine) + sizeof(inkw_tile)) continue;
@@ -921,13 +1059,14 @@ bool Session::run_aux(int fd, const uint8_t token[16]) {
         }
         // Queue it. If no primary frame is in progress and we haven't presented
         // within one refresh interval, present the refinements ourselves.
-        std::unique_lock<std::mutex> f(frame_mu_, std::try_to_lock);
-        if (!f.owns_lock()) {
-            std::lock_guard<std::mutex> g(frame_mu_);  // primary mid-frame: queue for its FRAME_END
-            refines_.push_back(std::move(pr));
-            continue;
+        // (Never wait for frame_mu_: the primary may hold it while waiting
+        // for a striped part this thread has yet to read.)
+        {
+            std::lock_guard<std::mutex> in(refine_in_mu_);
+            refine_inbox_.push_back(std::move(pr));
         }
-        refines_.push_back(std::move(pr));
+        std::unique_lock<std::mutex> f(frame_mu_, std::try_to_lock);
+        if (!f.owns_lock()) continue;  // primary mid-frame: applied at its FRAME_END
         if (compositor_ && now_ns() - last_present_ns_ >= interval_ns) {
             Compositor::Slot *slot = compositor_->acquire_slot();
             drain_refines(slot);

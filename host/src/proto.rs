@@ -38,6 +38,7 @@ pub mod msg {
     pub const AUX_HELLO: u16 = 0x0031;
     pub const REFINE: u16 = 0x0032;
     pub const AUX_PROMOTE: u16 = 0x0033;
+    pub const STRIPE: u16 = 0x0034;
 }
 
 /// Input messages (`TOUCH`, `PEN`, `KEY`) carry a sequence number in the
@@ -418,9 +419,13 @@ impl Configure {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameAck {
     pub frame_id: u32,
+    /// Striped updates (§8.3) that hadn't arrived over Wi-Fi by the deadline.
+    pub aux_missing: u32,
     pub received_us: u64,
     pub decoded_us: u64,
     pub presented_us: u64,
+    /// Device µs when the frame's last striped update arrived (0: none).
+    pub aux_done_us: u64,
 }
 
 /// `HOST_STATS` (H→D, ~1/s; PROTOCOL.md 6.1). Window: since the previous one.
@@ -535,21 +540,25 @@ impl FrameAck {
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Buf::default();
         b.u32(self.frame_id)
-            .u32(0)
+            .u32(self.aux_missing)
             .u64(self.received_us)
             .u64(self.decoded_us)
-            .u64(self.presented_us);
+            .u64(self.presented_us)
+            .u64(self.aux_done_us);
         b.0
     }
     pub fn decode(p: &[u8]) -> Result<Self> {
         let mut c = Cur::new(p);
         let frame_id = c.u32()?;
-        c.skip(4)?;
+        let aux_missing = c.u32()?;
         Ok(FrameAck {
             frame_id,
+            aux_missing,
             received_us: c.u64()?,
             decoded_us: c.u64()?,
             presented_us: c.u64()?,
+            // Optional trailing field.
+            aux_done_us: c.u64().unwrap_or(0),
         })
     }
 }
@@ -766,7 +775,17 @@ mod tests {
     #[test]
     fn sizes_match_c_header() {
         assert_eq!(Configure::default().encode().len(), 28);
-        assert_eq!(FrameAck::default().encode().len(), 32);
+        assert_eq!(FrameAck::default().encode().len(), 40);
+        let a = FrameAck {
+            frame_id: 9,
+            aux_missing: 2,
+            aux_done_us: 77,
+            ..Default::default()
+        };
+        let d = FrameAck::decode(&a.encode()).unwrap();
+        assert_eq!((d.frame_id, d.aux_missing, d.aux_done_us), (9, 2, 77));
+        // Without the trailing field.
+        assert_eq!(FrameAck::decode(&a.encode()[..32]).unwrap().aux_done_us, 0);
         assert_eq!(Pen::default().encode().len(), 40);
         assert_eq!(Key::default().encode().len(), 13);
         assert_eq!(HostStats::default().encode().len(), HostStats::LEN);
