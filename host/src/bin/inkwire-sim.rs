@@ -119,7 +119,9 @@ enum Ev {
     /// A new connection from the host (also while a session runs: the host
     /// switching links, PROTOCOL.md §1.1).
     Accepted(TcpStream),
-    Msg(u32, RawMsg),
+    /// Stream id, message, and when the reader got it (us): decoding here
+    /// runs behind the link, and a tablet stamps arrival (FRAME_ACK.received_us).
+    Msg(u32, RawMsg, u64),
     Closed(u32, String),
     /// A new aux stream, AUX_HELLO already sent.
     AuxUp(u32, TcpStream),
@@ -139,7 +141,7 @@ fn spawn_reader(id: u32, s: TcpStream, tx: mpsc::Sender<Ev>) {
         loop {
             match proto::read_msg(&mut r) {
                 Ok(m) => {
-                    if tx.send(Ev::Msg(id, m)).is_err() {
+                    if tx.send(Ev::Msg(id, m, now_us())).is_err() {
                         return;
                     }
                 }
@@ -607,7 +609,7 @@ fn main() -> Result<()> {
         let mut stripes: std::collections::HashMap<u32, Vec<(u16, Vec<u8>, u64)>> =
             Default::default();
         let mut pending: Option<Pending> = None;
-        let mut held: VecDeque<(u32, RawMsg)> = VecDeque::new();
+        let mut held: VecDeque<(u32, RawMsg, u64)> = VecDeque::new();
         let mut presented: Option<u32> = None;
         let (mut cur_aux_n, mut cur_aux_wait) = (0u32, 0u32);
         let (mut striped_frames, mut stripe_missing, mut stripe_late) = (0u64, 0u64, 0u64);
@@ -706,9 +708,9 @@ fn main() -> Result<()> {
                 None => Duration::from_millis(200),
             };
             let ev = if pending.is_none()
-                && let Some((id, m)) = held.pop_front()
+                && let Some((id, m, at)) = held.pop_front()
             {
-                Ev::Msg(id, m)
+                Ev::Msg(id, m, at)
             } else {
                 match rx.recv_timeout(timeout.min(Duration::from_millis(200))) {
                     Ok(ev) => ev,
@@ -728,7 +730,7 @@ fn main() -> Result<()> {
                     Err(_) => break 'conn,
                 }
             };
-            let (id, m) = match ev {
+            let (id, m, arrived) = match ev {
                 Ev::Accepted(s) => {
                     // The host is moving the session to another link; the
                     // new stream becomes the primary at its HELLO_HOST.
@@ -746,7 +748,7 @@ fn main() -> Result<()> {
                     streams.insert(id, w);
                     continue;
                 }
-                Ev::Msg(id, m) => (id, m),
+                Ev::Msg(id, m, at) => (id, m, at),
                 Ev::Closed(id, why) => {
                     streams.remove(&id);
                     if id == primary_id {
@@ -790,7 +792,7 @@ fn main() -> Result<()> {
                 }
             };
             last_rx = Instant::now();
-            let rx_us = now_us();
+            let rx_us = arrived;
             // PINGs are answered on the stream they came on, whatever it is.
             if m.ty == msg::PING {
                 if let Some(w) = streams.get(&id) {
@@ -923,7 +925,7 @@ fn main() -> Result<()> {
                 continue;
             }
             if pending.is_some() {
-                held.push_back((id, m));
+                held.push_back((id, m, rx_us));
                 continue;
             }
             bytes += m.payload.len() as u64;
@@ -1128,7 +1130,7 @@ fn main() -> Result<()> {
                         frame_id,
                         need: cur_aux_n,
                         deadline_us: t + cur_aux_wait as u64,
-                        received_us: t,
+                        received_us: rx_us,
                         capture_us: cur_capture,
                         begin_us: cur_begin,
                         bytes: cur_bytes,
