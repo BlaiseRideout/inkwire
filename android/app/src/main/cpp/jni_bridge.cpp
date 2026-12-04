@@ -5,6 +5,7 @@
 // nativeSetSurface on SurfaceHolder callbacks and nativeSend for input.
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <unistd.h>
 
@@ -223,6 +224,26 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
     const char *ln = env->GetStringUTFChars(link_name, nullptr);
     info.link_name = ln;
     env->ReleaseStringUTFChars(link_name, ln);
+
+    // A Wi-Fi connection while a session runs may be the host dialling us for
+    // that session's aux link (PROTOCOL.md §8 step 2b: its firewall dropped
+    // ours). It says so at once with AUX_HELLO; anything else is a new primary.
+    if (info.link_name.rfind("Wi-Fi", 0) == 0) {
+        bool active;
+        {
+            std::lock_guard<std::mutex> lock(a->mu);
+            active = a->session != nullptr;
+        }
+        uint8_t token[16];
+        if (active && Session::read_aux_hello(fd, 300, token)) {
+            std::lock_guard<std::mutex> lock(a->mu);
+            int own = fcntl(fd, F_DUPFD_CLOEXEC, 0);  // the caller closes fd
+            if (own < 0) return;
+            if (a->session) a->session->accept_aux(own, token);
+            else ::close(own);
+            return;
+        }
+    }
 
     Session *self = nullptr;
     SessionCallbacks cb;
