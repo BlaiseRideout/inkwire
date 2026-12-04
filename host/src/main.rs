@@ -492,8 +492,10 @@ fn main() -> Result<()> {
                 grace_until = Some(Instant::now() + Duration::from_millis(RECONNECT_SLEEP_MS));
             }
             Ok((End::Upgrade, o)) => {
+                // After AUX_PROMOTE a session that connected over USB runs
+                // on Wi-Fi: judge the switch by the link it was really on.
+                upgrade_from = Some(o.as_ref().map_or(link_kind, |o| o.kind));
                 old = o;
-                upgrade_from = Some(link_kind);
                 upgrading = true;
             }
             Ok((End::Rejected, _)) => {

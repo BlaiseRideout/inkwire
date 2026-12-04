@@ -170,6 +170,9 @@ pub enum End {
 /// new stream's handshake succeeds; then it's closed with BYE 5. Dropped
 /// without `retire` (the new stream failed), it's just closed.
 pub struct OldLink {
+    /// The link kind the session was on when it asked to switch, which is
+    /// not the kind it connected over once Wi-Fi assist took over from USB.
+    pub kind: &'static str,
     writer: Writer,
     shutdown: Arc<dyn Fn() + Send + Sync>,
     shared: Arc<Shared>,
@@ -251,6 +254,8 @@ struct Shared {
     link_fixed: AtomicBool,
     /// Host µs when the previous acked frame finished arriving.
     prev_recv_host_us: AtomicU64,
+    /// Recent throughput samples (bytes, µs), see `update_throughput`.
+    tput_window: Mutex<std::collections::VecDeque<(u64, u64)>>,
     /// Capture → presented on the tablet (from FRAME_ACK), this window.
     present_lat: Mutex<LatAcc>,
     /// Tablet input event → injected on the desktop, this window.
@@ -317,6 +322,9 @@ impl LatAcc {
 struct ClockSync {
     samples: Vec<(u64, i64)>, // (rtt, offset = device - host)
     probe_done: bool,
+    /// PINGs sent before this (host µs) waited behind the throughput probe's
+    /// FILL data: their round trip says nothing about the link.
+    ignore_before_us: u64,
 }
 
 impl ClockSync {
@@ -806,6 +814,7 @@ pub fn run(
                 // the new stream's handshake succeeds. (Stopping the pings
                 // here would let the tablet time this stream out first.)
                 let old = OldLink {
+                    kind,
                     writer: writer.clone(),
                     shutdown: shutdown.clone(),
                     shared: shared.clone(),
@@ -1201,6 +1210,11 @@ fn switch_refresh(writer: &Writer, cur: &mut u32, new: u32, why: &str) {
 /// took to arrive (from when it could start moving: after it was written and
 /// after the previous frame had arrived, less one-way latency). Rises fast,
 /// falls slowly, so a faster link (e.g. USB 3) is picked up mid-session.
+///
+/// Each sample is total bytes over total time of the last few frames, not
+/// one frame's rate: after a Wi-Fi stall (power save, retries) the frames
+/// queued behind it arrive in one burst, and the burst frame alone would
+/// read as several times the link's rate (the stalled frame, as far less).
 fn update_throughput(shared: &Shared, a: &FrameAck) {
     const MIN_BYTES: u64 = 128 * 1024;
     let Some((rtt, offset)) = shared.clock.lock().unwrap().best() else {
@@ -1235,10 +1249,29 @@ fn update_throughput(shared: &Shared, a: &FrameAck) {
     if dt < 500 {
         return;
     }
-    let sample = bytes as f64 * 8.0 / (dt as f64 / 1e6);
+    let (wb, wt) = {
+        let mut w = shared.tput_window.lock().unwrap();
+        w.push_back((bytes, dt));
+        if w.len() > TPUT_WINDOW {
+            w.pop_front();
+        }
+        w.iter().fold((0, 0), |(b, t), (x, y)| (b + x, t + y))
+    };
+    let sample = wb as f64 * 8.0 / (wt as f64 / 1e6);
     let old = shared.link_bps.load(Ordering::SeqCst) as f64;
     let alpha = if sample > old { 0.5 } else { 0.15 };
     let new = (old + alpha * (sample - old)).clamp(1e6, 1e11);
+    log::trace!(
+        "throughput: frame {} {} B in {} us (send {} prev {} rtt {}) → sample {:.0} Mbit/s, estimate {:.0}",
+        a.frame_id,
+        bytes,
+        dt,
+        send_us,
+        prev,
+        rtt,
+        sample / 1e6,
+        new / 1e6
+    );
     shared.link_bps.store(new as u64, Ordering::SeqCst);
 }
 
@@ -1644,7 +1677,32 @@ fn probe_throughput(w: &Writer, shared: &Shared) -> Result<f64> {
             .unwrap()
             .0;
     }
-    let dt = (proto::now_us() - t0) as f64 / 1e6;
+    let done = proto::now_us();
+    let dt = (done - t0) as f64 / 1e6;
+    // The link is idle now. Any PING that went out during the probe queued
+    // behind FILL; were it the only sample, the first throughput samples
+    // would subtract half the probe's duration as "latency" and overshoot
+    // (2.4x on USB 2.0). Seed the clock with a few clean round trips instead.
+    c.ignore_before_us = done;
+    c.samples.clear();
+    drop(c);
+    for i in 0..SYNC_PINGS {
+        let mut b = Buf::default();
+        b.u32(SYNC_SEQ + i).u32(0).u64(proto::now_us());
+        send(w, msg::PING, 0, &b.0)?;
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut c = shared.clock.lock().unwrap();
+    while c.samples.len() < SYNC_PINGS as usize && Instant::now() < deadline {
+        if shared.closed.load(Ordering::SeqCst) {
+            bail!("link closed");
+        }
+        c = shared
+            .pong_cv
+            .wait_timeout(c, Duration::from_millis(20))
+            .unwrap()
+            .0;
+    }
     Ok(TOTAL as f64 * 8.0 / dt)
 }
 
@@ -1711,7 +1769,7 @@ fn reader_loop(
                 let mut cs = shared.clock.lock().unwrap();
                 if seq == PROBE_SEQ {
                     cs.probe_done = true;
-                } else {
+                } else if host_us >= cs.ignore_before_us {
                     cs.add(rtt, dev_us as i64 - (host_us + rtt / 2) as i64);
                 }
                 shared.pong_cv.notify_all();
@@ -2220,6 +2278,11 @@ fn start_aux(
 }
 
 const PROBE_SEQ: u32 = 0xFFFF_0000;
+/// Frames per throughput sample (see `update_throughput`).
+const TPUT_WINDOW: usize = 4;
+/// Clock-sync PINGs right after the probe.
+const SYNC_SEQ: u32 = 0xFFFF_0010;
+const SYNC_PINGS: u32 = 3;
 
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -2359,6 +2422,76 @@ mod tests {
         (p.shutdown)();
         p.reader.join().unwrap().unwrap();
         tablet.join().unwrap();
+    }
+
+    /// Frames of `bytes` sent back to back on a `mbps` link, acked as they
+    /// fully arrive; `stall_us` delays frame `stall_at` and everything queued
+    /// behind it, which then arrives in one burst (as Wi-Fi does after
+    /// retries or power save). Returns the estimate after each ack.
+    fn estimate_run(mbps: f64, bytes: u64, n: u32, stall_at: u32, stall_us: u64) -> Vec<f64> {
+        let shared = Shared::new();
+        shared.link_bps.store((mbps * 1e6) as u64, Ordering::SeqCst);
+        shared.clock.lock().unwrap().add(1000, 0);
+        let per_frame = (bytes as f64 * 8.0 / mbps) as u64; // µs on the wire
+        let t0 = 1_000_000u64;
+        let mut out = vec![];
+        let mut wire_free = t0;
+        let mut last_arrival = 0;
+        for i in 1..=n {
+            let send = t0 + i as u64 * 11_111; // 90 Hz
+            let start = send.max(wire_free) + 500;
+            wire_free = start + per_frame;
+            let mut arrival = wire_free;
+            if i == stall_at {
+                arrival += stall_us;
+            }
+            arrival = arrival.max(last_arrival);
+            last_arrival = arrival;
+            shared.sent.lock().unwrap().push_back((i, send, bytes, send));
+            update_throughput(
+                &shared,
+                &FrameAck {
+                    frame_id: i,
+                    received_us: arrival,
+                    decoded_us: arrival,
+                    presented_us: 0,
+                },
+            );
+            out.push(shared.link_bps.load(Ordering::SeqCst) as f64 / 1e6);
+        }
+        out
+    }
+
+    #[test]
+    fn throughput_estimate_tracks_a_saturated_link() {
+        let est = estimate_run(300.0, 400_000, 40, 0, 0);
+        let last = *est.last().unwrap();
+        assert!((last - 300.0).abs() < 15.0, "{est:?}");
+    }
+
+    #[test]
+    fn a_burst_after_a_stall_does_not_inflate_the_estimate() {
+        // A 40 ms stall on frame 10: frames 11.. pile up behind it and
+        // arrive together.
+        let est = estimate_run(300.0, 400_000, 40, 10, 40_000);
+        let max = est.iter().copied().fold(0.0, f64::max);
+        assert!(max < 330.0, "estimate overshot to {max:.0} Mbit/s: {est:?}");
+        // And it comes back to the link's rate afterwards.
+        assert!((est.last().unwrap() - 300.0).abs() < 20.0, "{est:?}");
+    }
+
+    #[test]
+    fn pings_sent_during_the_probe_are_not_clock_samples() {
+        let mut c = ClockSync {
+            ignore_before_us: 5_000,
+            ..Default::default()
+        };
+        // What the PONG handler does with a PING that left at 4_000 µs.
+        let accept = |c: &ClockSync, host_us: u64| host_us >= c.ignore_before_us;
+        assert!(!accept(&c, 4_000));
+        assert!(accept(&c, 5_000));
+        c.add(700, 0);
+        assert_eq!(c.best(), Some((700, 0)));
     }
 
     #[test]

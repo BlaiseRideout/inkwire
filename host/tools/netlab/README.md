@@ -1,0 +1,19 @@
+# netlab: link tests without the tablet
+
+Runs the real host against `inkwire-sim` inside a private headless Sway (your
+desktop's outputs are never touched: `--no-input`, `--no-discovery`), over
+emulated USB 2.0 (`inkwire-linkemu --adb`, so the host takes it for USB),
+emulated Wi-Fi, or real Wi-Fi through this machine's wlan0.
+
+    cargo build --release --bins
+    tools/netlab/run.sh NAME usb|wifi|usb+wifi video|scroll|bursty|idle SECONDS
+    python3 tools/netlab/analyze.py /tmp/inkwire-netlab/NAME --rate 300
+
+Env: `USB_EVENTS="6:cut,12:restore"` (cable pull), `SIM_ARGS="--pen-hz 240"`,
+`USB_PROF`/`WIFI_PROF` (linkemu options), `REAL_WIFI=1`.
+
+Real Wi-Fi: traffic between two of this machine's own addresses never leaves
+it, so a relay on another wired LAN machine sends it over the air once each way:
+
+    scp relay.py uhnet: && ssh uhnet python3 relay.py 47930=WLAN_IP:47901 47931=dynamic 47932=WLAN_IP:47940
+    python3 wifiprobe.py WLAN_IP:47940 192.168.0.4:47932 30   # raw TCP jitter, idle/down/up load
