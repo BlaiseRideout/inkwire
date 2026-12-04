@@ -127,6 +127,12 @@ struct Args {
     /// Default: the last choice from the tray, else pace60.
     #[arg(long, value_enum)]
     step_down: Option<StepDownArg>,
+    /// Split each frame's updates across USB and Wi-Fi while Wi-Fi assist is
+    /// up, for more bandwidth during heavy motion (experimental). Falls back
+    /// to USB frames with Wi-Fi refinement while Wi-Fi is late. Default: the
+    /// last choice from the tray, else off.
+    #[arg(long, value_enum, value_name = "on|off")]
+    stripe: Option<OnOff>,
     /// Log debug stats (frame rate, latency, compression, bitrate, link use)
     /// every second. They're always in the tray's Stats submenu.
     #[arg(long)]
@@ -236,6 +242,11 @@ fn main() -> Result<()> {
         None => inkwire_host::settings::step_down().unwrap_or_default(),
     };
     ctl.step_down.store(step_down.to_u8(), Ordering::SeqCst);
+    let stripe = match a.stripe {
+        Some(o) => matches!(o, OnOff::On),
+        None => inkwire_host::settings::stripe().unwrap_or(false),
+    };
+    ctl.stripe.store(stripe, Ordering::SeqCst);
     if start_idle {
         // Restarted on a new version after the session was ended on purpose.
         ctl.idle.store(true, Ordering::SeqCst);
@@ -245,13 +256,18 @@ fn main() -> Result<()> {
         watch_usb_candidates(ctl.clone());
     }
     info!(
-        "prefer {} (steps down by {})",
+        "prefer {} (steps down by {}){}",
         if prefer_quality {
             "quality"
         } else {
             "responsiveness"
         },
-        step_down.as_str()
+        step_down.as_str(),
+        if stripe {
+            "; frames striped across USB and Wi-Fi"
+        } else {
+            ""
+        }
     );
     {
         let ctl = ctl.clone();

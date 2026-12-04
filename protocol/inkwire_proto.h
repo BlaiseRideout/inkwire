@@ -50,6 +50,7 @@ enum inkw_msg_type {
     INKW_AUX_HELLO = 0x0031,
     INKW_REFINE = 0x0032,
     INKW_AUX_PROMOTE = 0x0033,
+    INKW_STRIPE = 0x0034,
 };
 
 enum inkw_codec_bits {
@@ -221,7 +222,9 @@ struct inkw_frame_begin {
     uint32_t frame_id;
     uint32_t config_id;
     uint64_t capture_us;
-    uint32_t num_updates;
+    uint32_t num_updates;     /* TILE + PYROWAVE messages on this stream */
+    uint32_t aux_updates;     /* sent as STRIPE over the aux stream (§8.3) */
+    uint32_t aux_wait_us;     /* how long to wait for them after FRAME_END */
 };
 
 /* Followed by compressed data. */
@@ -258,10 +261,11 @@ struct inkw_frame_end {
 
 struct inkw_frame_ack {
     uint32_t frame_id;
-    uint32_t reserved;
+    uint32_t aux_missing;     /* striped updates that missed the deadline */
     uint64_t received_us;
     uint64_t decoded_us;
     uint64_t presented_us;
+    uint64_t aux_done_us;     /* when the last striped update arrived, 0 = none */
 };
 
 struct inkw_touch_contact {
@@ -317,6 +321,13 @@ struct inkw_aux_hello {
 /* Followed by struct inkw_tile + data. */
 struct inkw_refine {
     uint32_t base_frame_id;
+    uint32_t config_id;
+};
+
+/* STRIPE (aux, §8.3): followed by one whole TILE or PYROWAVE message
+ * (inkw_header + payload) belonging to frame_id. */
+struct inkw_stripe {
+    uint32_t frame_id;
     uint32_t config_id;
 };
 

@@ -81,6 +81,8 @@ pub struct Control {
     pub prefer_quality: AtomicBool,
     /// How prefer quality lowers the rate ([`crate::rate::StepDown`] as u8).
     pub step_down: AtomicU8,
+    /// Split frames across USB and Wi-Fi while Wi-Fi assist is up (§8.3).
+    pub stripe: AtomicBool,
     /// The connected tablet's native refresh (mHz), 0 = none yet; the tray
     /// offers the step-down modes that differ at this rate.
     pub native_mhz: AtomicU32,
@@ -131,6 +133,12 @@ impl Control {
         self.step_down.store(m.to_u8(), Ordering::SeqCst);
         self.prefer_gen.fetch_add(1, Ordering::SeqCst);
         crate::settings::set_step_down(m);
+    }
+
+    /// Turn frame striping on or off (tray): save it.
+    pub fn set_stripe(&self, on: bool) {
+        self.stripe.store(on, Ordering::SeqCst);
+        crate::settings::set_stripe(on);
     }
 
     pub fn step_down(&self) -> crate::rate::StepDown {
@@ -249,6 +257,9 @@ struct Shared {
     input_lat: Mutex<LatAcc>,
     /// Latest STATS from the device.
     dev_stats: Mutex<Option<proto::DeviceStats>>,
+    /// Acks of frames that had a striped part: (frame_id, updates that
+    /// missed the deadline, Wi-Fi part's finish minus USB part's, µs).
+    stripe_acks: Mutex<Vec<(u32, u32, i64)>>,
 }
 
 impl Shared {
@@ -565,6 +576,12 @@ pub fn run(
     let mut aux_failures = 0u32;
     let mut aux_next_try =
         (is_usb && opts.wifi_assist && !dev.wifi_addrs.is_empty()).then(Instant::now);
+    // Striped frames (§8.3): when to stripe, and the Wi-Fi areas of frames
+    // not yet acknowledged (re-sent if they miss the deadline or Wi-Fi drops).
+    let mut stripe_ctl = crate::stripe::Ctl::default();
+    let mut striped: VecDeque<(u32, Vec<Rect>)> = VecDeque::new();
+    let mut last_stripe: Option<Instant> = None;
+    let mut stripe_level = crate::stripe::Level::Off;
     let end = loop {
         if shared.closed.load(Ordering::SeqCst) {
             let end = link_end(&shared);
@@ -582,6 +599,8 @@ pub fn run(
                 p.shared.inherit(&shared, frame_id);
                 let mut resend = p.unsent;
                 resend.extend(unacked.drain(..).flat_map(|(_, r)| r));
+                striped.clear();
+                stripe_ctl.reset_link();
                 for r in &resend {
                     d.enc.mark_unconfirmed(r);
                 }
@@ -616,6 +635,7 @@ pub fn run(
                         ax.bps() as f64 / 1e6
                     );
                     aux_failures = 0;
+                    stripe_ctl.reset_link();
                     aux = Some(ax);
                 }
                 Err(e) => {
@@ -630,7 +650,10 @@ pub fn run(
             }
         }
         if let Some(mut ax) = aux.take_if(|ax| !ax.alive()) {
-            let lost = ax.lost_areas();
+            let mut lost = ax.lost_areas();
+            // Striped parts of frames not yet acknowledged may not have arrived.
+            lost.extend(striped.drain(..).flat_map(|(_, r)| r));
+            stripe_ctl.reset_link();
             for r in &lost {
                 d.enc.mark_unconfirmed(r);
             }
@@ -670,9 +693,74 @@ pub fn run(
         {
             unacked.pop_front();
         }
+        // Striped frames the tablet acknowledged: re-send what missed the
+        // deadline, and judge Wi-Fi's timing (fallback level 1).
+        let interval_us = 1e9 / cur_mhz.max(1) as f64;
+        let now = Instant::now();
+        for (fid, missing, gap) in std::mem::take(&mut *shared.stripe_acks.lock().unwrap()) {
+            while striped
+                .front()
+                .is_some_and(|f| (fid.wrapping_sub(f.0) as i32) > 0)
+            {
+                striped.pop_front();
+            }
+            if missing > 0
+                && let Some((_, rects)) = striped.pop_front().filter(|f| f.0 == fid)
+            {
+                for r in &rects {
+                    d.enc.mark_unconfirmed(r);
+                }
+            }
+            if stripe_ctl.on_ack(gap, missing > 0, interval_us, now) {
+                info!(
+                    "Wi-Fi is late for striped frames ({}); back to USB frames with Wi-Fi refinement for {:.0} s",
+                    if missing > 0 {
+                        "missed the deadline".to_string()
+                    } else {
+                        format!("{:.1} ms behind USB", gap as f64 / 1000.0)
+                    },
+                    stripe_ctl.retry_in(now).unwrap_or_default().as_secs_f64()
+                );
+            }
+        }
+        while striped
+            .front()
+            .is_some_and(|f| (acked.wrapping_sub(f.0) as i32) >= 0)
+        {
+            striped.pop_front();
+        }
+        // Wi-Fi health (fallback level 2): a stalled Wi-Fi link gets no
+        // refinement; what's queued for it goes over USB instead.
+        if let Some(ax) = aux.as_mut() {
+            match stripe_ctl.wifi_health(ax.stalled(), now) {
+                Some(true) => {
+                    let back = ax.queue.take_refinement();
+                    for r in &back {
+                        d.enc.mark_unconfirmed(r);
+                    }
+                    info!(
+                        "Wi-Fi assist is stalling; refining over {link_name} instead ({} areas moved)",
+                        back.len()
+                    );
+                }
+                Some(false) => info!("Wi-Fi assist recovered; refinement goes over Wi-Fi again"),
+                None => {}
+            }
+        }
+        let level = stripe_ctl.level(aux.is_some() && a.ctl.stripe.load(Ordering::SeqCst), now);
+        if level != stripe_level {
+            debug!("striping: {stripe_level:?} → {level:?}");
+            stripe_level = level;
+        }
+        let striping = level == crate::stripe::Level::Striping;
         // Refinement over Wi-Fi first (USB keeps its budget for new
-        // pixels), keeping about AUX_QUEUE of it queued.
+        // pixels), keeping about AUX_QUEUE of it queued. Not while Wi-Fi
+        // stalls, nor right after striped frames (it would queue ahead of
+        // the next frame's Wi-Fi part).
+        let wifi_refine = level != crate::stripe::Level::WifiStalled
+            && !(striping && last_stripe.is_some_and(|t| t.elapsed() < STRIPE_QUIET));
         if let Some(ax) = aux.as_mut()
+            && wifi_refine
             && d.enc.lossy_tiles() > 0
         {
             let target = (ax.bps() as f64 / 8.0 * AUX_QUEUE.as_secs_f64()) as usize;
@@ -729,8 +817,11 @@ pub fn run(
         }
         if stats_t.elapsed() >= Duration::from_secs(1) {
             let aux_stats = aux.as_mut().map(|ax| ax.tick_stats());
+            let stripe_on = a.ctl.stripe.load(Ordering::SeqCst);
             let ctx = ReportCtx {
                 aux: aux_stats,
+                stripe: (stripe_on || stripe_level == crate::stripe::Level::WifiStalled)
+                    .then(|| (stripe_level, stripe_ctl.retry_in(Instant::now()))),
                 link: link_name,
                 refresh_mhz: cur_mhz,
                 lossy: d.enc.lossy_tiles(),
@@ -844,6 +935,14 @@ pub fn run(
         }
         let bps = shared.link_bps.load(Ordering::SeqCst);
         budget = budget_at(bps, cur_mhz);
+        // Striping: what Wi-Fi can add within a frame interval.
+        let wifi_model = aux
+            .as_ref()
+            .filter(|_| striping)
+            .map(|ax| ax.model(stripe_ctl.margin_us()));
+        if let Some(m) = wifi_model {
+            budget += crate::stripe::wifi_budget(interval_us, m);
+        }
         a.ctl.set_status(|s| {
             s.link = format!("{link_name} ({:.0} Mbit/s)", bps as f64 / 1e6);
             s.detail = format!(
@@ -936,8 +1035,66 @@ pub fn run(
             unacked.pop_front();
         }
         let send_us = proto::now_us();
-        let bytes = match write_frame(&writer, frame_id, cfg.config_id, capture_us, full, &updates)
-        {
+        // Striping: split the updates by when each link would deliver them,
+        // and queue Wi-Fi's part before writing USB's (Wi-Fi is slower to start).
+        let mut split = FrameSplit::default();
+        let on_wifi = match (wifi_model, aux.as_ref()) {
+            (Some(wm), Some(ax)) => {
+                let sizes: Vec<Option<usize>> = updates
+                    .iter()
+                    .map(|u| (!matches!(u, Update::Copy { .. })).then(|| u.wire_len()))
+                    .collect();
+                let rtt = shared.clock.lock().unwrap().best().map_or(500, |c| c.0);
+                let usb = crate::stripe::LinkModel {
+                    bps: bps as f64,
+                    latency_us: rtt as f64 / 2.0,
+                    backlog: 0,
+                };
+                let on_wifi = crate::stripe::assign(&sizes, usb, wm);
+                let mut rects = vec![];
+                let mut wifi_bytes = 0u64;
+                for (u, _) in updates.iter().zip(&on_wifi).filter(|(_, w)| **w) {
+                    let mut m = vec![];
+                    wifi_bytes += write_update(&mut m, u).unwrap_or(0);
+                    let rect = update_rect(u);
+                    ax.queue.push_urgent(auxlink::Item {
+                        bytes: auxlink::stripe_msg(frame_id, cfg.config_id, &m),
+                        rect,
+                    });
+                    rects.push(rect);
+                }
+                if !rects.is_empty() {
+                    split = FrameSplit {
+                        aux_updates: rects.len() as u32,
+                        aux_wait_us: (interval_us / 2.0) as u32,
+                    };
+                    striped.push_back((frame_id, rects));
+                    if striped.len() > 64 {
+                        striped.pop_front();
+                    }
+                    last_stripe = Some(Instant::now());
+                    acc.striped += 1;
+                    acc.striped_bytes += wifi_bytes;
+                }
+                on_wifi
+            }
+            _ => vec![false; updates.len()],
+        };
+        let usb_part: Vec<&Update> = updates
+            .iter()
+            .zip(&on_wifi)
+            .filter(|(_, w)| !**w)
+            .map(|(u, _)| u)
+            .collect();
+        let bytes = match write_frame(
+            &writer,
+            frame_id,
+            cfg.config_id,
+            capture_us,
+            full,
+            &usb_part,
+            split,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 debug!("write failed: {e:#}");
@@ -1207,11 +1364,16 @@ struct Acc {
     pyro: u64,
     /// Frames that moved content with COPY (pan/scroll).
     copies: u64,
+    /// Frames split across USB and Wi-Fi, and their Wi-Fi data bytes.
+    striped: u64,
+    striped_bytes: u64,
 }
 
 struct ReportCtx {
     /// Wi-Fi assist: (estimated bit/s, bytes sent since the last report).
     aux: Option<(u64, u64)>,
+    /// Striping option on, current level, seconds until a retry.
+    stripe: Option<(crate::stripe::Level, Option<Duration>)>,
     link: &'static str,
     refresh_mhz: u32,
     lossy: usize,
@@ -1320,6 +1482,23 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
             bps as f64 / 1e6
         ));
     }
+    if let Some((level, retry)) = cx.stripe {
+        use crate::stripe::Level;
+        lines.push(match level {
+            Level::Off => "Striping: waiting for Wi-Fi assist".into(),
+            Level::Striping => format!(
+                "Striping {} of {} frames, {:.1} Mbit/s on Wi-Fi",
+                acc.striped,
+                acc.frames,
+                acc.striped_bytes as f64 * 8.0 / secs / 1e6
+            ),
+            Level::Paused => format!(
+                "Striping paused (Wi-Fi late), retry in {:.0} s",
+                retry.unwrap_or_default().as_secs_f64().ceil()
+            ),
+            Level::WifiStalled => "Wi-Fi stalling: refining over USB".into(),
+        });
+    }
     if let Some(c) = clock {
         lines.push(format!("Round trip {:.1} ms", ms(c.0)));
     }
@@ -1340,20 +1519,89 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
     *acc = Acc::default();
 }
 
+/// Writes one update message (TILE, COPY or PYROWAVE) to `w`; returns its
+/// data bytes (for stats).
+fn write_update<W: Write + ?Sized>(w: &mut W, u: &Update) -> Result<u64> {
+    let mut bytes = 0u64;
+    match u {
+        Update::Tile { hdr, data } => {
+            let mut h = Buf::with_capacity(TileHeader::LEN);
+            hdr.write(&mut h);
+            w.write_all(&proto::header(msg::TILE, 0, TileHeader::LEN + data.len()))?;
+            w.write_all(&h.0)?;
+            w.write_all(data)?;
+            bytes += data.len() as u64;
+        }
+        Update::Copy { src, dx, dy } => {
+            let mut b = Buf::with_capacity(12);
+            b.u16(src.x as u16)
+                .u16(src.y as u16)
+                .u16(src.w as u16)
+                .u16(src.h as u16)
+                .u16(*dx as i16 as u16)
+                .u16(*dy as i16 as u16);
+            proto::write_msg(w, msg::COPY, 0, &b.0)?;
+        }
+        Update::Pyro {
+            rect,
+            chroma,
+            packets,
+            mask,
+        } => {
+            let len = 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len();
+            let mut h = Buf::with_capacity(16);
+            h.u16(rect.x as u16)
+                .u16(rect.y as u16)
+                .u16(rect.w as u16)
+                .u16(rect.h as u16)
+                .u8(*chroma)
+                .bytes(&[0; 3])
+                .u32(packets.len() as u32);
+            w.write_all(&proto::header(msg::PYROWAVE, 0, len))?;
+            w.write_all(&h.0)?;
+            for p in packets {
+                w.write_all(&(p.len() as u32).to_le_bytes())?;
+                w.write_all(p)?;
+                bytes += p.len() as u64;
+            }
+            w.write_all(mask)?;
+        }
+    }
+    Ok(bytes)
+}
+
+/// How a frame is split across links (§8.3).
+#[derive(Clone, Copy, Default)]
+struct FrameSplit {
+    /// Updates sent over Wi-Fi as `STRIPE`s.
+    aux_updates: u32,
+    /// How long the device waits for them after this part's `FRAME_END`.
+    aux_wait_us: u32,
+}
+
+/// Writes the primary part of a frame: `updates` are the ones sent on this
+/// link (COPY first, as the encoder orders them). Returns their data bytes.
 fn write_frame(
     w: &Writer,
     frame_id: u32,
     config_id: u32,
     capture_us: u64,
     full: bool,
-    updates: &[Update],
+    updates: &[&Update],
+    split: FrameSplit,
 ) -> Result<u64> {
     let mut w = w.lock().unwrap();
-    let mut b = Buf::with_capacity(20);
+    let n = updates
+        .iter()
+        .filter(|u| !matches!(u, Update::Copy { .. }))
+        .count();
+    let mut b = Buf::with_capacity(28);
     b.u32(frame_id)
         .u32(config_id)
         .u64(capture_us)
-        .u32(updates.len() as u32);
+        .u32(n as u32)
+        .u32(split.aux_updates)
+        .u32(split.aux_wait_us);
     proto::write_msg(
         &mut *w,
         msg::FRAME_BEGIN,
@@ -1362,50 +1610,7 @@ fn write_frame(
     )?;
     let mut bytes = 0u64;
     for u in updates {
-        match u {
-            Update::Tile { hdr, data } => {
-                let mut h = Buf::with_capacity(TileHeader::LEN);
-                hdr.write(&mut h);
-                w.write_all(&proto::header(msg::TILE, 0, TileHeader::LEN + data.len()))?;
-                w.write_all(&h.0)?;
-                w.write_all(data)?;
-                bytes += data.len() as u64;
-            }
-            Update::Copy { src, dx, dy } => {
-                let mut b = Buf::with_capacity(12);
-                b.u16(src.x as u16)
-                    .u16(src.y as u16)
-                    .u16(src.w as u16)
-                    .u16(src.h as u16)
-                    .u16(*dx as i16 as u16)
-                    .u16(*dy as i16 as u16);
-                proto::write_msg(&mut *w, msg::COPY, 0, &b.0)?;
-            }
-            Update::Pyro {
-                rect,
-                chroma,
-                packets,
-                mask,
-            } => {
-                let len = 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len();
-                let mut h = Buf::with_capacity(16);
-                h.u16(rect.x as u16)
-                    .u16(rect.y as u16)
-                    .u16(rect.w as u16)
-                    .u16(rect.h as u16)
-                    .u8(*chroma)
-                    .bytes(&[0; 3])
-                    .u32(packets.len() as u32);
-                w.write_all(&proto::header(msg::PYROWAVE, 0, len))?;
-                w.write_all(&h.0)?;
-                for p in packets {
-                    w.write_all(&(p.len() as u32).to_le_bytes())?;
-                    w.write_all(p)?;
-                    bytes += p.len() as u64;
-                }
-                w.write_all(mask)?;
-            }
-        }
+        bytes += write_update(&mut *w, u)?;
     }
     let mut e = Buf::with_capacity(8);
     e.u32(frame_id).u32(bytes as u32);
@@ -1463,6 +1668,18 @@ fn reader_loop(
             msg::FRAME_ACK => {
                 let a = FrameAck::decode(&m.payload)?;
                 shared.last_ack.store(a.frame_id, Ordering::SeqCst);
+                if a.aux_done_us != 0 || a.aux_missing != 0 {
+                    let gap = if a.aux_done_us != 0 {
+                        a.aux_done_us as i64 - a.received_us as i64
+                    } else {
+                        0
+                    };
+                    shared
+                        .stripe_acks
+                        .lock()
+                        .unwrap()
+                        .push((a.frame_id, a.aux_missing, gap));
+                }
                 let _g = shared.ack_lock.lock().unwrap();
                 shared.ack_cv.notify_all();
                 update_throughput(shared, &a);
@@ -1597,6 +1814,12 @@ impl TouchGate {
 const AUX_RETRY: Duration = Duration::from_secs(10);
 /// Refinement kept queued for the Wi-Fi link, in time at its rate.
 const AUX_QUEUE: Duration = Duration::from_millis(150);
+/// A Wi-Fi write blocked this long counts as a stall (fallback level 2).
+const WIFI_STALL: Duration = Duration::from_millis(300);
+/// While frames are being striped, refinement stays off Wi-Fi for this long
+/// after the last striped frame, so it doesn't queue ahead of the next one.
+const STRIPE_QUIET: Duration = Duration::from_millis(200);
+
 /// Refinement sent over Wi-Fi this recently may still be in flight: re-sent
 /// over the primary if the Wi-Fi link drops.
 const AUX_IN_FLIGHT: Duration = Duration::from_secs(5);
@@ -1809,6 +2032,8 @@ struct Aux {
     recent: VecDeque<(Instant, Rect)>,
     tx_prev: u64,
     promoted: bool,
+    /// The socket, for how much it still has to send.
+    sock: std::net::TcpStream,
 }
 
 /// An aux stream turned into the primary.
@@ -1834,6 +2059,30 @@ impl Aux {
             0 => self.probe_bps,
             b => b,
         }
+    }
+
+    /// The scheduler's view of this link (§8.3), `margin_us` added to its latency.
+    fn model(&self, margin_us: f64) -> crate::stripe::LinkModel {
+        let rtt = self
+            .shared
+            .clock
+            .lock()
+            .unwrap()
+            .best()
+            .map_or(4000, |c| c.0);
+        crate::stripe::LinkModel {
+            bps: self.bps() as f64,
+            latency_us: rtt as f64 / 2.0 + margin_us,
+            backlog: self.queue.queued_bytes() + auxlink::unsent_bytes(&self.sock),
+        }
+    }
+
+    /// Level 2 trigger: a write has been blocked for long, or throughput
+    /// fell far below what the probe measured.
+    fn stalled(&self) -> bool {
+        let busy = self.stats.busy_bps.load(Ordering::Relaxed);
+        self.stats.blocked_for() > WIFI_STALL
+            || (busy != 0 && busy < (self.probe_bps / 10).max(5_000_000))
     }
 
     fn push_refines(&mut self, base_frame_id: u32, config_id: u32, ups: Vec<Update>) {
@@ -1921,6 +2170,7 @@ fn start_aux(
             let peer = s.peer_addr()?;
             let r = s.try_clone()?;
             let c = s.try_clone()?;
+            let sock = s.try_clone()?;
             let shutdown: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = c.shutdown(std::net::Shutdown::Both);
             });
@@ -1948,6 +2198,7 @@ fn start_aux(
                 recent: VecDeque::new(),
                 tx_prev: 0,
                 promoted: false,
+                sock,
             };
             debug!("Wi-Fi assist: tablet connected from {peer}; measuring");
             ax.probe_bps = probe_throughput(&writer, &shared)? as u64;

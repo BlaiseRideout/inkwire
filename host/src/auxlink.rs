@@ -123,12 +123,14 @@ pub struct Item {
 
 #[derive(Default)]
 struct QueueInner {
+    /// Striped frame parts (§8.3): written before any refinement.
+    urgent: VecDeque<Item>,
     items: VecDeque<Item>,
     bytes: usize,
     stop: bool,
 }
 
-/// Refinement waiting to go out over the Wi-Fi link.
+/// Striped frame parts and refinement waiting to go out over the Wi-Fi link.
 #[derive(Default)]
 pub struct Queue {
     inner: Mutex<QueueInner>,
@@ -143,18 +145,37 @@ impl Queue {
         self.cv.notify_one();
     }
 
+    /// Queues part of a striped frame, ahead of all refinement.
+    pub fn push_urgent(&self, item: Item) {
+        let mut q = self.inner.lock().unwrap();
+        q.bytes += item.bytes.len();
+        q.urgent.push_back(item);
+        self.cv.notify_one();
+    }
+
     pub fn queued_bytes(&self) -> usize {
         self.inner.lock().unwrap().bytes
     }
 
-    /// Stops the sender and returns the areas whose refinement was never
-    /// written (they must be refined again some other way).
+    /// Takes back the refinement not yet written (the sender keeps running):
+    /// its areas must be refined some other way.
+    pub fn take_refinement(&self) -> Vec<Rect> {
+        let mut q = self.inner.lock().unwrap();
+        let items: Vec<Item> = q.items.drain(..).collect();
+        q.bytes -= items.iter().map(|i| i.bytes.len()).sum::<usize>();
+        items.into_iter().map(|i| i.rect).collect()
+    }
+
+    /// Stops the sender and returns the areas whose refinement or striped
+    /// updates were never written (they must be sent again some other way).
     pub fn stop(&self) -> Vec<Rect> {
         let mut q = self.inner.lock().unwrap();
         q.stop = true;
         q.bytes = 0;
         self.cv.notify_all();
-        q.items.drain(..).map(|i| i.rect).collect()
+        let mut r: Vec<Rect> = q.urgent.drain(..).map(|i| i.rect).collect();
+        r.extend(q.items.drain(..).map(|i| i.rect));
+        r
     }
 
     fn pop(&self) -> Option<(Item, bool)> {
@@ -163,9 +184,9 @@ impl Queue {
             if q.stop {
                 return None;
             }
-            if let Some(i) = q.items.pop_front() {
+            if let Some(i) = q.urgent.pop_front().or_else(|| q.items.pop_front()) {
                 q.bytes -= i.bytes.len();
-                let more = !q.items.is_empty();
+                let more = !q.items.is_empty() || !q.urgent.is_empty();
                 return Some((i, more));
             }
             q = self.cv.wait(q).unwrap();
@@ -182,6 +203,19 @@ pub struct SenderStats {
     pub tx_bytes: AtomicU64,
     /// Rate measured while the queue stayed non-empty, bit/s (0 = none yet).
     pub busy_bps: AtomicU64,
+    /// Host µs when the write in progress began (0 = not writing): a write
+    /// blocked for long means Wi-Fi has stalled.
+    pub writing_since_us: AtomicU64,
+}
+
+impl SenderStats {
+    /// How long the current write has been blocked.
+    pub fn blocked_for(&self) -> Duration {
+        match self.writing_since_us.load(Ordering::Relaxed) {
+            0 => Duration::ZERO,
+            t => Duration::from_micros(proto::now_us().saturating_sub(t)),
+        }
+    }
 }
 
 /// Writes queued items to `w` until the queue is stopped or a write fails
@@ -202,8 +236,14 @@ pub fn spawn_sender(
                 let start = busy.get_or_insert((Instant::now(), 0));
                 let r = {
                     let mut w = w.lock().unwrap();
-                    w.write_all(&item.bytes)
-                        .and_then(|_| if more { Ok(()) } else { w.flush() })
+                    stats
+                        .writing_since_us
+                        .store(proto::now_us().max(1), Ordering::Relaxed);
+                    let r = w
+                        .write_all(&item.bytes)
+                        .and_then(|_| if more { Ok(()) } else { w.flush() });
+                    stats.writing_since_us.store(0, Ordering::Relaxed);
+                    r
                 };
                 if let Err(e) = r {
                     debug!("aux link write failed: {e}");
@@ -230,6 +270,26 @@ pub fn spawn_sender(
             }
         })
         .expect("spawning the aux sender")
+}
+
+/// A `STRIPE` message (§8.3): one update (`TILE` or `PYROWAVE` message,
+/// header included) of frame `frame_id`, sent over Wi-Fi.
+pub fn stripe_msg(frame_id: u32, config_id: u32, inner: &[u8]) -> Vec<u8> {
+    let len = 8 + inner.len();
+    let mut out = Vec::with_capacity(proto::HEADER_LEN + len);
+    out.extend_from_slice(&proto::header(msg::STRIPE, 0, len));
+    out.extend_from_slice(&frame_id.to_le_bytes());
+    out.extend_from_slice(&config_id.to_le_bytes());
+    out.extend_from_slice(inner);
+    out
+}
+
+/// Bytes written to a socket that it hasn't sent yet (Linux `SIOCOUTQ`).
+pub fn unsent_bytes(s: &TcpStream) -> usize {
+    use std::os::fd::AsRawFd;
+    let mut n: libc::c_int = 0;
+    let r = unsafe { libc::ioctl(s.as_raw_fd(), libc::TIOCOUTQ, &mut n) };
+    if r == 0 { n.max(0) as usize } else { 0 }
 }
 
 /// A `REFINE` message (§8) for one lossless tile update.
@@ -319,6 +379,45 @@ mod tests {
         q.stop();
         t.join().unwrap();
         assert_eq!(*buf.lock().unwrap(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn stripes_go_before_refinement_and_can_be_taken_back() {
+        let q = Queue::default();
+        q.push(Item {
+            bytes: vec![0; 10],
+            rect: rect(0),
+        });
+        q.push_urgent(Item {
+            bytes: vec![1; 4],
+            rect: rect(128),
+        });
+        let (first, more) = q.pop().unwrap();
+        assert_eq!(first.rect.x, 128);
+        assert!(more);
+        q.push(Item {
+            bytes: vec![0; 3],
+            rect: rect(64),
+        });
+        let back = q.take_refinement();
+        assert_eq!(back.len(), 2);
+        assert_eq!(q.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn stripe_msg_layout() {
+        let inner = proto::header(msg::TILE, 0, 3)
+            .into_iter()
+            .chain([7, 8, 9])
+            .collect::<Vec<u8>>();
+        let m = stripe_msg(42, 3, &inner);
+        let r = proto::read_msg(&mut &m[..]).unwrap();
+        assert_eq!(r.ty, msg::STRIPE);
+        assert_eq!(&r.payload[0..4], &42u32.to_le_bytes());
+        assert_eq!(&r.payload[4..8], &3u32.to_le_bytes());
+        let i = proto::read_msg(&mut &r.payload[8..]).unwrap();
+        assert_eq!(i.ty, msg::TILE);
+        assert_eq!(i.payload, vec![7, 8, 9]);
     }
 
     #[test]

@@ -100,8 +100,8 @@ struct FakeHost {
         return m;
     }
     void send_frame(uint32_t id, uint32_t cfg, const std::vector<std::vector<uint8_t>> &tiles,
-                    uint64_t capture_us = 0) {
-        inkw_frame_begin fb{id, cfg, capture_us, uint32_t(tiles.size())};
+                    uint64_t capture_us = 0, uint32_t aux_updates = 0, uint32_t aux_wait_us = 0) {
+        inkw_frame_begin fb{id, cfg, capture_us, uint32_t(tiles.size()), aux_updates, aux_wait_us};
         w.send(INKW_FRAME_BEGIN, &fb, sizeof(fb));
         uint32_t bytes = 0;
         for (auto &t : tiles) {
@@ -251,6 +251,109 @@ static void test_dual_link(VkContext &ctx) {
     client.join();
     aux.join();
     CHECK(ended == END_LOST);
+    target.destroy();
+    close(sv[0]);
+    close(sv[1]);
+    close(av[1]);
+}
+
+// Striped frames (§8.3): a frame's Wi-Fi part may arrive before or after its
+// USB part; the frame waits for it until the deadline, a REFINE on the same
+// link doesn't block it, and a part that misses the deadline is reported in
+// FRAME_ACK and dropped when it turns up.
+static void test_striped(VkContext &ctx) {
+    int sv[2], av[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, av) == 0);
+    DeviceInfo info;
+    info.panel_width = 192;
+    info.panel_height = 64;
+    info.refresh_mhz = {90000};
+    info.name = "stripe";
+    info.app_version = "0.0";
+    info.idle_timeout_ms = 2000;
+    Session session(&ctx, info, {});
+    OffscreenTarget target;
+    CHECK(target.create(&ctx, 192, 64));
+    session.set_target(&target);
+    std::thread client([&] { session.run_primary(sv[0]); });
+    FakeHost host(sv[1]);
+    std::vector<uint8_t> p;
+    CHECK(host.expect(INKW_HELLO_DEVICE, p));
+    host.hello_and_configure(4, 192, 64);
+    CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+    host.send_frame(1, 4, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 10, 10, 10))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    uint8_t token[16] = {3};
+    std::thread aux([&] {
+        if (!session.run_aux(av[0], token)) ::close(av[0]);
+    });
+    FakeHost auxhost(av[1]);
+    CHECK(auxhost.expect(INKW_AUX_HELLO, p));
+    for (int i = 0; i < 100 && !session.aux_connected(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    auto stripe = [&](uint32_t frame, uint16_t x, uint8_t v) {
+        auto t = FakeHost::tile_msg(x, 0, 64, 64, INKW_ENC_LZ4, solid_rgb(64, 64, v, v, v));
+        inkw_stripe st{frame, 4};
+        inkw_header ih{INKW_TILE, 0, uint32_t(t.size())};
+        std::vector<uint8_t> m(sizeof(st) + sizeof(ih));
+        std::memcpy(m.data(), &st, sizeof(st));
+        std::memcpy(m.data() + sizeof(st), &ih, sizeof(ih));
+        m.insert(m.end(), t.begin(), t.end());
+        auxhost.w.send(INKW_STRIPE, m.data(), uint32_t(m.size()));
+    };
+    auto ack = [&](inkw_frame_ack &a) {
+        bool ok = host.expect(INKW_FRAME_ACK, p);
+        CHECK(ok && p.size() >= sizeof(a));
+        if (ok) std::memcpy(&a, p.data(), sizeof(a));
+        return ok;
+    };
+    auto pixel = [&](uint32_t x) {
+        std::vector<uint8_t> canvas;
+        CHECK(session.compositor()->read_canvas(canvas));
+        return canvas.empty() ? -1 : int(px(canvas, 192, x, 5)[0]);
+    };
+    inkw_frame_ack a{};
+
+    // Wi-Fi part first.
+    stripe(2, 64, 20);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    host.send_frame(2, 4, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 21, 0, 0))}, 0, 1,
+                    200000);
+    CHECK(ack(a) && a.frame_id == 2 && a.aux_missing == 0 && a.aux_done_us != 0);
+    CHECK(pixel(5) == 21 && pixel(70) == 20);
+
+    // Wi-Fi part after the USB part, behind a REFINE on the same link: the
+    // frame waits for it (and the aux thread isn't blocked by the waiting frame).
+    host.send_frame(3, 4, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 31, 0, 0))}, 0, 1,
+                    500000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    {
+        auto t = FakeHost::tile_msg(128, 0, 64, 64, INKW_ENC_LZ4, solid_rgb(64, 64, 33, 3, 3));
+        inkw_refine rf{3, 4};
+        std::vector<uint8_t> m(sizeof(rf));
+        std::memcpy(m.data(), &rf, sizeof(rf));
+        m.insert(m.end(), t.begin(), t.end());
+        auxhost.w.send(INKW_REFINE, m.data(), uint32_t(m.size()));
+    }
+    stripe(3, 64, 30);
+    CHECK(ack(a) && a.frame_id == 3 && a.aux_missing == 0);
+    CHECK(a.aux_done_us > a.received_us);
+    CHECK(pixel(5) == 31 && pixel(70) == 30);
+
+    // Missed deadline: shown without it, reported, and dropped when it comes.
+    host.send_frame(4, 4, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 41, 0, 0))}, 0, 1,
+                    20000);
+    CHECK(ack(a) && a.frame_id == 4 && a.aux_missing == 1 && a.aux_done_us == 0);
+    stripe(4, 64, 40);
+    for (int i = 0; i < 100 && session.stripes_late() == 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(session.stripes_late() == 1);
+    CHECK(pixel(5) == 41 && pixel(70) == 30);
+
+    session.stop();
+    client.join();
+    aux.join();
     target.destroy();
     close(sv[0]);
     close(sv[1]);
@@ -814,6 +917,7 @@ int main() {
     test_lifecycle(ctx);
     test_copy(ctx);
     test_dual_link(ctx);
+    test_striped(ctx);
 #if INKWIRE_WITH_PYROWAVE
     // PyroWave's own C test crashes on lavapipe (software Vulkan), so the
     // round trip only runs where a real GPU is available: INKWIRE_TEST_PYROWAVE=1.

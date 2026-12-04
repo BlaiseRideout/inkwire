@@ -135,7 +135,22 @@ comes over both (whichever is faster wins, each event is used once). If the
 cable is pulled, the session continues over Wi-Fi at once, with no
 reconnect and no full repaint; plugging back in moves it back to USB. The
 tablet's *Use Wi-Fi alongside USB* setting and the host's
-`--no-wifi-assist` turn it off.
+`--no-wifi-assist` turn it off. If Wi-Fi stalls (a write blocked for over
+300 ms, or throughput below a tenth of what was measured), the clean-up moves
+to USB's spare bandwidth until Wi-Fi has been fine for 10 s.
+
+**Striped frames (experimental, off by default).** The tray's *Split frames
+across USB and Wi-Fi* (or `--stripe on`) also sends part of each frame over
+Wi-Fi during heavy motion, for more bandwidth per frame. Each update goes to
+whichever link would deliver it sooner, given its measured throughput, round
+trip, how far Wi-Fi has been running behind and what is already queued on
+it, so small frames stay on USB. The tablet shows a striped frame once both
+parts are in, or after half a frame interval; anything that missed the
+deadline is re-sent losslessly. If Wi-Fi parts arrive late (90th percentile
+over half a frame behind USB) or miss the deadline more than once in 30
+frames, striping pauses and the plain USB + Wi-Fi clean-up mode takes over,
+retrying after 5 s, then 10, 20, 40, 60. The tray's stats show which mode
+is active.
 
 ## Disconnects, sleep and ending a session
 

@@ -16,5 +16,6 @@ pub mod restart;
 pub mod session;
 pub mod settings;
 pub mod sleep;
+pub mod stripe;
 pub mod transport;
 pub mod tray;
