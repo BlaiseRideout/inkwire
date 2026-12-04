@@ -39,6 +39,7 @@ pub mod msg {
     pub const REFINE: u16 = 0x0032;
     pub const AUX_PROMOTE: u16 = 0x0033;
     pub const STRIPE: u16 = 0x0034;
+    pub const STRIPE_LATE: u16 = 0x0035;
 }
 
 /// Input messages (`TOUCH`, `PEN`, `KEY`) carry a sequence number in the

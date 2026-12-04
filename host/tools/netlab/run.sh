@@ -86,9 +86,11 @@ swaymsg 'focus output HEADLESS-2' >/dev/null
 case $WORKLOAD in
   scroll) swaymsg "exec foot -o font=monospace:size=12 sh -c 'i=0; while true; do i=\$((i+1)); echo \"\$i \$(date +%N) the quick brown fox jumps over the lazy dog 0123456789\"; done'" >/dev/null ;;
   video)  swaymsg "exec mpv --vo=wlshm --hwdec=no --fs --loop --no-audio --really-quiet --input-ipc-server=$WORK/mpv.sock $WORK/video.mkv" >/dev/null ;;
-  # Video for 3 s, then a still picture for 3 s, repeated: how fast quality settles.
+  # Video for 3 s, then a still picture for 3 s, repeated: how fast quality
+  # settles. BURST="ON OFF" changes the seconds (e.g. "0.1 0.4": big changes
+  # followed by a still screen, so a missed part isn't hidden by the next frame).
   bursty) swaymsg "exec mpv --vo=wlshm --hwdec=no --fs --loop --no-audio --really-quiet --input-ipc-server=$WORK/mpv.sock $WORK/video.mkv" >/dev/null
-          python3 -I $SP/mpvpause.py $WORK/mpv.sock 3 3 & PIDS+=($!) ;;
+          python3 -I $SP/mpvpause.py $WORK/mpv.sock ${BURST:-3 3} & PIDS+=($!) ;;
   idle) ;;
 esac
 sleep "$SECS"

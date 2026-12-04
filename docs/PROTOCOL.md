@@ -162,6 +162,7 @@ Every message is an 8-byte header followed by `length` payload bytes.
 | 0x0032 | `REFINE` | H→D (aux) |
 | 0x0033 | `AUX_PROMOTE` | H→D (aux) |
 | 0x0034 | `STRIPE` | H→D (aux) |
+| 0x0035 | `STRIPE_LATE` | D→H |
 
 ## 4. Handshake
 
@@ -440,7 +441,9 @@ PyroWave sequence header). The device decodes to RGB and writes the masked tiles
 
 ### 5.6 `FRAME_ACK` (D→H)
 
-Sent for every frame, right after it is presented.
+Sent for every frame, right after it is presented. Header `flags` bit 0:
+the device reports what it does with this frame's late striped updates
+(`STRIPE_LATE`, §8.3); set only when `aux_missing > 0`.
 
 | Off | Type | Field |
 |---|---|---|
@@ -747,12 +750,27 @@ the frame's primary part). After reading the primary part's `FRAME_END` it
 waits until all `aux_updates` have arrived or `aux_wait_us` has passed
 (measured from when `FRAME_END` was read), applies what arrived together with
 the primary part (same non-overlap rules as §5.1), presents, and reports
-`aux_missing` and `aux_done_us` in `FRAME_ACK`. `STRIPE`s for a frame that
-was already presented, or for another `config_id`, are dropped. The host
-re-sends the areas of a frame with `aux_missing > 0` losslessly, like
-refinement, and does the same for the striped areas of unacknowledged frames
-if the aux stream drops. A device must not block reading the aux stream while
-a frame waits for its striped part.
+`aux_missing` and `aux_done_us` in `FRAME_ACK`. `STRIPE`s for another
+`config_id` are dropped. The host re-sends the areas of a frame with
+`aux_missing > 0` losslessly, like refinement, and does the same for the
+striped areas of unacknowledged frames if the aux stream drops. A device must
+not block reading the aux stream while a frame waits for its striped part.
+
+A `STRIPE` for a frame that was already presented is *late*. A device may
+drop it, or treat a late lossless `TILE` like a `REFINE` with
+`base_frame_id` = its `frame_id`: applied if no frame after that one has
+touched its cells, dropped otherwise. A device that does this sets bit 0 of
+the frame's `FRAME_ACK` flags, and reports each late `STRIPE` of that frame
+with `STRIPE_LATE` (D→H, on the primary, after that `FRAME_ACK`): `u32
+frame_id`, `u8 applied` (1 = shown, 0 = dropped), `u8[3]` reserved. A late
+`PYROWAVE` part is reported as dropped. For a frame with that bit set, the
+host waits for the reports before re-sending: once all `aux_missing` parts
+are reported applied, nothing is re-sent; on the first dropped one, or if
+they haven't all come within 100 ms of the `FRAME_ACK`, it re-sends the
+frame's striped areas as above. (When reports are overdue, Wi-Fi is holding
+parts back, so the host sends that re-send, and other refinement, over the
+primary for a while.) This repairs a miss as soon as the part arrives, and
+saves sending it twice.
 
 Fallback (host): from the acks of the last 30 striped frames, if more than
 one missed the deadline or the 90th percentile of `aux_done_us − received_us`

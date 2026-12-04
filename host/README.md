@@ -145,8 +145,10 @@ Wi-Fi during heavy motion, for more bandwidth per frame. Each update goes to
 whichever link would deliver it sooner, given its measured throughput, round
 trip, how far Wi-Fi has been running behind and what is already queued on
 it, so small frames stay on USB. The tablet shows a striped frame once both
-parts are in, or after half a frame interval; anything that missed the
-deadline is re-sent losslessly. If Wi-Fi parts arrive late (90th percentile
+parts are in, or after half a frame interval. A part that missed the
+deadline is shown when it arrives, unless a newer frame has changed that
+area since; if it doesn't arrive within 100 ms, or the tablet drops it, the
+area is re-sent losslessly (over USB if Wi-Fi is holding parts back). If Wi-Fi parts arrive late (90th percentile
 over half a frame behind USB) or miss the deadline more than once in 30
 frames, striping pauses and the plain USB + Wi-Fi clean-up mode takes over,
 retrying after 5 s, then 10, 20, 40, 60. The tray's stats show which mode

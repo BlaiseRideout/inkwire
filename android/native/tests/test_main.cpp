@@ -50,11 +50,13 @@ struct FakeHost {
     FdReader r;
     explicit FakeHost(int f) : fd(f), w(f), r(f, 4096) {}
 
+    uint16_t last_flags = 0;  // header flags of the last message read
     bool read_msg(uint16_t &type, std::vector<uint8_t> &p) {
         inkw_header h;
         if (!r.read_exact(&h, sizeof(h))) return false;
         p.resize(h.length);
         type = h.type;
+        last_flags = h.flags;
         return r.read_exact(p.data(), h.length);
     }
     // Reads until a message of `want` arrives (other messages are skipped).
@@ -260,7 +262,8 @@ static void test_dual_link(VkContext &ctx) {
 // Striped frames (§8.3): a frame's Wi-Fi part may arrive before or after its
 // USB part; the frame waits for it until the deadline, a REFINE on the same
 // link doesn't block it, and a part that misses the deadline is reported in
-// FRAME_ACK and dropped when it turns up.
+// FRAME_ACK, then shown when it turns up unless a newer frame touched its
+// area, and reported with STRIPE_LATE either way.
 static void test_striped(VkContext &ctx) {
     int sv[2], av[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -341,15 +344,36 @@ static void test_striped(VkContext &ctx) {
     CHECK(a.aux_done_us > a.received_us);
     CHECK(pixel(5) == 31 && pixel(70) == 30);
 
-    // Missed deadline: shown without it, reported, and dropped when it comes.
+    auto late_report = [&](inkw_stripe_late &l) {
+        bool ok = host.expect(INKW_STRIPE_LATE, p);
+        CHECK(ok && p.size() >= sizeof(l));
+        if (ok) std::memcpy(&l, p.data(), sizeof(l));
+        return ok;
+    };
+    inkw_stripe_late l{};
+
+    // Missed deadline: shown without it, and the ack says late parts get
+    // reported. When it comes, nothing newer has touched its area: shown.
     host.send_frame(4, 4, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 41, 0, 0))}, 0, 1,
                     20000);
     CHECK(ack(a) && a.frame_id == 4 && a.aux_missing == 1 && a.aux_done_us == 0);
-    stripe(4, 64, 40);
-    for (int i = 0; i < 100 && session.stripes_late() == 0; i++)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    CHECK(session.stripes_late() == 1);
+    CHECK(host.last_flags & INKW_ACK_REPORTS_LATE);
     CHECK(pixel(5) == 41 && pixel(70) == 30);
+    stripe(4, 64, 40);
+    CHECK(late_report(l) && l.frame_id == 4 && l.applied == 1);
+    CHECK(session.stripes_late() == 1 && session.stripes_late_shown() == 1);
+    CHECK(pixel(5) == 41 && pixel(70) == 40);
+
+    // Missed again, but frame 6 changes that area before the part comes: dropped.
+    host.send_frame(5, 4, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 51, 0, 0))}, 0, 1,
+                    20000);
+    CHECK(ack(a) && a.frame_id == 5 && a.aux_missing == 1);
+    host.send_frame(6, 4, {FakeHost::tile_msg(64, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 66, 0, 0))});
+    CHECK(ack(a) && a.frame_id == 6 && a.aux_missing == 0 && !(host.last_flags & INKW_ACK_REPORTS_LATE));
+    stripe(5, 64, 50);
+    CHECK(late_report(l) && l.frame_id == 5 && l.applied == 0);
+    CHECK(session.stripes_late() == 2 && session.stripes_late_shown() == 1);
+    CHECK(pixel(5) == 51 && pixel(70) == 66);
 
     session.stop();
     client.join();

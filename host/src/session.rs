@@ -263,8 +263,11 @@ struct Shared {
     /// Latest STATS from the device.
     dev_stats: Mutex<Option<proto::DeviceStats>>,
     /// Acks of frames that had a striped part: (frame_id, updates that
-    /// missed the deadline, Wi-Fi part's finish minus USB part's, µs).
-    stripe_acks: Mutex<Vec<(u32, u32, i64)>>,
+    /// missed the deadline, Wi-Fi part's finish minus USB part's, µs,
+    /// whether the tablet reports its late parts with STRIPE_LATE).
+    stripe_acks: Mutex<Vec<(u32, u32, i64, bool)>>,
+    /// STRIPE_LATE reports: (frame_id, applied).
+    stripe_late: Mutex<Vec<(u32, bool)>>,
 }
 
 impl Shared {
@@ -588,6 +591,10 @@ pub fn run(
     // not yet acknowledged (re-sent if they miss the deadline or Wi-Fi drops).
     let mut stripe_ctl = crate::stripe::Ctl::default();
     let mut striped: VecDeque<(u32, Vec<Rect>)> = VecDeque::new();
+    // Striped frames whose late parts the tablet may still show (§8.3).
+    let mut late_wait: VecDeque<LateWait> = VecDeque::new();
+    // Refinement stays off Wi-Fi until then: late parts were overdue.
+    let mut usb_refine_until: Option<Instant> = None;
     let mut last_stripe: Option<Instant> = None;
     let mut stripe_level = crate::stripe::Level::Off;
     let end = loop {
@@ -607,6 +614,7 @@ pub fn run(
                 p.shared.inherit(&shared, frame_id);
                 let mut resend = p.unsent;
                 resend.extend(unacked.drain(..).flat_map(|(_, r)| r));
+                resend.extend(late_wait.drain(..).flat_map(|w| w.rects));
                 striped.clear();
                 stripe_ctl.reset_link();
                 for r in &resend {
@@ -661,6 +669,7 @@ pub fn run(
             let mut lost = ax.lost_areas();
             // Striped parts of frames not yet acknowledged may not have arrived.
             lost.extend(striped.drain(..).flat_map(|(_, r)| r));
+            lost.extend(late_wait.drain(..).flat_map(|w| w.rects));
             stripe_ctl.reset_link();
             for r in &lost {
                 d.enc.mark_unconfirmed(r);
@@ -705,7 +714,8 @@ pub fn run(
         // deadline, and judge Wi-Fi's timing (fallback level 1).
         let interval_us = 1e9 / cur_mhz.max(1) as f64;
         let now = Instant::now();
-        for (fid, missing, gap) in std::mem::take(&mut *shared.stripe_acks.lock().unwrap()) {
+        for (fid, missing, gap, reports) in std::mem::take(&mut *shared.stripe_acks.lock().unwrap())
+        {
             while striped
                 .front()
                 .is_some_and(|f| (fid.wrapping_sub(f.0) as i32) > 0)
@@ -719,7 +729,17 @@ pub fn run(
             let Some((_, rects)) = striped.pop_front_if(|f| f.0 == fid) else {
                 continue;
             };
-            if missing > 0 {
+            if missing > 0 && reports {
+                // The tablet may still show the late parts (§8.3): wait
+                // for its STRIPE_LATE reports before re-sending.
+                late_wait.push_back(LateWait {
+                    frame_id: fid,
+                    rects,
+                    missing,
+                    applied: 0,
+                    until: now + LATE_WAIT,
+                });
+            } else if missing > 0 {
                 for r in &rects {
                     d.enc.mark_unconfirmed(r);
                 }
@@ -741,6 +761,45 @@ pub fn run(
             .is_some_and(|f| (acked.wrapping_sub(f.0) as i32) >= 0)
         {
             striped.pop_front();
+        }
+        // Reports on late striped parts: done once all were shown; re-send
+        // on the first one dropped, or when they're overdue.
+        for (fid, applied) in std::mem::take(&mut *shared.stripe_late.lock().unwrap()) {
+            let Some(i) = late_wait.iter().position(|w| w.frame_id == fid) else {
+                continue;
+            };
+            acc.late_shown += applied as u64;
+            acc.late_dropped += !applied as u64;
+            let w = &mut late_wait[i];
+            w.applied += applied as u32;
+            if !applied || w.applied >= w.missing {
+                let w = late_wait.remove(i).unwrap();
+                if !applied {
+                    for r in &w.rects {
+                        d.enc.mark_unconfirmed(r);
+                    }
+                }
+            }
+        }
+        let mut overdue = false;
+        while let Some(w) = late_wait.pop_front_if(|w| now >= w.until) {
+            acc.late_overdue += 1;
+            overdue = true;
+            for r in &w.rects {
+                d.enc.mark_unconfirmed(r);
+            }
+        }
+        if overdue {
+            // Wi-Fi is holding parts back (a freeze can fill the socket
+            // buffers long before a write blocks, so it needn't look stalled
+            // yet). A re-send over it would queue behind them: refine over
+            // USB for a while, including what's queued for Wi-Fi.
+            usb_refine_until = Some(now + LATE_USB_REFINE);
+            if let Some(ax) = aux.as_mut() {
+                for r in &ax.queue.take_refinement() {
+                    d.enc.mark_unconfirmed(r);
+                }
+            }
         }
         // Wi-Fi health (fallback level 2): a stalled Wi-Fi link gets no
         // refinement; what's queued for it goes over USB instead.
@@ -771,7 +830,8 @@ pub fn run(
         // stalls, nor right after striped frames (it would queue ahead of
         // the next frame's Wi-Fi part).
         let wifi_refine = level != crate::stripe::Level::WifiStalled
-            && !(striping && last_stripe.is_some_and(|t| t.elapsed() < STRIPE_QUIET));
+            && !(striping && last_stripe.is_some_and(|t| t.elapsed() < STRIPE_QUIET))
+            && usb_refine_until.is_none_or(|t| now >= t);
         if let Some(ax) = aux.as_mut()
             && wifi_refine
             && d.enc.lossy_tiles() > 0
@@ -1405,6 +1465,11 @@ struct Acc {
     /// Frames split across USB and Wi-Fi, and their Wi-Fi data bytes.
     striped: u64,
     striped_bytes: u64,
+    /// Late striped parts (§8.3) the tablet showed or dropped, and frames
+    /// whose reports didn't come in time.
+    late_shown: u64,
+    late_dropped: u64,
+    late_overdue: u64,
 }
 
 struct ReportCtx {
@@ -1536,6 +1601,12 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
             ),
             Level::WifiStalled => "Wi-Fi stalling: refining over USB".into(),
         });
+        if acc.late_shown + acc.late_dropped + acc.late_overdue > 0 {
+            lines.push(format!(
+                "Late Wi-Fi parts shown {}, dropped {}, overdue frames {}",
+                acc.late_shown, acc.late_dropped, acc.late_overdue
+            ));
+        }
     }
     if let Some(c) = clock {
         lines.push(format!("Round trip {:.1} ms", ms(c.0)));
@@ -1737,16 +1808,23 @@ fn reader_loop(
                     } else {
                         0
                     };
-                    shared
-                        .stripe_acks
-                        .lock()
-                        .unwrap()
-                        .push((a.frame_id, a.aux_missing, gap));
+                    shared.stripe_acks.lock().unwrap().push((
+                        a.frame_id,
+                        a.aux_missing,
+                        gap,
+                        m.flags & 1 != 0,
+                    ));
                 }
                 let _g = shared.ack_lock.lock().unwrap();
                 shared.ack_cv.notify_all();
                 update_throughput(shared, &a);
                 shared.acks.lock().unwrap().push(a);
+            }
+            msg::STRIPE_LATE => {
+                let mut c = proto::Cur::new(&m.payload);
+                let fid = c.u32()?;
+                let applied = c.u8()? != 0;
+                shared.stripe_late.lock().unwrap().push((fid, applied));
             }
             msg::PREFERENCES => {
                 if let Some(&p) = m.payload.first() {
@@ -1883,6 +1961,22 @@ const WIFI_STALL: Duration = Duration::from_millis(300);
 /// longer) with data outstanding: don't stripe the next frame (see
 /// `Aux::model`).
 const STRIPE_STALL_MIN: Duration = Duration::from_millis(4);
+/// How long the host waits for STRIPE_LATE reports on a frame's late parts
+/// before re-sending its striped areas (PROTOCOL.md §8.3).
+const LATE_WAIT: Duration = Duration::from_millis(100);
+/// After late parts were overdue, refinement goes over USB for this long.
+const LATE_USB_REFINE: Duration = Duration::from_millis(500);
+
+/// A striped frame that missed its deadline, whose late parts the tablet
+/// may still show.
+struct LateWait {
+    frame_id: u32,
+    rects: Vec<Rect>,
+    missing: u32,
+    applied: u32,
+    until: Instant,
+}
+
 /// While frames are being striped, refinement stays off Wi-Fi for this long
 /// after the last striped frame, so it doesn't queue ahead of the next one.
 const STRIPE_QUIET: Duration = Duration::from_millis(200);

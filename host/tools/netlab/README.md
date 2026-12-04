@@ -9,8 +9,10 @@ emulated Wi-Fi, or real Wi-Fi through this machine's wlan0.
     tools/netlab/run.sh NAME usb|wifi|usb+wifi video|scroll|bursty|idle SECONDS
     python3 tools/netlab/analyze.py /tmp/inkwire-netlab/NAME --rate 300
 
-Env: `USB_EVENTS="6:cut,12:restore"` (cable pull), `SIM_ARGS="--pen-hz 240"`,
-`USB_PROF`/`WIFI_PROF` (linkemu options), `REAL_WIFI=1`.
+Env: `USB_EVENTS="6:cut,12:restore"` (cable pull; also `freeze`/`thaw`),
+`SIM_ARGS="--pen-hz 240"` (`--no-late-stripes`: drop late striped parts like
+an older tablet), `USB_PROF`/`WIFI_PROF` (linkemu options), `REAL_WIFI=1`,
+`BURST="0.05 0.5"` (`bursty`: seconds of video, then of still picture).
 
 Real Wi-Fi: traffic between two of this machine's own addresses never leaves
 it, so a relay on another wired LAN machine sends it over the air once each way:

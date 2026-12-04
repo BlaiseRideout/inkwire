@@ -84,6 +84,10 @@ struct Args {
     /// Write per-frame, per-refinement and per-second metrics here.
     #[arg(long)]
     csv: Option<String>,
+    /// Drop late striped parts instead of showing them and reporting
+    /// STRIPE_LATE (PROTOCOL.md §8.3), like a device without that support.
+    #[arg(long)]
+    no_late_stripes: bool,
 }
 
 /// The simulated panel's actual refresh, reported in STATS.
@@ -281,7 +285,8 @@ fn at_or_before(a: u32, b: u32) -> bool {
 ///   frame,<id>,<capture_us>,<begin_us>,<end_us>,<bytes>,<pyro_bytes>,<stream>,
 ///         <aux_parts>,<aux_missing>,<present_us>,<aux_bytes>
 ///   stripe_late,<frame>,<recv_us>
-///   refine,<base>,<recv_us>,<bytes>,<result>      result: applied|stale|late
+///   refine,<base>,<recv_us>,<bytes>,<result>      result: applied|stale|config
+///   late_stripe,<frame>,<recv_us>,<bytes>,<result> a late part shown like a refine
 ///   sec,<t_us>,<lossy_cells>,<aux_rx_bytes>,<primary_rx_bytes>,<stream>
 ///   event,<t_us>,<what>
 struct Metrics(Option<BufWriter<std::fs::File>>);
@@ -305,6 +310,9 @@ struct Refine {
     hdr: TileHeader,
     data: Vec<u8>,
     recv_us: u64,
+    /// A late striped part (§8.3) rather than a REFINE: reported with
+    /// STRIPE_LATE.
+    late: bool,
 }
 
 /// A frame whose primary part has been read, waiting for its striped part.
@@ -481,15 +489,25 @@ fn main() -> Result<()> {
             aux: None,
         }));
         let muted = Arc::new(AtomicBool::new(false));
-        let send = |ty: u16, p: &[u8]| -> Result<()> {
+        let send_f = |ty: u16, flags: u16, p: &[u8]| -> Result<()> {
             if muted.load(SeqCst) {
                 return Ok(());
             }
             let w = links.lock().unwrap().primary.clone();
             match w {
-                Some(w) => write(&w, ty, 0, p),
+                Some(w) => write(&w, ty, flags, p),
                 None => Ok(()),
             }
+        };
+        let send = |ty: u16, p: &[u8]| send_f(ty, 0, p);
+        // STRIPE_LATE (§8.3): what became of a late striped part.
+        let report_late = |reports: Vec<(u32, bool)>| -> Result<()> {
+            for (frame, applied) in reports {
+                let mut b = proto::Buf::default();
+                b.u32(frame).u8(applied as u8).u8(0).u8(0).u8(0);
+                send_f(msg::STRIPE_LATE, 0, &b.0)?;
+            }
+            Ok(())
         };
         spawn_script(&a.script, links.clone(), sock.try_clone()?, muted.clone());
 
@@ -619,8 +637,10 @@ fn main() -> Result<()> {
                         p.stream,
                         p.need
                     ));
-                    send(
+                    let reports_late = missing > 0 && !a.no_late_stripes;
+                    send_f(
                         msg::FRAME_ACK,
+                        reports_late as u16,
                         &FrameAck {
                             frame_id: p.frame_id,
                             aux_missing: missing,
@@ -632,14 +652,14 @@ fn main() -> Result<()> {
                         .encode(),
                     )?;
                     // Refinement that was waiting for this frame.
-                    apply_refines(
+                    report_late(apply_refines(
                         &mut waiting,
                         last_read,
                         config_id,
                         &mut fb,
                         &mut cells,
                         &mut metrics,
-                    )?;
+                    )?)?;
                     frames += 1;
                     total_frames += 1;
                     if let Some(max) = a.frames
@@ -776,9 +796,38 @@ fn main() -> Result<()> {
                         let config = c.u32()?;
                         let inner = proto::read_msg(&mut c.rest())?;
                         let shown = presented.is_some_and(|p| at_or_before(frame, p));
-                        if config != config_id || shown {
+                        if config == config_id
+                            && shown
+                            && !a.no_late_stripes
+                            && inner.ty == msg::TILE
+                        {
+                            // Late lossless part: shown like a refinement
+                            // based on its frame, if nothing newer touched it.
+                            stripe_late += 1;
+                            let mut c = Cur::new(&inner.payload);
+                            let hdr = TileHeader::read(&mut c)?;
+                            waiting.push_back(Refine {
+                                base: frame,
+                                config,
+                                hdr,
+                                data: c.rest().to_vec(),
+                                recv_us: rx_us,
+                                late: true,
+                            });
+                            report_late(apply_refines(
+                                &mut waiting,
+                                last_read,
+                                config_id,
+                                &mut fb,
+                                &mut cells,
+                                &mut metrics,
+                            )?)?;
+                        } else if config != config_id || shown {
                             stripe_late += 1;
                             metrics.line(format_args!("stripe_late,{frame},{rx_us}"));
+                            if config == config_id && !a.no_late_stripes {
+                                report_late(vec![(frame, false)])?;
+                            }
                         } else {
                             stripes.entry(frame).or_default().push((
                                 inner.ty,
@@ -798,15 +847,16 @@ fn main() -> Result<()> {
                             hdr,
                             data: c.rest().to_vec(),
                             recv_us: rx_us,
+                            late: false,
                         });
-                        apply_refines(
+                        report_late(apply_refines(
                             &mut waiting,
                             last_read,
                             config_id,
                             &mut fb,
                             &mut cells,
                             &mut metrics,
-                        )?;
+                        )?)?;
                     }
                     msg::AUX_PROMOTE => {
                         info!("AUX_PROMOTE: Wi-Fi is the primary now");
@@ -1145,7 +1195,8 @@ fn decode_tile(t: &TileHeader, data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Apply (or drop) queued refinement whose base frame has been read
-/// (PROTOCOL.md §8).
+/// (PROTOCOL.md §8). Returns what became of late striped parts among them:
+/// (frame, applied), for STRIPE_LATE.
 fn apply_refines(
     q: &mut VecDeque<Refine>,
     last_read: u32,
@@ -1153,10 +1204,14 @@ fn apply_refines(
     fb: &mut Fb,
     cells: &mut Cells,
     m: &mut Metrics,
-) -> Result<()> {
+) -> Result<Vec<(u32, bool)>> {
     let mut keep = VecDeque::new();
+    let mut reports = vec![];
     while let Some(r) = q.pop_front() {
         if r.config != config_id {
+            if r.late {
+                reports.push((r.base, false));
+            }
             m.line(format_args!(
                 "refine,{},{},{},config",
                 r.base,
@@ -1188,15 +1243,19 @@ fn apply_refines(
         } else {
             "stale"
         };
+        if r.late {
+            reports.push((r.base, fresh));
+        }
         m.line(format_args!(
-            "refine,{},{},{},{what}",
+            "{},{},{},{},{what}",
+            if r.late { "late_stripe" } else { "refine" },
             r.base,
             r.recv_us,
             r.data.len()
         ));
     }
     *q = keep;
-    Ok(())
+    Ok(reports)
 }
 
 fn blit(fb: &mut Fb, x: u32, y: u32, w: u32, h: u32, src: &[u8]) -> Result<()> {

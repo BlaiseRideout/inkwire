@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -249,6 +250,7 @@ bool Session::handle_configure(const uint8_t *p, uint32_t len) {
         cells_y_ = (height_ + tile_size_ - 1) / tile_size_;
         cell_frame_.assign(size_t(cells_x_) * cells_y_, 0);
         refines_.clear();
+        late_reports_.clear();
         {
             std::lock_guard<std::mutex> in(refine_in_mu_);
             refine_inbox_.clear();
@@ -292,22 +294,54 @@ void Session::drain_refines(Compositor::Slot *slot) {
     std::deque<PendingRefine> later;
     while (!refines_.empty()) {
         PendingRefine &r = refines_.front();
-        if (r.config_id == config_id_ && (!have_frame_ || !seq_le(r.base_frame_id, last_frame_id_))) {
+        if (r.late && (r.drop || r.config_id != config_id_)) {
+            late_reports_.emplace_back(r.base_frame_id, false);
+        } else if (r.config_id == config_id_ && (!have_frame_ || !seq_le(r.base_frame_id, last_frame_id_))) {
             // Based on a frame we haven't read yet: that frame may still
             // overwrite this area, so it waits until after it.
             later.push_back(std::move(r));
         } else if (r.config_id == config_id_ && cells_older_or_equal(r.x, r.y, r.w, r.h, r.base_frame_id)) {
             uint8_t *dst = slot->alloc_rgb(r.x, r.y, r.w, r.h);
-            if (dst) {
-                std::memcpy(dst, r.rgb.data(), r.rgb.size());
+            if (dst) std::memcpy(dst, r.rgb.data(), r.rgb.size());
+            if (r.late) {
+                late_reports_.emplace_back(r.base_frame_id, dst != nullptr);
+                if (dst) stripes_late_shown_++;
+            } else if (dst) {
                 refines_applied_++;
             }
+        } else if (r.late) {
+            late_reports_.emplace_back(r.base_frame_id, false);  // a newer frame touched it
         } else {
             refines_dropped_++;
         }
         refines_.pop_front();
     }
     refines_.swap(later);
+}
+
+void Session::send_late_reports() {
+    if (late_reports_.empty()) return;
+    auto w = writer();
+    for (auto &[frame_id, applied] : late_reports_) {
+        inkw_stripe_late m{frame_id, uint8_t(applied ? 1 : 0), {0, 0, 0}};
+        if (w) w->send(INKW_STRIPE_LATE, &m, sizeof(m));
+    }
+    late_reports_.clear();
+}
+
+bool Session::present_refines(uint64_t interval_ns) {
+    {
+        std::lock_guard<std::mutex> in(refine_in_mu_);
+        if (refine_inbox_.empty()) return false;
+    }
+    std::unique_lock<std::mutex> f(frame_mu_, std::try_to_lock);
+    if (!f.owns_lock()) return false;  // primary mid-frame: applied at its FRAME_END
+    if (!compositor_ || now_ns() - last_present_ns_ < interval_ns) return false;
+    Compositor::Slot *slot = compositor_->acquire_slot();
+    drain_refines(slot);
+    commit(slot, nullptr);
+    send_late_reports();
+    return true;
 }
 
 bool Session::commit(Compositor::Slot *slot, uint64_t *present_ns) {
@@ -502,11 +536,13 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     uint64_t decoded_us = now_us();
     uint64_t present_ns = 0;
     commit(slot, &present_ns);
-    f.unlock();
-
     frames_presented_++;
+    // Under frame_mu_, so STRIPE_LATE reports for this frame's late parts
+    // (sent under it too) follow the ack. Bit 0: we report them (§8.3).
     inkw_frame_ack ack{fb.frame_id, aux_missing, received_us, decoded_us, present_ns / 1000, aux_done_us};
-    writer_->send(INKW_FRAME_ACK, &ack, sizeof(ack));
+    writer_->send_flags(INKW_FRAME_ACK, aux_missing ? INKW_ACK_REPORTS_LATE : 0, &ack, sizeof(ack));
+    send_late_reports();
+    f.unlock();
 
     uint64_t present_us = present_ns ? present_ns / 1000 : now_us();
     win_.frames_presented++;
@@ -582,9 +618,17 @@ void Session::handle_stripe(const uint8_t *p, uint32_t len) {
     } else {
         return;
     }
-    std::lock_guard<std::mutex> l(stripe_mu_);
+    std::unique_lock<std::mutex> l(stripe_mu_);
     if (stripes_taken_any_ && seq_le(st.frame_id, stripes_taken_)) {
-        stripes_late_++;  // its frame was already shown; the host re-sends it
+        // Its frame was already shown (§8.3). A lossless part is shown like
+        // a refinement based on that frame, if no newer frame touched its
+        // cells; either way the host hears what became of it.
+        stripes_late_++;
+        l.unlock();
+        PendingRefine pr{st.frame_id, st.config_id, u.x, u.y, u.w, u.h, std::move(u.data), true,
+                         ih.type != INKW_TILE};
+        std::lock_guard<std::mutex> in(refine_in_mu_);
+        refine_inbox_.push_back(std::move(pr));
         return;
     }
     StripeSet *set = nullptr;
@@ -998,7 +1042,23 @@ bool Session::run_aux(int fd, const uint8_t token[16]) {
     }
     std::vector<uint8_t> payload;
     const uint64_t interval_ns = refresh_mhz_ ? 1000000000000ull / refresh_mhz_ : 11111111ull;
+    auto inbox_waiting = [&] {
+        std::lock_guard<std::mutex> in(refine_in_mu_);
+        return !refine_inbox_.empty();
+    };
     while (!stop_) {
+        // Refinement or a late striped part that came too soon after the
+        // last present to show at once: show it a refresh interval after
+        // that present, unless more is already on the way (it then goes
+        // with that). Otherwise it would wait for the next frame, which on
+        // a still screen may never come.
+        while (r->buffered() == 0 && !stop_ && inbox_waiting()) {
+            uint64_t since = now_ns() - last_present_ns_;
+            int ms = since >= interval_ns ? 1 : int((interval_ns - since + 999999) / 1000000);
+            pollfd pfd{fd, POLLIN, 0};
+            if (poll(&pfd, 1, ms) != 0) break;
+            if (present_refines(interval_ns) || !inbox_waiting()) break;
+        }
         inkw_header h;
         if (!r->read_exact(&h, sizeof(h))) break;
         if (h.length > INKW_MAX_PAYLOAD) break;
@@ -1035,6 +1095,7 @@ bool Session::run_aux(int fd, const uint8_t token[16]) {
         }
         if (h.type == INKW_STRIPE) {
             handle_stripe(payload.data(), h.length);
+            present_refines(interval_ns);  // if it was late
             continue;
         }
         if (h.length < sizeof(inkw_refine) + sizeof(inkw_tile)) continue;
@@ -1065,13 +1126,7 @@ bool Session::run_aux(int fd, const uint8_t token[16]) {
             std::lock_guard<std::mutex> in(refine_in_mu_);
             refine_inbox_.push_back(std::move(pr));
         }
-        std::unique_lock<std::mutex> f(frame_mu_, std::try_to_lock);
-        if (!f.owns_lock()) continue;  // primary mid-frame: applied at its FRAME_END
-        if (compositor_ && now_ns() - last_present_ns_ >= interval_ns) {
-            Compositor::Slot *slot = compositor_->acquire_slot();
-            drain_refines(slot);
-            commit(slot, nullptr);
-        }
+        present_refines(interval_ns);
     }
     // The primary session keeps running; the host refines over it instead (§8).
     {

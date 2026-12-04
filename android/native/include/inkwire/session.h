@@ -152,6 +152,8 @@ public:
     uint64_t refines_applied() const { return refines_applied_; }
     uint64_t refines_dropped() const { return refines_dropped_; }
     uint64_t stripes_late() const { return stripes_late_; }
+    // Late striped parts shown like a refinement (§8.3).
+    uint64_t stripes_late_shown() const { return stripes_late_shown_; }
     // Runs an aux link (normally started internally from AUX_OFFER). Returns
     // true if it was promoted to primary (AUX_PROMOTE): the primary thread then
     // owns fd and closes it.
@@ -164,6 +166,9 @@ private:
         uint32_t base_frame_id, config_id;
         uint32_t x, y, w, h;
         std::vector<uint8_t> rgb;
+        // A late striped part (§8.3) rather than a REFINE: reported with
+        // STRIPE_LATE. drop: not shown whatever the cells (PyroWave).
+        bool late = false, drop = false;
     };
 
     // How serve() ended: the stream died (maybe recoverable by promoting the
@@ -183,6 +188,12 @@ private:
     void mark_cells(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t frame_id);
     bool cells_older_or_equal(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t base) const;
     void drain_refines(Compositor::Slot *slot);  // frame_mu_ held
+    // Sends the STRIPE_LATE reports drain_refines collected (frame_mu_ held,
+    // so they follow the frame's FRAME_ACK on the wire).
+    void send_late_reports();
+    // Aux thread: presents waiting refinement once a refresh interval has
+    // passed since the last present, unless the primary is mid-frame.
+    bool present_refines(uint64_t interval_ns);
 
     // One update of a striped frame that came over Wi-Fi (§8.3). Tiles are
     // decoded on the aux thread (rgb); PyroWave keeps its message payload.
@@ -248,7 +259,9 @@ private:
     std::deque<std::pair<uint32_t, StripeSet>> stripes_;
     uint32_t stripes_taken_ = 0;
     bool stripes_taken_any_ = false;
-    std::atomic<uint64_t> stripes_late_{0};
+    std::atomic<uint64_t> stripes_late_{0}, stripes_late_shown_{0};
+    // STRIPE_LATE reports (frame_id, applied) waiting to be sent; frame_mu_.
+    std::vector<std::pair<uint32_t, bool>> late_reports_;
     // Last frame read from the primary; a REFINE based on a newer frame waits
     // for it (that frame may still be on its way and overwrite the area).
     uint32_t last_frame_id_ = 0;

@@ -23,6 +23,8 @@ public:
     bool read_exact(void *dst, size_t n);
     bool skip(size_t n);
     uint64_t bytes_read() const { return total_; }
+    // Bytes already read from the fd but not yet consumed.
+    size_t buffered() const { return end_ - pos_; }
     bool timed_out() const { return timed_out_; }
 
 private:
