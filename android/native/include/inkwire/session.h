@@ -38,6 +38,8 @@ struct DeviceInfo {
     // 0 = prefer responsiveness, 1 = prefer quality (drop refresh before going lossy).
     uint8_t preset = 0;
     // How this stream reached us ("USB (accessory)", "Wi-Fi 192.168.1.5"), for the stats overlay.
+    // The user just opened the app (HELLO_DEVICE flag USER_OPENED, §4).
+    bool user_opened = false;
     std::string link_name;
 };
 
@@ -63,6 +65,12 @@ struct DebugStats {
     // or arrived after their frame was shown.
     float striped_fps = 0;
     uint32_t stripe_missed = 0, stripe_late = 0;
+    // Where "receive to screen" went, per presented frame, ms: waiting for a
+    // free frame slot (GPU behind), reading the frame's bytes off the link,
+    // waiting for its Wi-Fi part, waiting for a screen image, the submit and
+    // present calls; and the GPU's own time per frame (-1 = not measured).
+    float slot_wait_ms = 0, data_wait_ms = 0, aux_wait_ms = 0, acquire_ms = 0, present_ms = 0;
+    float gpu_ms = -1;
     // From HOST_STATS.
     bool host_valid = false;
     float budget_primary_mbps = 0, budget_aux_mbps = 0, rtt_ms = 0;
@@ -316,6 +324,9 @@ private:
         uint32_t lat_max = 0, lat_n = 0;
         uint64_t lossless_bytes = 0, lossless_raw = 0, lossless_px = 0, pw_bytes = 0, pw_px = 0;
         uint32_t striped = 0, stripe_missed = 0;
+        uint64_t slot_wait_sum = 0, data_wait_sum = 0, aux_wait_sum = 0, acquire_sum = 0, present_sum = 0;
+        uint64_t gpu_sum = 0;
+        uint32_t gpu_n = 0;
         uint64_t stripes_late0 = 0;
     };
     Window win_;

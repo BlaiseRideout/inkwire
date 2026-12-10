@@ -33,6 +33,12 @@ bool Compositor::init(VkContext *ctx, uint32_t width, uint32_t height) {
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         if (vkCreateFence(ctx->device, &fci, nullptr, &s.fence) != VK_SUCCESS) return false;
     }
+    if (ctx->props.limits.timestampComputeAndGraphics && ctx->props.limits.timestampPeriod > 0) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = kSlots * 2;
+        if (vkCreateQueryPool(ctx->device, &qi, nullptr, &timestamps_) != VK_SUCCESS) timestamps_ = VK_NULL_HANDLE;
+    }
     if (!create_unpack_pipeline()) {
         MV_LOGE("unpack pipeline creation failed");
         return false;
@@ -90,6 +96,8 @@ void Compositor::destroy() {
     }
     if (pool_) vkDestroyCommandPool(ctx_->device, pool_, nullptr);
     pool_ = VK_NULL_HANDLE;
+    if (timestamps_) vkDestroyQueryPool(ctx_->device, timestamps_, nullptr);
+    timestamps_ = VK_NULL_HANDLE;
     if (unpack_pool_) vkDestroyDescriptorPool(ctx_->device, unpack_pool_, nullptr);
     if (unpack_pipeline_) vkDestroyPipeline(ctx_->device, unpack_pipeline_, nullptr);
     if (unpack_layout_) vkDestroyPipelineLayout(ctx_->device, unpack_layout_, nullptr);
@@ -109,6 +117,11 @@ bool Compositor::begin_cmd(Slot &s) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(s.cmd, &bi) != VK_SUCCESS) return false;
     s.recording = true;
+    if (timestamps_) {
+        const uint32_t q = uint32_t(&s - slots_) * 2;
+        vkCmdResetQueryPool(s.cmd, timestamps_, q, 2);
+        vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, q);
+    }
     // Make previous frames' canvas reads/writes (blit, copies, shader writes)
     // complete before this frame writes to the canvas.
     // This also orders PyroWave's reuse of its internal buffers (payload,
@@ -236,9 +249,20 @@ Compositor::Slot *Compositor::acquire_slot() {
     std::lock_guard<std::mutex> lock(slot_mu_);
     // Pick the next slot whose previous submission finished. With 3 slots and
     // the host's 2-frames-in-flight limit this rarely waits.
-    Slot &s = slots_[next_slot_];
+    const int idx = next_slot_;
+    Slot &s = slots_[idx];
     next_slot_ = (next_slot_ + 1) % kSlots;
+    const uint64_t w0 = now_ns();
     vkWaitForFences(ctx_->device, 1, &s.fence, VK_TRUE, UINT64_MAX);
+    timing_.slot_wait = now_ns() - w0;
+    if (timestamps_ && slot_timed_[idx]) {
+        uint64_t ts[2] = {};
+        if (vkGetQueryPoolResults(ctx_->device, timestamps_, uint32_t(idx) * 2, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+            ts[1] >= ts[0])
+            timing_.gpu = uint64_t(double(ts[1] - ts[0]) * ctx_->props.limits.timestampPeriod);
+        slot_timed_[idx] = false;
+    }
     s.serial = ++serial_;
     s.used = 0;
     s.uploads.clear();
@@ -437,7 +461,9 @@ bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns) {
     s->damage.clear();
     if (history_.size() > kHistory) history_.erase(history_.begin());
     TargetImage t;
+    const uint64_t a0 = now_ns();
     bool have_target = target && target->acquire(t);
+    timing_.target_acquire = now_ns() - a0;
     if (have_target) {
         if (t.generation != target_generation_) {
             target_generation_ = t.generation;
@@ -478,8 +504,14 @@ bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns) {
             record_present_damage(cmd, t, rects);
         image_frame_[t.index] = frame;
     }
+    const int idx = int(s - slots_);
+    if (timestamps_) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, uint32_t(idx) * 2 + 1);
+        slot_timed_[idx] = true;
+    }
     vkEndCommandBuffer(cmd);
     s->recording = false;
+    const uint64_t p0 = now_ns();
 
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -503,6 +535,7 @@ bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns) {
     bool ok = true;
     if (have_target) ok = target->present(ctx_->queue, t);
     if (present_ns) *present_ns = now_ns();
+    timing_.present = now_ns() - p0;
     return ok;
 }
 

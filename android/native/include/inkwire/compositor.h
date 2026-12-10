@@ -99,6 +99,16 @@ public:
     // Caller has checked both rects are inside the canvas.
     void record_copy(Slot *slot, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, int32_t dx, int32_t dy);
 
+    // Where a frame's time went (debug stats), nanoseconds. Written by
+    // acquire_slot/submit on the session thread; read there too.
+    struct Timing {
+        uint64_t slot_wait = 0;       // acquire_slot waiting for a free slot (GPU busy)
+        uint64_t target_acquire = 0;  // waiting for a swapchain image
+        uint64_t present = 0;         // submit + queue present call
+        uint64_t gpu = 0;             // GPU time of the latest finished frame (0 = unknown)
+    };
+    const Timing &timing() const { return timing_; }
+
     // Barrier the user must emit after writing the canvas from a shader inside
     // slot->cmd, so later transfers see the writes.
     static void canvas_write_barrier(VkCommandBuffer cmd);
@@ -140,6 +150,10 @@ private:
     int next_slot_ = 0;
     uint64_t serial_ = 0;
     std::mutex slot_mu_, queue_mu_;
+    // GPU timestamps: two per slot (start, end), when the queue supports them.
+    VkQueryPool timestamps_ = VK_NULL_HANDLE;
+    bool slot_timed_[kSlots] = {};
+    Timing timing_;
 };
 
 }  // namespace inkwire

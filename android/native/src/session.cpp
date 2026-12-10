@@ -202,6 +202,9 @@ void Session::drop_aux() {
     aux_writer_.reset();
 }
 
+// HELLO_DEVICE header flag (PROTOCOL.md §4): the user just opened the app.
+static constexpr uint16_t kHelloUserOpened = 1;
+
 bool Session::handshake(FdWriter &w) {
     std::vector<uint8_t> hello(sizeof(inkw_hello_device));
     inkw_hello_device h{};
@@ -229,7 +232,9 @@ bool Session::handshake(FdWriter &w) {
     put_string(hello, info_.app_version);
     put_string(hello, info_.wifi_addrs);  // v0.1 trailing field (§4.1)
     MV_LOGI("HELLO_DEVICE %ux%u codecs=0x%x input=0x%x", h.panel_width, h.panel_height, h.codecs, h.input_caps);
-    if (!w.send(INKW_HELLO_DEVICE, hello.data(), uint32_t(hello.size()))) return false;
+    if (!w.send_flags(INKW_HELLO_DEVICE, info_.user_opened ? kHelloUserOpened : 0, hello.data(),
+                      uint32_t(hello.size())))
+        return false;
     uint8_t pref[4] = {preset_.load(), 0, 0, 0};
     return w.send(INKW_PREFERENCES, pref, sizeof(pref));
 }
@@ -459,6 +464,9 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
 
     std::unique_lock<std::mutex> f(frame_mu_);
     Compositor::Slot *slot = stale ? nullptr : compositor_->acquire_slot();
+    const uint64_t slot_wait_ns = slot ? compositor_->timing().slot_wait : 0;
+    const uint64_t gpu_ns = slot ? compositor_->timing().gpu : 0;
+    const uint64_t body_start_us = now_us();
     std::vector<uint8_t> payload;
     uint32_t updates = 0;
     std::vector<uint32_t> rects;  // x,y,w,h for cell marking
@@ -534,6 +542,10 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
         }
         decode_ns += now_ns() - t0;
     }
+    // Time spent waiting for the frame's bytes (not decoding them).
+    const uint64_t body_us = now_us() - body_start_us;
+    const uint64_t data_wait_us = body_us > decode_ns / 1000 ? body_us - decode_ns / 1000 : 0;
+    uint64_t aux_wait_us = 0;
     if (updates != fb.num_updates)
         MV_LOGW("frame %u: expected %u updates, got %u", fb.frame_id, fb.num_updates, updates);
 
@@ -547,6 +559,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     if (fb.aux_updates) {
         uint64_t t0 = now_ns();
         StripeSet set = take_stripes(fb.frame_id, slot ? fb.aux_updates : 0, received_us + fb.aux_wait_us);
+        aux_wait_us = (now_ns() - t0) / 1000;
         win_.striped++;
         uint32_t got = 0;
         for (auto &u : set.ups) {
@@ -606,6 +619,18 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
 
     uint64_t present_us = present_ns ? present_ns / 1000 : now_us();
     win_.frames_presented++;
+    {
+        const Compositor::Timing &ct = compositor_->timing();
+        win_.slot_wait_sum += slot_wait_ns / 1000;
+        win_.data_wait_sum += data_wait_us;
+        win_.aux_wait_sum += aux_wait_us;
+        win_.acquire_sum += ct.target_acquire / 1000;
+        win_.present_sum += ct.present / 1000;
+        if (gpu_ns) {
+            win_.gpu_sum += gpu_ns / 1000;
+            win_.gpu_n++;
+        }
+    }
     uint32_t dec_us = uint32_t(decode_ns / 1000);
     win_.decode_sum += dec_us;
     if (dec_us > win_.decode_max) win_.decode_max = dec_us;
@@ -784,6 +809,13 @@ void Session::maybe_send_stats() {
         d.latency_max_ms = w.lat_max / 1000.f;
     }
     d.receive_to_present_ms = n ? float(w.local_sum) / n / 1000.f : 0;
+    auto per_frame = [&](uint64_t sum) { return n ? float(sum) / n / 1000.f : 0.f; };
+    d.slot_wait_ms = per_frame(w.slot_wait_sum);
+    d.data_wait_ms = per_frame(w.data_wait_sum);
+    d.aux_wait_ms = per_frame(w.aux_wait_sum);
+    d.acquire_ms = per_frame(w.acquire_sum);
+    d.present_ms = per_frame(w.present_sum);
+    d.gpu_ms = w.gpu_n ? float(w.gpu_sum) / w.gpu_n / 1000.f : -1.f;
     d.primary_rx_mbps = mbps(rx - w.rx0);
     d.aux_rx_mbps = mbps(aux_rx - w.aux_rx0);
     d.lossless_mbps = mbps(w.lossless_bytes);
@@ -831,6 +863,9 @@ std::string format_debug_stats(const DebugStats &s) {
         line("Latency capture to screen %.1f ms (max %.1f)", s.latency_mean_ms, s.latency_max_ms);
     line("Receive to screen %.1f ms, decode %.1f ms (max %.1f)", s.receive_to_present_ms, s.decode_mean_ms,
          s.decode_max_ms);
+    line("  waits: GPU slot %.1f, data %.1f, Wi-Fi part %.1f, screen image %.1f, present %.1f ms",
+         s.slot_wait_ms, s.data_wait_ms, s.aux_wait_ms, s.acquire_ms, s.present_ms);
+    if (s.gpu_ms >= 0) line("  GPU time per frame %.1f ms", s.gpu_ms);
     if (s.host_valid) {
         line("Round trip %.1f ms", s.rtt_ms);
         if (s.input_ms >= 0) line("Input to desktop %.1f ms", s.input_ms);
