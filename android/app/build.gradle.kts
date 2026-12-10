@@ -26,7 +26,23 @@ android {
         }
     }
 
+    // One debug key for every build (CI runners and local machines): with each
+    // machine's own ~/.android/debug.keystore, a newer debug APK wouldn't install
+    // over an older one ("package conflicts with existing package"). Debug only;
+    // this key is public and must never sign a release.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
