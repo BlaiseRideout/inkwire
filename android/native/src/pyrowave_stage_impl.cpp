@@ -113,6 +113,7 @@ public:
             MV_LOGW("PyroWave %ux%u: incomplete frame, decoding anyway", w, h);
 
         VkCommandBuffer cmd = slot->cmd;
+        comp.mark_pyrowave_begin(slot);
         VkImageLayout plane_layout = VK_IMAGE_LAYOUT_GENERAL;
         // Several PyroWave rects in one frame (bands, striped parts) can share a
         // decoder: its planes and PyroWave's own payload buffers are rewritten

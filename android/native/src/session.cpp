@@ -22,7 +22,7 @@
 
 using HostStatsWire = inkw_host_stats;
 using StatsWire = inkw_stats;
-static_assert(sizeof(HostStatsWire) == 56, "HOST_STATS layout");
+static_assert(sizeof(HostStatsWire) == 72, "HOST_STATS layout");
 static_assert(sizeof(StatsWire) == 36, "STATS layout");
 
 namespace inkwire {
@@ -466,6 +466,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     Compositor::Slot *slot = stale ? nullptr : compositor_->acquire_slot();
     const uint64_t slot_wait_ns = slot ? compositor_->timing().slot_wait : 0;
     const uint64_t gpu_ns = slot ? compositor_->timing().gpu : 0;
+    const uint64_t gpu_pw_ns = slot ? compositor_->timing().gpu_pyrowave : 0;
     const uint64_t body_start_us = now_us();
     std::vector<uint8_t> payload;
     uint32_t updates = 0;
@@ -629,6 +630,8 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
         if (gpu_ns) {
             win_.gpu_sum += gpu_ns / 1000;
             win_.gpu_n++;
+            win_.gpu_pw_sum += gpu_pw_ns / 1000;
+            win_.gpu_pw_n += gpu_pw_ns ? 1 : 0;
         }
     }
     uint32_t dec_us = uint32_t(decode_ns / 1000);
@@ -732,7 +735,7 @@ void Session::handle_stripe(const uint8_t *p, uint32_t len) {
 
 void Session::handle_host_stats(const uint8_t *p, uint32_t len) {
     if (len < 48) return;
-    HostStatsWire hs{};  // the last two fields are optional
+    HostStatsWire hs{};  // fields from compressed_frames on are optional
     std::memcpy(&hs, p, std::min<size_t>(len, sizeof(hs)));
     clock_offset_us_ = hs.clock_offset_us;
     have_offset_ = true;
@@ -750,6 +753,12 @@ void Session::handle_host_stats(const uint8_t *p, uint32_t len) {
     d.host_tx_aux_mbps = hs.aux_tx_kbps / 1000.f;
     d.host_compressed_fps = float(hs.compressed_frames);
     d.host_refresh_hz = hs.refresh_mhz / 1000.f;
+    if (len >= 72) {
+        d.host_encode_cpu_ms = hs.encode_cpu_us / 1000.f;
+        d.host_pan_ms = hs.pan_us / 1000.f;
+        d.host_lossless_ms = hs.lossless_us / 1000.f;
+        d.host_pyrowave_ms = hs.pyrowave_us / 1000.f;
+    }
 }
 
 DebugStats Session::debug_stats() const {
@@ -816,6 +825,8 @@ void Session::maybe_send_stats() {
     d.acquire_ms = per_frame(w.acquire_sum);
     d.present_ms = per_frame(w.present_sum);
     d.gpu_ms = w.gpu_n ? float(w.gpu_sum) / w.gpu_n / 1000.f : -1.f;
+    // Mean over the frames that had PyroWave work.
+    d.gpu_pyrowave_ms = w.gpu_pw_n ? float(w.gpu_pw_sum) / w.gpu_pw_n / 1000.f : -1.f;
     d.primary_rx_mbps = mbps(rx - w.rx0);
     d.aux_rx_mbps = mbps(aux_rx - w.aux_rx0);
     d.lossless_mbps = mbps(w.lossless_bytes);
@@ -859,13 +870,22 @@ std::string format_debug_stats(const DebugStats &s) {
     if (s.host_valid)
         line("Host streams at %.0f Hz: captured %.0f/s, skipped %.0f/s, compressed %.0f/s, encode %.1f ms",
              s.host_refresh_hz, s.host_capture_fps, s.host_skipped_fps, s.host_compressed_fps, s.encode_ms);
+    if (s.host_valid && s.host_encode_cpu_ms >= 0)
+        line("  host encoder %.1f ms (pan search %.1f, lossless %.1f, PyroWave %.1f), sending %.1f ms",
+             s.host_encode_cpu_ms, s.host_pan_ms, s.host_lossless_ms, s.host_pyrowave_ms,
+             s.encode_ms > s.host_encode_cpu_ms ? s.encode_ms - s.host_encode_cpu_ms : 0.f);
     if (s.latency_mean_ms >= 0)
         line("Latency capture to screen %.1f ms (max %.1f)", s.latency_mean_ms, s.latency_max_ms);
     line("Receive to screen %.1f ms, decode %.1f ms (max %.1f)", s.receive_to_present_ms, s.decode_mean_ms,
          s.decode_max_ms);
     line("  waits: GPU slot %.1f, data %.1f, Wi-Fi part %.1f, screen image %.1f, present %.1f ms",
          s.slot_wait_ms, s.data_wait_ms, s.aux_wait_ms, s.acquire_ms, s.present_ms);
-    if (s.gpu_ms >= 0) line("  GPU time per frame %.1f ms", s.gpu_ms);
+    if (s.gpu_ms >= 0) {
+        if (s.gpu_pyrowave_ms >= 0)
+            line("  GPU time per frame %.1f ms (PyroWave frames: %.1f ms decoding)", s.gpu_ms, s.gpu_pyrowave_ms);
+        else
+            line("  GPU time per frame %.1f ms", s.gpu_ms);
+    }
     if (s.host_valid) {
         line("Round trip %.1f ms", s.rtt_ms);
         if (s.input_ms >= 0) line("Input to desktop %.1f ms", s.input_ms);

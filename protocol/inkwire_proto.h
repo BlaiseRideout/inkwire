@@ -217,6 +217,12 @@ struct inkw_host_stats {
     uint32_t aux_tx_kbps;
     uint32_t compressed_frames;
     uint32_t refresh_mhz;
+    /* Mean per frame, µs (optional, added later): encoder CPU time, and the
+       parts of it spent on pan search, lossless compression and PyroWave. */
+    uint32_t encode_cpu_us;
+    uint32_t pan_us;
+    uint32_t lossless_us;
+    uint32_t pyrowave_us;
 };
 
 struct inkw_frame_begin {

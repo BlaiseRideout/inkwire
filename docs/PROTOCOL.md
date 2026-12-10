@@ -569,6 +569,10 @@ previous one. 56 bytes.
 | 44 | u32 | `aux_tx_kbps` |
 | 48 | u32 | `compressed_frames` — frames that used PyroWave |
 | 52 | u32 | `refresh_mhz` — rate the host is streaming at |
+| 56 | u32 | `encode_cpu_us` — mean encoder time per frame (the part of `encode_mean_us` before sending) |
+| 60 | u32 | `pan_us` — of which pan/scroll search |
+| 64 | u32 | `lossless_us` — of which lossless compression |
+| 68 | u32 | `pyrowave_us` — of which PyroWave encoding |
 
 `BYE` (both): `u32 reason`, then a string message. Reasons: 0 normal,
 1 user ended the session, 2 version mismatch, 3 error, 4 host suspending

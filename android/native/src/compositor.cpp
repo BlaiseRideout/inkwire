@@ -36,7 +36,7 @@ bool Compositor::init(VkContext *ctx, uint32_t width, uint32_t height) {
     if (ctx->props.limits.timestampComputeAndGraphics && ctx->props.limits.timestampPeriod > 0) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = kSlots * 2;
+        qi.queryCount = kSlots * kQueriesPerSlot;
         if (vkCreateQueryPool(ctx->device, &qi, nullptr, &timestamps_) != VK_SUCCESS) timestamps_ = VK_NULL_HANDLE;
     }
     if (!create_unpack_pipeline()) {
@@ -118,9 +118,10 @@ bool Compositor::begin_cmd(Slot &s) {
     if (vkBeginCommandBuffer(s.cmd, &bi) != VK_SUCCESS) return false;
     s.recording = true;
     if (timestamps_) {
-        const uint32_t q = uint32_t(&s - slots_) * 2;
-        vkCmdResetQueryPool(s.cmd, timestamps_, q, 2);
+        const uint32_t q = uint32_t(&s - slots_) * kQueriesPerSlot;
+        vkCmdResetQueryPool(s.cmd, timestamps_, q, kQueriesPerSlot);
         vkCmdWriteTimestamp(s.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, q);
+        slot_pw_[&s - slots_] = false;
     }
     // Make previous frames' canvas reads/writes (blit, copies, shader writes)
     // complete before this frame writes to the canvas.
@@ -256,12 +257,21 @@ Compositor::Slot *Compositor::acquire_slot() {
     vkWaitForFences(ctx_->device, 1, &s.fence, VK_TRUE, UINT64_MAX);
     timing_.slot_wait = now_ns() - w0;
     if (timestamps_ && slot_timed_[idx]) {
+        const double period = ctx_->props.limits.timestampPeriod;
         uint64_t ts[2] = {};
-        if (vkGetQueryPoolResults(ctx_->device, timestamps_, uint32_t(idx) * 2, 2, sizeof(ts), ts, sizeof(uint64_t),
+        const uint32_t q = uint32_t(idx) * kQueriesPerSlot;
+        if (vkGetQueryPoolResults(ctx_->device, timestamps_, q, 2, sizeof(ts), ts, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
             ts[1] >= ts[0])
-            timing_.gpu = uint64_t(double(ts[1] - ts[0]) * ctx_->props.limits.timestampPeriod);
+            timing_.gpu = uint64_t(double(ts[1] - ts[0]) * period);
+        timing_.gpu_pyrowave = 0;
+        if (slot_pw_timed_[idx] &&
+            vkGetQueryPoolResults(ctx_->device, timestamps_, q + 2, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+            ts[1] >= ts[0])
+            timing_.gpu_pyrowave = uint64_t(double(ts[1] - ts[0]) * period);
         slot_timed_[idx] = false;
+        slot_pw_timed_[idx] = false;
     }
     s.serial = ++serial_;
     s.used = 0;
@@ -343,6 +353,17 @@ void Compositor::record_copy(Slot *s, uint32_t sx, uint32_t sy, uint32_t w, uint
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
                          0, nullptr);
+}
+
+void Compositor::mark_pyrowave_begin(Slot *s) {
+    if (!timestamps_ || !s) return;
+    const int idx = int(s - slots_);
+    if (slot_pw_[idx]) return;
+    // TOP_OF_PIPE would start the clock before earlier work in this command
+    // buffer finished; BOTTOM_OF_PIPE marks when everything before it is done.
+    vkCmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_,
+                        uint32_t(idx) * kQueriesPerSlot + 2);
+    slot_pw_[idx] = true;
 }
 
 void Compositor::canvas_write_barrier(VkCommandBuffer cmd) {
@@ -449,6 +470,14 @@ void Compositor::record_present_blit(VkCommandBuffer cmd, const TargetImage &t) 
 bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns) {
     if (!s) return false;
     VkCommandBuffer cmd = s->cmd;
+    const int idx = int(s - slots_);
+    if (timestamps_ && slot_pw_[idx]) {
+        // After all of this frame's PyroWave work (tile uploads come next).
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_,
+                            uint32_t(idx) * kQueriesPerSlot + 3);
+        slot_pw_[idx] = false;
+        slot_pw_timed_[idx] = true;
+    }
     if (s->has_gpu_work && !s->uploads.empty()) canvas_write_barrier(cmd);  // PyroWave/COPY, then tiles
     record_uploads(*s);
     if (s->has_gpu_work || !s->uploads.empty()) canvas_write_barrier(cmd);  // canvas writes -> present reads
@@ -504,9 +533,9 @@ bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns) {
             record_present_damage(cmd, t, rects);
         image_frame_[t.index] = frame;
     }
-    const int idx = int(s - slots_);
     if (timestamps_) {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, uint32_t(idx) * 2 + 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_,
+                            uint32_t(idx) * kQueriesPerSlot + 1);
         slot_timed_[idx] = true;
     }
     vkEndCommandBuffer(cmd);
