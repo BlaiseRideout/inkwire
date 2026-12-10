@@ -109,6 +109,10 @@ struct Args {
     /// Don't show a tray icon (the process then exits when the session is ended).
     #[arg(long)]
     no_tray: bool,
+    /// Don't ask "Start a session?" on the desktop when the tablet app is
+    /// opened while no session runs (use "Start session" in the tray).
+    #[arg(long)]
+    no_prompt: bool,
     /// Exit after the first session instead of reconnecting.
     #[arg(long)]
     once: bool,
@@ -307,6 +311,12 @@ fn main() -> Result<()> {
     let upgrade_block = Arc::new(std::sync::Mutex::new(None::<Instant>));
     let mut waiting_logged = false;
     let mut restart_logged = false;
+    // While idle: the tablet's accessory, watched for the app being opened.
+    let mut idle_watch: Option<inkwire_host::idlewatch::IdleWatch> = None;
+    // A stream to use next (accepted from the prompt), or a HELLO_DEVICE the
+    // tablet already sent to replay on the next accessory link.
+    let mut ready_link: Option<transport::Link> = None;
+    let mut pending_hello: Option<Vec<u8>> = None;
     loop {
         if ctl.quit.load(Ordering::SeqCst) {
             break;
@@ -334,7 +344,18 @@ fn main() -> Result<()> {
             }
         }
         if ctl.idle.load(Ordering::SeqCst) {
-            if ctl.connect.swap(false, Ordering::SeqCst) {
+            if idle_watch.is_none() && !matches!(a.via, Via::Adb | Via::Tcp) && !a.no_prompt {
+                idle_watch = Some(inkwire_host::idlewatch::IdleWatch::start());
+            }
+            let accepted = idle_watch.as_ref().and_then(|w| w.accepted());
+            if accepted.is_some() || ctl.connect.swap(false, Ordering::SeqCst) {
+                if accepted.is_some() {
+                    info!("starting a session (accepted on the desktop)");
+                }
+                if let Some(w) = idle_watch.take() {
+                    pending_hello = w.stop();
+                }
+                ready_link = accepted;
                 ctl.idle.store(false, Ordering::SeqCst);
                 ctl.end.store(false, Ordering::SeqCst);
             } else {
@@ -383,22 +404,35 @@ fn main() -> Result<()> {
                 transport::connect_any_tcp(&targets)
             }
         };
-        let link = match a.via {
-            Via::Auto => {
-                let aoa = if inkwire_host::aoa::available(&paired) {
-                    inkwire_host::aoa::connect(&paired)
-                        .inspect_err(|e| warn_once(&format!("USB accessory: {e:#}")))
-                } else {
-                    Err(anyhow::anyhow!("no tablet in accessory mode"))
-                };
-                aoa.or_else(|_| transport::connect_adb(a.serial.as_deref(), a.port))
-                    .or_else(wifi_fallback)
+        let link = if let Some(l) = ready_link.take() {
+            Ok(l)
+        } else {
+            match a.via {
+                Via::Auto => {
+                    let aoa = if inkwire_host::aoa::available(&paired) {
+                        inkwire_host::aoa::connect(&paired)
+                            .inspect_err(|e| warn_once(&format!("USB accessory: {e:#}")))
+                    } else {
+                        Err(anyhow::anyhow!("no tablet in accessory mode"))
+                    };
+                    aoa.or_else(|_| transport::connect_adb(a.serial.as_deref(), a.port))
+                        .or_else(wifi_fallback)
+                }
+                Via::Aoa => inkwire_host::aoa::connect(&paired).or_else(wifi_fallback),
+                Via::Adb => {
+                    transport::connect_adb(a.serial.as_deref(), a.port).or_else(wifi_fallback)
+                }
+                Via::Tcp => transport::connect_any_tcp(&targets),
             }
-            Via::Aoa => inkwire_host::aoa::connect(&paired).or_else(wifi_fallback),
-            Via::Adb => transport::connect_adb(a.serial.as_deref(), a.port).or_else(wifi_fallback),
-            Via::Tcp => transport::connect_any_tcp(&targets),
         };
+        // The tablet sent HELLO_DEVICE to the idle watcher already: replay
+        // it on this attempt's accessory link (only this one: a later link
+        // may be a re-plugged tablet that sends a new one).
+        let hello = pending_hello.take();
         let link = match link {
+            Ok(l) if l.kind == "aoa" && hello.is_some() => {
+                inkwire_host::idlewatch::replay(l, hello.unwrap())
+            }
             Ok(l) => l,
             Err(e) => {
                 // Mid-switch with nothing to switch to: close the old stream

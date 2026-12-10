@@ -208,7 +208,8 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeS
 JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeRunSession(JNIEnv *env, jobject,
                                                                                           jlong h, jint fd,
                                                                                           jstring wifi_addrs,
-                                                                                          jstring link_name) {
+                                                                                          jstring link_name,
+                                                                                          jboolean user_opened) {
     App *a = from(h);
     JavaVM *vm = a->vm;
     jobject bridge = a->bridge;
@@ -224,6 +225,7 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
     const char *ln = env->GetStringUTFChars(link_name, nullptr);
     info.link_name = ln;
     env->ReleaseStringUTFChars(link_name, ln);
+    info.user_opened = user_opened;
 
     // A Wi-Fi connection while a session runs may be the host dialling us for
     // that session's aux link (PROTOCOL.md §8 step 2b: its firewall dropped

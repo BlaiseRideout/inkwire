@@ -65,6 +65,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var connections: Connections
     private lateinit var info: DeviceProbe.Info
     private var ui = Ui.WAITING
+    private var startedOnce = false
     private var reportedPanelMhz = 0
     /** Host's step-down mode "panel": the panel may follow SET_REFRESH down, if seamless. */
     private var panelFollowsHost = false
@@ -117,6 +118,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         hideSystemBars()
 
         connections = Connections(this, bridge, ::onStatus)
+        connections.markUserOpened()
         discovery = HostDiscovery(this, ::onHosts)
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, handler)
         for (uri in DeviceProbe.REFRESH_SETTINGS) contentResolver.registerContentObserver(uri, false, refreshSettingObserver)
@@ -402,6 +404,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onStart() {
         super.onStart()
+        // Back in front with no session: let an idle computer offer to start one.
+        if (startedOnce && (ui == Ui.WAITING || ui == Ui.ENDED)) connections.userOpenedApp()
+        startedOnce = true
         sendDeviceEvent(Proto.DEV_FOREGROUND)
         discovery.start()
         handleAccessoryIntent(intent)

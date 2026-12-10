@@ -36,6 +36,9 @@ waits quietly in the tray until the tablet connects.
 
 ## Build
 
+Needs GTK 4 development files (`libgtk-4-dev` on Debian/Ubuntu, `gtk4` on Arch)
+for the "Start a session?" window.
+
 ```sh
 cargo build --release
 ```
@@ -184,6 +187,10 @@ the cap, for comparison.
   tablet (BYE 4), and reconnects after resume.
 - **Ending on purpose** (tray, the tablet's end gesture, or Ctrl+C) removes the
   monitor right away.
+- **Starting again.** After a session was ended, *Start session* in the tray
+  starts the next one. Opening the Inkwire app on a tablet that is plugged in
+  (in accessory mode) also shows a small "Start a session?" window on the
+  desktop; *Connect* starts it. `--no-prompt` turns that window off.
 
 ## Refresh, quality and stats
 
