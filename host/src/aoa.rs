@@ -279,22 +279,43 @@ impl Read for StopRead {
     }
 }
 
+/// How long a USB write may make no progress before the link counts as dead
+/// (the same limit as the heartbeat's silence timeout).
+const WRITE_STALL: Duration = Duration::from_millis(crate::proto::LINK_TIMEOUT_MS);
+
 struct StopWrite {
     inner: nusb::io::EndpointWrite<Bulk>,
     stop: Arc<AtomicBool>,
 }
 
 impl StopWrite {
+    /// Retry `f` across nusb's short timeouts. Gives up once the tablet has
+    /// taken nothing for `WRITE_STALL`: when the app is closed or killed the
+    /// accessory stays attached but nobody reads, so a write would otherwise
+    /// wait forever, holding the writer lock, and neither the heartbeat nor
+    /// "End session" could get past it.
     fn retry<T>(
         &mut self,
         mut f: impl FnMut(&mut nusb::io::EndpointWrite<Bulk>) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
+        let start = Instant::now();
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return Err(std::io::ErrorKind::BrokenPipe.into());
             }
             match f(&mut self.inner) {
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    if start.elapsed() >= WRITE_STALL {
+                        self.stop.store(true, Ordering::SeqCst);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "the tablet read nothing over USB for {} ms",
+                                WRITE_STALL.as_millis()
+                            ),
+                        ));
+                    }
+                }
                 r => return r,
             }
         }

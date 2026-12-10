@@ -1749,7 +1749,10 @@ fn write_frame(
         .u32(split.aux_updates)
         .u32(split.aux_wait_us);
     for r in &split.rects {
-        b.u16(r.x as u16).u16(r.y as u16).u16(r.w as u16).u16(r.h as u16);
+        b.u16(r.x as u16)
+            .u16(r.y as u16)
+            .u16(r.w as u16)
+            .u16(r.h as u16);
     }
     proto::write_msg(
         &mut *w,
