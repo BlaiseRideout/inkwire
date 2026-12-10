@@ -613,7 +613,8 @@ pub fn run(
     // Striped frames (§8.3): when to stripe, and the Wi-Fi areas of frames
     // not yet acknowledged (re-sent if they miss the deadline or Wi-Fi drops).
     let mut stripe_ctl = crate::stripe::Ctl::default();
-    let mut striped: VecDeque<(u32, Vec<Rect>)> = VecDeque::new();
+    // Third: where later COPYs moved those areas (see `follow_copy`).
+    let mut striped: VecDeque<(u32, Vec<Rect>, Vec<Rect>)> = VecDeque::new();
     // Striped frames whose late parts the tablet may still show (§8.3).
     let mut late_wait: VecDeque<LateWait> = VecDeque::new();
     // Refinement stays off Wi-Fi until then: late parts were overdue.
@@ -692,7 +693,11 @@ pub fn run(
         if let Some(mut ax) = aux.take_if(|ax| !ax.alive()) {
             let mut lost = ax.lost_areas();
             // Striped parts of frames not yet acknowledged may not have arrived.
-            lost.extend(striped.drain(..).flat_map(|(_, r)| r));
+            lost.extend(
+                striped
+                    .drain(..)
+                    .flat_map(|(_, r, m)| r.into_iter().chain(m)),
+            );
             lost.extend(late_wait.drain(..).flat_map(|w| w.rects));
             stripe_ctl.reset_link();
             for r in &lost {
@@ -750,9 +755,18 @@ pub fn run(
             // before a promotion). Its areas were re-sent when it went, and
             // its missing parts say nothing about how late Wi-Fi is: counting
             // them paused striping and doubled the next backoff.
-            let Some((_, rects)) = striped.pop_front_if(|f| f.0 == fid) else {
+            let Some((_, rects, moved)) = striped.pop_front_if(|f| f.0 == fid) else {
                 continue;
             };
+            if missing > 0 {
+                // A later COPY may have moved this frame's area before its
+                // missing part arrived, carrying the old pixels along: the
+                // moved copies are wrong whether or not the late part is
+                // shown at its own place.
+                for r in &moved {
+                    d.enc.mark_unconfirmed(r);
+                }
+            }
             if missing > 0 && reports {
                 // The tablet may still show the late parts (§8.3): wait
                 // for its STRIPE_LATE reports before re-sending.
@@ -1135,6 +1149,11 @@ pub fn run(
             acc.skipped += 1;
             continue;
         }
+        if let Some(&Update::Copy { src, dx, dy }) =
+            updates.iter().find(|u| matches!(u, Update::Copy { .. }))
+        {
+            follow_copy(&mut striped, &late_wait, &mut d.enc, src, dx, dy);
+        }
         frame_id = frame_id.wrapping_add(1);
         last_frame = Instant::now();
         unacked.push_back((frame_id, updates.iter().map(update_rect).collect()));
@@ -1176,7 +1195,7 @@ pub fn run(
                         aux_wait_us: (interval_us / 2.0) as u32,
                         rects: rects.clone(),
                     };
-                    striped.push_back((frame_id, rects));
+                    striped.push_back((frame_id, rects, vec![]));
                     if striped.len() > 64 {
                         striped.pop_front();
                     }
@@ -2010,6 +2029,70 @@ const LATE_WAIT: Duration = Duration::from_millis(100);
 /// After late parts were overdue, refinement goes over USB for this long.
 const LATE_USB_REFINE: Duration = Duration::from_millis(500);
 
+/// The parts of `rects` inside `src`, moved by (`dx`, `dy`).
+fn shifted_within(rects: &[Rect], src: Rect, dx: i32, dy: i32) -> Vec<Rect> {
+    rects
+        .iter()
+        .filter_map(|r| {
+            let x0 = r.x.max(src.x);
+            let y0 = r.y.max(src.y);
+            let x1 = (r.x + r.w).min(src.x + src.w);
+            let y1 = (r.y + r.h).min(src.y + src.h);
+            (x1 > x0 && y1 > y0).then(|| Rect {
+                x: (x0 as i32 + dx) as u32,
+                y: (y0 as i32 + dy) as u32,
+                w: x1 - x0,
+                h: y1 - y0,
+            })
+        })
+        .collect()
+}
+
+/// Most moved areas a striped frame keeps; past that, one box around them.
+const MAX_MOVED: usize = 32;
+
+/// A COPY moves the tablet's pixels, including any area whose striped part
+/// hasn't arrived yet (then the old pixels move, and the late part or the
+/// re-send only fixes the original place). Track where each such area went:
+/// for frames not yet acknowledged, re-sent if they turn out to have missed
+/// the deadline; for frames known to have missed it, marked at once.
+fn follow_copy(
+    striped: &mut VecDeque<(u32, Vec<Rect>, Vec<Rect>)>,
+    late_wait: &VecDeque<LateWait>,
+    enc: &mut Encoder,
+    src: Rect,
+    dx: i32,
+    dy: i32,
+) {
+    for (_, rects, moved) in striped.iter_mut() {
+        let mut m = shifted_within(rects, src, dx, dy);
+        m.extend(shifted_within(moved, src, dx, dy));
+        moved.extend(m);
+        if moved.len() > MAX_MOVED {
+            // Too many pieces: keep one box around them all.
+            let (x0, y0) = (
+                moved.iter().map(|r| r.x).min().unwrap(),
+                moved.iter().map(|r| r.y).min().unwrap(),
+            );
+            let (x1, y1) = (
+                moved.iter().map(|r| r.x + r.w).max().unwrap(),
+                moved.iter().map(|r| r.y + r.h).max().unwrap(),
+            );
+            *moved = vec![Rect {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            }];
+        }
+    }
+    for w in late_wait {
+        for r in shifted_within(&w.rects, src, dx, dy) {
+            enc.mark_unconfirmed(&r);
+        }
+    }
+}
+
 /// A striped frame that missed its deadline, whose late parts the tablet
 /// may still show.
 struct LateWait {
@@ -2680,6 +2763,19 @@ mod tests {
         assert!(accept(&c, 5_000));
         c.add(700, 0);
         assert_eq!(c.best(), Some((700, 0)));
+    }
+
+    #[test]
+    fn copy_moves_pending_stripe_areas() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        // Area 100..200 x 0..50; the copy takes 150..400 x 0..100 and moves it left by 120.
+        let got = shifted_within(
+            &[r(100, 0, 100, 50), r(500, 0, 10, 10)],
+            r(150, 0, 250, 100),
+            -120,
+            0,
+        );
+        assert_eq!(got, vec![r(30, 0, 50, 50)]);
     }
 
     #[test]
