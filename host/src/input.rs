@@ -36,7 +36,6 @@ const DISTANCE_MAX: i32 = 1024;
 const MAX_SLOTS: i32 = 16;
 const BTN_STYLUS3: KeyCode = KeyCode(0x149);
 const MT_TOOL_FINGER: i32 = 0;
-const MT_TOOL_PALM: i32 = 2;
 
 pub struct Geometry {
     pub width: u32,
@@ -333,12 +332,10 @@ impl Injector {
                     }
                     first.get_or_insert((x, y));
                 }
-                proto::TOUCH_CANCELLED => {
-                    // libinput turns MT_TOOL_PALM into a touch cancel, so no click happens.
-                    evs.push(ev_abs(Abs::ABS_MT_TOOL_TYPE, MT_TOOL_PALM));
-                    evs.push(ev_abs(Abs::ABS_MT_TRACKING_ID, -1));
-                    self.slots.remove(&c.id);
-                }
+                // Cancelled is lifted like any other touch. MT_TOOL_PALM would
+                // make libinput send a touch cancel instead of an up, but
+                // compositors don't all end the touch on that (Hyprland kept
+                // it, so the next one-finger touch was a multi-finger one).
                 _ => {
                     evs.push(ev_abs(Abs::ABS_MT_TRACKING_ID, -1));
                     self.slots.remove(&c.id);

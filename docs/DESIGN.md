@@ -80,7 +80,8 @@ left out until Wi-Fi jitter on the real tablet has been measured.
 Pen buttons are passed through as real press/release events (`BTN_STYLUS`,
 `BTN_STYLUS2`, `BTN_STYLUS3`), so "hold button to erase" bindings in Clip
 Studio Paint or Krita work. Palm-rejected touches arrive cancelled and are
-injected as `MT_TOOL_PALM`, which libinput turns into a touch cancel.
+injected as a plain lift: `MT_TOOL_PALM` (a libinput touch cancel) left the
+touch down in Hyprland, so later one-finger touches became multi-finger ones.
 
 ## Android app — `android/`
 
