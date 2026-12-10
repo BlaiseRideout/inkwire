@@ -621,8 +621,9 @@ proximity, so fingers keep working between strokes and a palm left on the
 screen after the pen lifts stays rejected. A contact judged a palm before it
 was ever sent is simply not sent (or sent only with `state = 2`, which the
 host ignores for an id it hasn't seen). A contact judged a palm after it was
-sent as down is sent once with `state = 2`; the host lifts it as a palm
-(`MT_TOOL_PALM`, so no click or gesture) and ignores that id until it is
+sent as down is sent once with `state = 2`; the host lifts it
+(a plain lift: some compositors don't end a touch on a libinput touch cancel)
+and ignores that id until it is
 reused by a new down.
 
 Separately, the host turns touch off while the pen is **touching** the

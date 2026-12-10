@@ -1,11 +1,16 @@
 package io.github.blaiserideout.inkwire
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.IOException
@@ -125,6 +130,8 @@ class Connections(
     /** Shuts everything down (app exiting). */
     fun shutdown() {
         stopListener()
+        permissionReceiver?.let { try { context.unregisterReceiver(it) } catch (_: Exception) {} }
+        permissionReceiver = null
         bridge.stopSessions()
         val threads = synchronized(sessionThreads) { sessionThreads.toList() }
         threads.forEach { it.join(2000) }
@@ -180,9 +187,10 @@ class Connections(
             it.manufacturer == Proto.AOA_MANUFACTURER && it.model == Proto.AOA_MODEL
         } ?: return
         if (!usb.hasPermission(acc)) {
-            // Granted automatically when we were launched by the accessory intent filter;
-            // otherwise the user re-plugs and accepts the dialog.
-            onStatus("USB accessory found; reconnect the cable and allow Inkwire")
+            // Granted automatically when Android launched us for the accessory. Not when
+            // the tablet was already in accessory mode as we started (e.g. the app was
+            // reinstalled mid-session): ask, instead of making the user replug.
+            requestPermission(usb, acc)
             return
         }
         if (!accessoryOpen.compareAndSet(false, true)) return
@@ -201,6 +209,47 @@ class Connections(
                 main.removeCallbacks(reopenAccessory)
                 main.postDelayed(reopenAccessory, reopenDelayMs)
             }
+        }
+    }
+
+    private var permissionReceiver: BroadcastReceiver? = null
+
+    /** Shows Android's "allow Inkwire to access this USB accessory" dialog, once at a time. */
+    private fun requestPermission(usb: UsbManager, acc: UsbAccessory) {
+        if (permissionReceiver != null) return
+        onStatus("USB accessory found; allow Inkwire to use it")
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                try { context.unregisterReceiver(this) } catch (_: Exception) {}
+                permissionReceiver = null
+                if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                    if (listening) checkAccessories()
+                } else {
+                    onStatus("USB access not allowed; reconnect the cable to ask again")
+                }
+            }
+        }
+        val filter = IntentFilter(ACTION_USB_PERMISSION)
+        if (Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(r, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            context.registerReceiver(r, filter)
+        }
+        permissionReceiver = r
+        // Mutable: UsbManager adds EXTRA_PERMISSION_GRANTED. Explicit (package set), as
+        // Android 14 requires for a mutable PendingIntent.
+        val pi = PendingIntent.getBroadcast(
+            context, 0, Intent(ACTION_USB_PERMISSION).setPackage(context.packageName),
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        try {
+            usb.requestPermission(acc, pi)
+        } catch (e: Exception) {
+            Log.w(TAG, "USB permission request", e)
+            try { context.unregisterReceiver(r) } catch (_: Exception) {}
+            permissionReceiver = null
+            onStatus("USB accessory found; reconnect the cable and allow Inkwire")
         }
     }
 
@@ -264,5 +313,6 @@ class Connections(
         private const val TAG = "inkwire"
         private const val ACCESSORY_REOPEN_MIN_MS = 300L
         private const val ACCESSORY_REOPEN_MAX_MS = 10_000L
+        private const val ACTION_USB_PERMISSION = "io.github.blaiserideout.inkwire.USB_PERMISSION"
     }
 }
