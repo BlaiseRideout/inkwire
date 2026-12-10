@@ -191,6 +191,14 @@ ends, the device opens the accessory again right away and waits (without an idle
 timeout until `HELLO_HOST`) with its `HELLO_DEVICE` queued, so the host can start
 the next session whenever it likes.
 
+Header flag bit 0 on `HELLO_DEVICE` (`USER_OPENED`): the user just opened the
+app (started it, or brought it to the front while no session ran), as opposed
+to the automatic reopen after a session. A host with no session running (ended
+on purpose) may keep the accessory open, read `HELLO_DEVICE`s, and on this
+flag ask the desktop user whether to start a session; if yes it continues on
+that stream with `HELLO_HOST`. A `HELLO_DEVICE` without the flag is kept for
+when the user starts a session, since the device doesn't repeat it.
+
 ### 4.1 `HELLO_DEVICE` (D→H)
 
 | Off | Type | Field |

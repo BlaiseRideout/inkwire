@@ -160,6 +160,10 @@ pub fn write_msg<W: Write + ?Sized>(w: &mut W, ty: u16, flags: u16, payload: &[u
 
 // ---------------------------------------------------------------- reader
 
+/// `HELLO_DEVICE` header flag: the user just opened the app (§4), so the host
+/// may offer to start a session even while it is idle.
+pub const HELLO_USER_OPENED: u16 = 1;
+
 pub struct RawMsg {
     pub ty: u16,
     pub flags: u16,

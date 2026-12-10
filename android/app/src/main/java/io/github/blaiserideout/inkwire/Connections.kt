@@ -173,6 +173,28 @@ class Connections(
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     private var reopenDelayMs = ACCESSORY_REOPEN_MIN_MS
     private val reopenAccessory = Runnable { if (listening) checkAccessories() }
+    /** The next accessory stream says the user just opened the app (HELLO_DEVICE flag). */
+    @Volatile private var userOpened = false
+    @Volatile private var restartAccessory = false
+
+    /** The app is starting: its first accessory stream tells the host the user opened it. */
+    fun markUserOpened() { userOpened = true }
+
+    /**
+     * The user brought the app to the front while no session runs. The computer may be idle
+     * (session ended on purpose); a new HELLO_DEVICE flagged "user opened" lets it ask
+     * whether to start one. The waiting accessory stream already sent its HELLO_DEVICE, so
+     * it is restarted. Main thread; only while no session is running.
+     */
+    fun userOpenedApp() {
+        userOpened = true
+        if (accessoryOpen.get()) {
+            restartAccessory = true
+            bridge.stopSessions()
+        } else {
+            checkAccessories()
+        }
+    }
 
     /**
      * Called on start, when Android delivers USB_ACCESSORY_ATTACHED (replug), and after an
@@ -200,12 +222,16 @@ class Connections(
             return
         }
         val started = android.os.SystemClock.uptimeMillis()
-        runSession(pfd, "USB (accessory)") {
+        val opened = userOpened
+        userOpened = false
+        runSession(pfd, "USB (accessory)", opened) {
             accessoryOpen.set(false)
             // A session that ended at once (error) backs off; a real one reopens right away.
             val quick = android.os.SystemClock.uptimeMillis() - started < 2000
+            val restart = restartAccessory
+            restartAccessory = false
             main.post {
-                reopenDelayMs = if (quick) (reopenDelayMs * 2).coerceAtMost(ACCESSORY_REOPEN_MAX_MS) else ACCESSORY_REOPEN_MIN_MS
+                reopenDelayMs = if (quick && !restart) (reopenDelayMs * 2).coerceAtMost(ACCESSORY_REOPEN_MAX_MS) else ACCESSORY_REOPEN_MIN_MS
                 main.removeCallbacks(reopenAccessory)
                 main.postDelayed(reopenAccessory, reopenDelayMs)
             }
@@ -253,11 +279,11 @@ class Connections(
         }
     }
 
-    private fun runSession(pfd: ParcelFileDescriptor, kind: String, cleanup: () -> Unit) {
+    private fun runSession(pfd: ParcelFileDescriptor, kind: String, userOpened: Boolean = false, cleanup: () -> Unit) {
         val t = Thread({
             Log.i(TAG, "session start: $kind")
             try {
-                bridge.runSession(pfd.fd, wifiAddresses(), kind)
+                bridge.runSession(pfd.fd, wifiAddresses(), kind, userOpened)
             } finally {
                 try { pfd.close() } catch (_: IOException) {}
                 cleanup()

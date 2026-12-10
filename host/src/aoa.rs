@@ -94,6 +94,14 @@ pub fn available(paired: &[String]) -> bool {
     })
 }
 
+/// Open a device that is already in accessory mode (never switches one).
+pub fn open_existing() -> Option<Result<Link>> {
+    list()
+        .into_iter()
+        .find(|d| is_accessory(d.vendor_id(), d.product_id()))
+        .map(|d| open_accessory(&d))
+}
+
 /// Connect over AOA: use a device already in accessory mode, else switch a
 /// paired one (by USB serial) and wait for it to come back.
 pub fn connect(paired: &[String]) -> Result<Link> {
