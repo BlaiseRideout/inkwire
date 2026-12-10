@@ -10,6 +10,13 @@
 #include "thread_id.hpp"  // granite/util
 #include "ycbcr_to_rgb.spv.h"
 
+// Inkwire's additions to PyroWave's C API (src/third_party/pyrowave_c_inkwire.cpp).
+extern "C" {
+void inkwire_pyrowave_device_init_frame_contexts(pyrowave_device device, unsigned count);
+void inkwire_pyrowave_device_next_frame(pyrowave_device device);
+pyrowave_result inkwire_pyrowave_decoder_record(pyrowave_decoder decoder, const pyrowave_gpu_buffers *buffers);
+}
+
 namespace inkwire {
 namespace {
 
@@ -54,6 +61,10 @@ public:
             return false;
         }
         pyrowave_device_set_queue_type(dev_, VK_QUEUE_GRAPHICS_BIT);
+        // One Granite frame context per compositor slot: staging memory and
+        // descriptor sets of a slot's decodes are recycled only once the slot
+        // comes round again, after its fence was waited (see decode()).
+        inkwire_pyrowave_device_init_frame_contexts(dev_, Compositor::kSlots);
         fragment_path_ = pyrowave_decoder_device_prefers_fragment_path(dev_);
         MV_LOGI("PyroWave ready (%s path)", fragment_path_ ? "fragment" : "compute");
         return create_pipeline();
@@ -80,6 +91,12 @@ public:
         Util::register_thread_index(0);
         DecoderEntry *e = get_decoder(w, h, chroma, comp);
         if (!e) return false;
+        if (slot->serial != last_serial_) {
+            // First decode in a newly acquired slot: its previous submission
+            // finished, so the frame context it used can be recycled.
+            inkwire_pyrowave_device_next_frame(dev_);
+            last_serial_ = slot->serial;
+        }
 
         // Feed packets: num_packets x {u32 size, bytes}.
         size_t off = 0;
@@ -97,6 +114,17 @@ public:
 
         VkCommandBuffer cmd = slot->cmd;
         VkImageLayout plane_layout = VK_IMAGE_LAYOUT_GENERAL;
+        // Several PyroWave rects in one frame (bands, striped parts) can share a
+        // decoder: its planes and PyroWave's own payload buffers are rewritten
+        // while the previous rect's conversion may still read them. Order every
+        // decode after all earlier work (this command buffer and earlier frames).
+        {
+            VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            all.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+            all.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &all,
+                                 0, nullptr, 0, nullptr);
+        }
         if (!e->initialized) {
             VkImageMemoryBarrier b[3];
             for (int i = 0; i < 3; i++) {
@@ -126,7 +154,7 @@ public:
             v.layout = plane_layout;
         }
         pyrowave_device_set_command_buffer(dev_, cmd);
-        pyrowave_result r = pyrowave_decoder_decode_gpu_buffer(e->dec, nullptr, nullptr, &bufs);
+        pyrowave_result r = inkwire_pyrowave_decoder_record(e->dec, &bufs);
         pyrowave_device_set_command_buffer(dev_, VK_NULL_HANDLE);
         if (r != PYROWAVE_SUCCESS) return false;
 
@@ -283,6 +311,7 @@ private:
     VkContext *ctx_ = nullptr;
     pyrowave_device dev_ = nullptr;
     bool fragment_path_ = false;
+    uint64_t last_serial_ = 0;  // slot serial of the last decode
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;

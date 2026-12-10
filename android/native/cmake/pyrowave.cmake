@@ -2,9 +2,10 @@
 set(PYROWAVE_DIR "${INKWIRE_THIRD_PARTY}/pyrowave")
 add_subdirectory("${PYROWAVE_DIR}" "${CMAKE_BINARY_DIR}/pyrowave" EXCLUDE_FROM_ALL)
 # The C API (pyrowave.h) lives outside the static lib in upstream's
-# top-level-only target, so build it here.
+# top-level-only target, so build it here, wrapped with Inkwire's entry points
+# for recording decodes into our own command buffers (see the wrapper).
 add_library(inkwire_pyrowave_c STATIC
-  "${PYROWAVE_DIR}/pyrowave_c.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/../src/third_party/pyrowave_c_inkwire.cpp"
   "${GRANITE_DIR}/video/scaler.cpp")
 target_include_directories(inkwire_pyrowave_c
   PUBLIC "${PYROWAVE_DIR}" "${GRANITE_DIR}/util"

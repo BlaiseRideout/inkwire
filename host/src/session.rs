@@ -372,15 +372,38 @@ pub fn run(
     let mut writer: Writer = Arc::new(Mutex::new(BufWriter::with_capacity(1 << 20, writer)));
 
     // ---- handshake (bounded by the link timeout)
+    // Anything before HELLO_DEVICE is left over from a stream the tablet still
+    // thinks is running (USB accessory mode has no hang-up: a host that quit
+    // or restarted looks the same to the tablet). Tell it once to start over
+    // (BYE "replaced": it ends that stream quietly and says HELLO again) and
+    // skip what was already in flight.
     let m = with_deadline(
         &shutdown,
-        Duration::from_millis(proto::LINK_TIMEOUT_MS * 2),
-        || proto::read_msg(&mut reader),
+        Duration::from_millis(proto::LINK_TIMEOUT_MS * 4),
+        || {
+            let mut told = false;
+            loop {
+                let m = proto::read_msg(&mut reader)?;
+                if m.ty == msg::HELLO_DEVICE {
+                    return Ok(m);
+                }
+                if !told {
+                    info!(
+                        "the tablet is still on an earlier stream (got 0x{:04x}); asking it to start over",
+                        m.ty
+                    );
+                    let _ = send(
+                        &writer,
+                        msg::BYE,
+                        0,
+                        &proto::encode_bye(proto::bye::REPLACED, "the computer reconnected"),
+                    );
+                    told = true;
+                }
+            }
+        },
     )
     .context("waiting for HELLO_DEVICE")?;
-    if m.ty != msg::HELLO_DEVICE {
-        bail!("expected HELLO_DEVICE, got 0x{:04x}", m.ty);
-    }
     let dev = HelloDevice::decode(&m.payload)?;
     info!(
         "device: {} ({}) panel {}x{} refresh {:?} codecs {:#x} input {:#x} wifi {:?}",

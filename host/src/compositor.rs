@@ -41,6 +41,38 @@ pub struct OutputSpec {
     pub position: Option<(i32, i32)>,
 }
 
+/// A monitor's area in the compositor's layout (logical pixels).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Default spot for the tablet's monitor: centred under the widest monitor
+/// (the main one on most desks, e.g. an ultrawide), touching whatever is
+/// directly above it. Hyprland's "auto-center-down" puts it under the whole
+/// layout instead, so a taller monitor elsewhere (a portrait one) leaves a gap
+/// under the main monitor that the cursor can't cross.
+pub fn below_main(monitors: &[LayoutRect], w: i32) -> (i32, i32) {
+    let Some(main) = monitors
+        .iter()
+        .max_by_key(|m| (m.w, m.h, std::cmp::Reverse(m.x)))
+    else {
+        return (0, 0);
+    };
+    let x = main.x + (main.w - w) / 2;
+    // Flush with the lowest monitor above the tablet's span, so it overlaps none.
+    let y = monitors
+        .iter()
+        .filter(|m| m.x < x + w && x < m.x + m.w)
+        .map(|m| m.y + m.h)
+        .max()
+        .unwrap_or(main.y + main.h);
+    (x, y)
+}
+
 pub struct VirtualOutput {
     pub name: String,
     kind: Kind,
@@ -563,6 +595,33 @@ mod hypr {
         }
     }
 
+    /// `below_main` over the other enabled monitors.
+    fn default_position(name: &str, spec: &OutputSpec) -> Option<(i32, i32)> {
+        let rects: Vec<LayoutRect> = monitors()
+            .ok()?
+            .iter()
+            .filter(|m| m["name"] != name && m["disabled"] != true)
+            .filter_map(|m| {
+                let scale = m["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+                let (mut w, mut h) = (m["width"].as_f64()?, m["height"].as_f64()?);
+                if m["transform"].as_i64().unwrap_or(0) % 2 == 1 {
+                    std::mem::swap(&mut w, &mut h);
+                }
+                Some(LayoutRect {
+                    x: m["x"].as_i64()? as i32,
+                    y: m["y"].as_i64()? as i32,
+                    w: (w / scale).round() as i32,
+                    h: (h / scale).round() as i32,
+                })
+            })
+            .collect();
+        if rects.is_empty() {
+            return None;
+        }
+        let w = (spec.width as f64 / spec.scale).round() as i32;
+        Some(below_main(&rects, w))
+    }
+
     pub fn monitors() -> Result<Vec<serde_json::Value>> {
         let v: serde_json::Value = serde_json::from_str(&request("j/monitors all")?)?;
         Ok(v.as_array().cloned().unwrap_or_default())
@@ -582,7 +641,10 @@ mod hypr {
                 }
             }
         };
-        let user_pos = spec.position.map(|(x, y)| format!("{x}x{y}"));
+        let user_pos = spec
+            .position
+            .or_else(|| default_position(&name, spec))
+            .map(|(x, y)| format!("{x}x{y}"));
         let pos = user_pos.clone().unwrap_or_else(|| "auto-right".into());
         let hz = spec.refresh_mhz as f64 / 1000.0;
         let rule = format!(
@@ -624,5 +686,36 @@ mod hypr {
             return Err(e);
         }
         Ok((name, created))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(x: i32, y: i32, w: i32, h: i32) -> LayoutRect {
+        LayoutRect { x, y, w, h }
+    }
+
+    #[test]
+    fn tablet_goes_flush_under_the_ultrawide_not_under_the_portrait_monitor() {
+        // Portrait 1080x1920 on the left, 5120x1440 ultrawide beside it.
+        let mons = [r(0, 0, 1080, 1920), r(1080, 240, 5120, 1440)];
+        let (x, y) = below_main(&mons, 2200);
+        assert_eq!(x, 1080 + (5120 - 2200) / 2);
+        assert_eq!(y, 240 + 1440); // touching the ultrawide's bottom edge
+    }
+
+    #[test]
+    fn tablet_never_overlaps_a_monitor_above_it() {
+        // A portrait monitor reaching under the main one's left end.
+        let mons = [r(0, 0, 2560, 1440), r(-500, 0, 1080, 1920)];
+        let (x, y) = below_main(&mons, 2200);
+        assert_eq!((x, y), (180, 1920));
+    }
+
+    #[test]
+    fn no_monitors() {
+        assert_eq!(below_main(&[], 100), (0, 0));
     }
 }

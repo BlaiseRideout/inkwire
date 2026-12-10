@@ -40,7 +40,7 @@ import java.nio.ByteOrder
  *  - Replug / better link: the host opens a new stream; it takes over without a waiting screen.
  *  - Tablet sleeps: DEVICE_EVENT 1 (2 on wake); the stream stays open if Android allows.
  *  - Ending on purpose: Back or a four-finger hold opens the menu; "Hold to end session"
- *    must be held for 1.5 s, then BYE reason 1 is sent.
+ *    must be held through a 3 s countdown, then BYE reason 1 is sent.
  */
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private enum class Ui { WAITING, CONNECTED, MENU, RECONNECTING, ENDED, HOST_ASLEEP }
@@ -56,6 +56,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var hostList: LinearLayout
     private lateinit var discovery: HostDiscovery
     private lateinit var statsText: TextView
+    private lateinit var rawTouch: RawTouch
+    private lateinit var rawStatus: TextView
+    private val rawAxes = HashMap<Int, EvdevInfo.TouchAxes>()
     private var applyingHostPreset = false
     private lateinit var bridge: NativeBridge
     private lateinit var input: InputCapture
@@ -88,6 +91,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         )
         input = InputCapture(bridge)
         input.palm.enabled = prefs.getBoolean(KEY_PALM, true)
+        rawTouch = RawTouch(this, { i, a -> rawAxes[i] = a }, ::onRawFrame, ::onRawState)
         input.pxPerMm = resources.displayMetrics.xdpi / 25.4f
         input.onFourFingerHold = { runOnUiThread { if (ui == Ui.CONNECTED) setUi(Ui.MENU) } }
         bridge.setLowLatency(prefs.getBoolean(KEY_LOW_LATENCY, true))
@@ -119,6 +123,58 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         setUi(Ui.WAITING, if (bridge.ok) null else "Vulkan is not available on this device")
         listen()
         showHosts(discovery.current, pickedHost())
+        rawTouch.setEnabled(prefs.getBoolean(KEY_RAW_TOUCH, false))
+    }
+
+    // ---------------- raw touch (Shizuku) ----------------
+
+    private fun onRawState(running: Boolean, message: String) {
+        input.rawMode = running
+        input.palm.enabled = prefs.getBoolean(KEY_PALM, true) || running
+        rawStatus.text = message
+        rawStatus.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    /** Touchscreen contacts in device units -> view pixels, then to [InputCapture]. */
+    private fun onRawFrame(index: Int, timeUs: Long, c: IntArray) {
+        val a = rawAxes[index] ?: return
+        val d = currentDisplay()
+        val size = android.graphics.Point()
+        @Suppress("DEPRECATION") d.getRealSize(size)
+        val rot = d.rotation
+        // The touchscreen reports in the panel's natural orientation.
+        val natW = if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) size.y else size.x
+        val natH = if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) size.x else size.y
+        val sx = natW.toFloat() / (a.x.max - a.x.min).coerceAtLeast(1)
+        val sy = natH.toFloat() / (a.y.max - a.y.min).coerceAtLeast(1)
+        val loc = IntArray(2)
+        surfaceView.getLocationOnScreen(loc)
+        val k = RawTouchFrame.INTS_PER_CONTACT
+        val out = ArrayList<InputCapture.RawContact>(c.size / k)
+        var i = 0
+        while (i + k <= c.size) {
+            val nx = (c[i + RawTouchFrame.X] - a.x.min) * sx
+            val ny = (c[i + RawTouchFrame.Y] - a.y.min) * sy
+            val (x, y) = when (rot) {
+                Surface.ROTATION_90 -> ny to natW - nx
+                Surface.ROTATION_180 -> natW - nx to natH - ny
+                Surface.ROTATION_270 -> natH - ny to nx
+                else -> nx to ny
+            }
+            val pr = a.pressure.max - a.pressure.min
+            out += InputCapture.RawContact(
+                id = (index shl 12) or (c[i + RawTouchFrame.ID] and 0xfff),
+                down = c[i + RawTouchFrame.DOWN] != 0,
+                x = x - loc[0], y = y - loc[1],
+                pressure = if (pr > 0) (c[i + RawTouchFrame.PRESSURE] - a.pressure.min).toFloat() / pr else 1f,
+                // Touch size is in the same units as position (Linux multitouch protocol).
+                majorPx = c[i + RawTouchFrame.MAJOR] * sx,
+                minorPx = c[i + RawTouchFrame.MINOR] * sx,
+                palm = c[i + RawTouchFrame.TOOL] == EvdevInfo.MT_TOOL_PALM,
+            )
+            i += k
+        }
+        input.onRawContacts(timeUs, out)
     }
 
     // ---------------- overlay ----------------
@@ -165,8 +221,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             statusText.text = "Restart the app to apply"
         })
         settings.addView(toggle("Extra palm rejection by contact size (on top of the tablet's own)", KEY_PALM, true) {
-            input.palm.enabled = it
+            input.palm.enabled = it || input.rawMode
         })
+        settings.addView(toggle("Read touch straight from the touchscreen, also while the pen hovers " +
+            "(needs Shizuku; Inkwire then does all palm rejection)", KEY_RAW_TOUCH, false) {
+            rawTouch.setEnabled(it)
+        })
+        rawStatus = TextView(this).apply {
+            setTextColor(0xFF999999.toInt())
+            setPadding(48, 0, 0, 8)
+            visibility = View.GONE
+        }
+        settings.addView(rawStatus)
         settings.addView(toggle("Lowest latency presentation", KEY_LOW_LATENCY, true) { bridge.setLowLatency(it) })
         settings.addView(toggle("Show debug stats", KEY_STATS, false) { showStats(it) })
         overlay.addView(settings)
@@ -183,19 +249,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = 16 }
     }
 
-    /** Press and hold for 1.5 s to end the session, so a stray tap can't do it. */
+    /** Press and hold through a 3 s countdown to end the session, so a stray tap can't do it. */
     private inner class HoldToEnd : View.OnTouchListener {
         private var start = 0L
         private val tick = object : Runnable {
             override fun run() {
                 val held = SystemClock.uptimeMillis() - start
                 if (held >= HOLD_TO_END_MS) {
-                    holdButton.text = "Ending…"
+                    // The BYE goes out from the session thread; the screen changes now.
                     bridge.endSession()
+                    setUi(Ui.ENDED, "Session ended on this tablet")
                     return
                 }
-                holdButton.text = "Keep holding… ${held * 100 / HOLD_TO_END_MS}%"
-                handler.postDelayed(this, 50)
+                val left = (HOLD_TO_END_MS - held + 999) / 1000
+                holdButton.text = "Keep holding to end… $left"
+                handler.postDelayed(this, 1000 - held % 1000)
             }
         }
 
@@ -222,6 +290,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun setUi(state: Ui, message: String? = null) {
         ui = state
         handler.removeCallbacks(graceExpired)
+        // Input reaches the computer only while drawing; opening the menu lifts what's down.
+        input.forwarding = state == Ui.CONNECTED
+        // Idle screens show no picture: an ended or lost session's last frame would look
+        // live. Reconnecting and the menu keep it, dimmed. (Hiding the surface releases
+        // the swapchain; it comes back when the next session shows a picture.)
+        surfaceView.visibility =
+            if (state == Ui.CONNECTED || state == Ui.MENU || state == Ui.RECONNECTING) View.VISIBLE else View.INVISIBLE
         val menu = state == Ui.MENU
         overlay.visibility = if (state == Ui.CONNECTED) View.GONE else View.VISIBLE
         // Reconnecting and the menu sit over the last frame, dimmed; idle states are opaque.
@@ -346,6 +421,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         contentResolver.unregisterContentObserver(refreshSettingObserver)
+        rawTouch.destroy()
         connections.shutdown()
         bridge.destroy()
         super.onDestroy()
@@ -543,10 +619,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_WIFI_ASSIST = "wifi_assist"
         private const val KEY_HOST = "host_id"
         private const val KEY_PALM = "palm_size_check"
+        private const val KEY_RAW_TOUCH = "raw_touch"
         private const val KEY_LOW_LATENCY = "low_latency"
         private const val KEY_QUALITY = "prefer_quality"
         private const val KEY_STATS = "show_stats"
         private const val STATS_INTERVAL_MS = 500L
-        private const val HOLD_TO_END_MS = 1500L
+        private const val HOLD_TO_END_MS = 3000L
     }
 }

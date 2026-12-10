@@ -190,7 +190,11 @@ private:
         std::lock_guard<std::mutex> lock(writer_mu_);
         return writer_;
     }
-    bool handshake();
+    bool handshake(FdWriter &w);
+    // Wakes every blocked read and wait so the session winds down; stop() also
+    // shuts the sockets down.
+    void wake_all();
+    std::vector<uint8_t> bye_;  // BYE to send as the session closes (end()); guarded by reason_mu_
     bool handle_configure(const uint8_t *p, uint32_t len);
     bool read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16_t flags);
     void mark_cells(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t frame_id);
@@ -255,6 +259,9 @@ private:
     std::atomic<uint32_t> config_id_{0};
     uint32_t width_ = 0, height_ = 0, refresh_mhz_ = 0, tile_size_ = 64;
     bool configured_ = false;
+    // CONFIGURE accepted: input may go out. Before that the host still reads
+    // the handshake and would take input as a broken HELLO_DEVICE.
+    std::atomic<bool> input_ready_{false};
 
     // Per-cell frame id of the last primary update (REFINE staleness, §8).
     std::mutex frame_mu_;

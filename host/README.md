@@ -52,8 +52,10 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$HOME/
 ninja -C build install
 ```
 
-The host finds `libpyrowave-shared.so.1` via the normal library path (add
-`$HOME/.local/lib` to `LD_LIBRARY_PATH`), or pass `--pyrowave-lib PATH`.
+The host finds `libpyrowave-shared.so.1` via the normal library path, then in
+`lib/` next to its own `bin/` (e.g. `~/.local/lib` for an `install.sh` install),
+`~/.local/lib` and `/usr/local/lib`, so the menu entry and autostart find it
+without `LD_LIBRARY_PATH`. Or pass `--pyrowave-lib PATH`.
 Encoding needs a Vulkan 1.3 GPU (any recent NVIDIA/AMD/Intel driver).
 
 ### Input permissions

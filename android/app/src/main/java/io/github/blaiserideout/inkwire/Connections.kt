@@ -113,6 +113,7 @@ class Connections(
 
     private fun stopListener() {
         listening = false
+        main.removeCallbacks(reopenAccessory)
         readvertise = false
         withdraw()
         try { server?.close() } catch (_: IOException) {}
@@ -160,8 +161,20 @@ class Connections(
         }
     }
 
-    /** Called on start and when Android delivers USB_ACCESSORY_ATTACHED (replug). */
+    /** A session runs on the USB accessory (only one can: it's one stream). */
+    private val accessoryOpen = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private var reopenDelayMs = ACCESSORY_REOPEN_MIN_MS
+    private val reopenAccessory = Runnable { if (listening) checkAccessories() }
+
+    /**
+     * Called on start, when Android delivers USB_ACCESSORY_ATTACHED (replug), and after an
+     * accessory session ends. The tablet stays in accessory mode after a session (USB has no
+     * hang-up), so we open the accessory again at once and wait there, with HELLO_DEVICE
+     * queued, for the computer's next session (e.g. "Start session" in its tray).
+     */
     fun checkAccessories(fromIntent: UsbAccessory? = null) {
+        if (accessoryOpen.get()) return
         val usb = context.getSystemService(Context.USB_SERVICE) as UsbManager
         val acc = fromIntent ?: usb.accessoryList?.firstOrNull {
             it.manufacturer == Proto.AOA_MANUFACTURER && it.model == Proto.AOA_MODEL
@@ -172,11 +185,23 @@ class Connections(
             onStatus("USB accessory found; reconnect the cable and allow Inkwire")
             return
         }
-        val pfd = usb.openAccessory(acc) ?: run {
+        if (!accessoryOpen.compareAndSet(false, true)) return
+        val pfd = try { usb.openAccessory(acc) } catch (e: Exception) { null } ?: run {
+            accessoryOpen.set(false)
             onStatus("Couldn't open USB accessory")
             return
         }
-        runSession(pfd, "USB (accessory)") {}
+        val started = android.os.SystemClock.uptimeMillis()
+        runSession(pfd, "USB (accessory)") {
+            accessoryOpen.set(false)
+            // A session that ended at once (error) backs off; a real one reopens right away.
+            val quick = android.os.SystemClock.uptimeMillis() - started < 2000
+            main.post {
+                reopenDelayMs = if (quick) (reopenDelayMs * 2).coerceAtMost(ACCESSORY_REOPEN_MAX_MS) else ACCESSORY_REOPEN_MIN_MS
+                main.removeCallbacks(reopenAccessory)
+                main.postDelayed(reopenAccessory, reopenDelayMs)
+            }
+        }
     }
 
     private fun runSession(pfd: ParcelFileDescriptor, kind: String, cleanup: () -> Unit) {
@@ -221,7 +246,6 @@ class Connections(
             setAttribute("name", deviceName)
             setAttribute("host", hostId)
         }
-        val main = android.os.Handler(android.os.Looper.getMainLooper())
         val unregistered = Runnable {
             unregistering = false
             readvertiseStep()
@@ -236,5 +260,9 @@ class Connections(
         nsdListener = l
     }
 
-    companion object { private const val TAG = "inkwire" }
+    companion object {
+        private const val TAG = "inkwire"
+        private const val ACCESSORY_REOPEN_MIN_MS = 300L
+        private const val ACCESSORY_REOPEN_MAX_MS = 10_000L
+    }
 }

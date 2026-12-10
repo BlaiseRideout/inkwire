@@ -1,0 +1,191 @@
+package io.github.blaiserideout.inkwire
+
+import android.util.Log
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Shizuku user service: runs as the shell user, which may read /dev/input/event*, and
+ * streams the touchscreen's multitouch contacts to the app (see [RawTouch]).
+ *
+ * Why: some tablets (Wacom's MovinkPad) turn touch off for apps while the pen hovers, but
+ * the kernel still reports it. Reading the node directly gets every contact; the app then
+ * does all palm rejection itself.
+ *
+ * Reads only; Android keeps getting the same events.
+ */
+class RawTouchService : IRawTouchService.Stub() {
+    private val readers = ArrayList<Thread>()
+    private val streams = ArrayList<FileInputStream>()
+    @Volatile private var running = false
+
+    override fun destroy() {
+        stop()
+        System.exit(0)
+    }
+
+    @Synchronized
+    override fun start(listener: IRawTouchListener): String {
+        stop()
+        val text = try {
+            val p = ProcessBuilder("getevent", "-p").redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText()
+            p.waitFor()
+            out
+        } catch (e: Exception) {
+            return "can't run getevent: ${e.message}"
+        }
+        val touch = EvdevInfo.parse(text).filter { it.isTouchscreen }
+        if (touch.isEmpty()) return "no touchscreen found in /dev/input"
+        running = true
+        for ((i, dev) in touch.withIndex()) {
+            val input = try {
+                FileInputStream(dev.path)
+            } catch (e: Exception) {
+                running = false
+                closeAll()
+                return "can't open ${dev.path}: ${e.message}"
+            }
+            streams += input
+            Log.i(TAG, "reading ${dev.path} (${dev.name})")
+            listener.onDevice(i, dev.name, dev.axes().pack())
+            readers += Thread({ readLoop(i, dev, input, listener) }, "inkwire-raw-$i").apply {
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+        }
+        return ""
+    }
+
+    @Synchronized
+    override fun stop() {
+        running = false
+        closeAll()
+        readers.forEach { it.join(500) }
+        readers.clear()
+    }
+
+    private fun closeAll() {
+        streams.forEach { try { it.close() } catch (_: Exception) {} }
+        streams.clear()
+    }
+
+    private class Slot {
+        var id = -1        // tracking id, -1 = no contact
+        var liftedId = -1  // id that lifted since the last report
+        var x = 0; var y = 0; var major = 0; var minor = 0; var pressure = 0; var tool = 0
+    }
+
+    private fun readLoop(index: Int, dev: EvdevInfo.Device, input: FileInputStream, l: IRawTouchListener) {
+        // struct input_event: timeval (2 longs on 64-bit), u16 type, u16 code, s32 value.
+        val is64 = android.os.Process.is64Bit()
+        val size = if (is64) 24 else 16
+        val buf = ByteArray(size * 64)
+        val bb = ByteBuffer.wrap(buf).order(ByteOrder.nativeOrder())
+        val slots = Array((dev.abs[EvdevInfo.ABS_MT_SLOT]?.max ?: 9) + 1) { Slot() }
+        var cur = 0
+        var dropped = false
+        var filled = 0
+        try {
+            while (running) {
+                val n = input.read(buf, filled, buf.size - filled)
+                if (n <= 0) break
+                filled += n
+                var off = 0
+                while (filled - off >= size) {
+                    val sec = if (is64) bb.getLong(off) else bb.getInt(off).toLong()
+                    val usec = if (is64) bb.getLong(off + 8) else bb.getInt(off + 4).toLong()
+                    val p = off + (if (is64) 16 else 8)
+                    val type = bb.getShort(p).toInt() and 0xffff
+                    val code = bb.getShort(p + 2).toInt() and 0xffff
+                    val value = bb.getInt(p + 4)
+                    off += size
+                    when (type) {
+                        EvdevInfo.EV_SYN -> when (code) {
+                            EvdevInfo.SYN_DROPPED -> dropped = true
+                            EvdevInfo.SYN_REPORT -> {
+                                if (dropped) {
+                                    // Lost events: lift everything and start over.
+                                    for (s in slots) if (s.id >= 0) { s.liftedId = s.id; s.id = -1 }
+                                    dropped = false
+                                }
+                                report(index, sec * 1_000_000 + usec, slots, l)
+                            }
+                        }
+                        EvdevInfo.EV_ABS -> if (!dropped) {
+                            if (code == EvdevInfo.ABS_MT_SLOT) {
+                                cur = value
+                            } else if (cur in slots.indices) {
+                                val s = slots[cur]
+                                when (code) {
+                                    EvdevInfo.ABS_MT_TRACKING_ID -> {
+                                        if (value < 0) {
+                                            if (s.id >= 0) s.liftedId = s.id
+                                            s.id = -1
+                                        } else {
+                                            if (s.id >= 0 && s.id != value) s.liftedId = s.id
+                                            s.id = value
+                                            s.tool = 0
+                                        }
+                                    }
+                                    EvdevInfo.ABS_MT_POSITION_X -> s.x = value
+                                    EvdevInfo.ABS_MT_POSITION_Y -> s.y = value
+                                    EvdevInfo.ABS_MT_TOUCH_MAJOR -> s.major = value
+                                    EvdevInfo.ABS_MT_TOUCH_MINOR -> s.minor = value
+                                    EvdevInfo.ABS_MT_PRESSURE -> s.pressure = value
+                                    EvdevInfo.ABS_MT_TOOL_TYPE -> s.tool = value
+                                }
+                            }
+                        }
+                    }
+                }
+                System.arraycopy(buf, off, buf, 0, filled - off)
+                filled -= off
+            }
+        } catch (e: Exception) {
+            if (running) Log.w(TAG, "reading ${dev.path}", e)
+        }
+        if (running) try { l.onError("stopped reading ${dev.path}") } catch (_: Exception) {}
+    }
+
+    private fun report(index: Int, tUs: Long, slots: Array<Slot>, l: IRawTouchListener) {
+        var n = 0
+        for (s in slots) {
+            if (s.id >= 0) n++
+            if (s.liftedId >= 0) n++
+        }
+        if (n == 0) return
+        val k = RawTouchFrame.INTS_PER_CONTACT
+        val a = IntArray(n * k)
+        var i = 0
+        for (s in slots) {
+            if (s.liftedId >= 0) {
+                a[i + RawTouchFrame.ID] = s.liftedId
+                a[i + RawTouchFrame.DOWN] = 0
+                a[i + RawTouchFrame.X] = s.x; a[i + RawTouchFrame.Y] = s.y
+                a[i + RawTouchFrame.TOOL] = s.tool
+                i += k
+                s.liftedId = -1
+            }
+            if (s.id >= 0) {
+                a[i + RawTouchFrame.ID] = s.id
+                a[i + RawTouchFrame.DOWN] = 1
+                a[i + RawTouchFrame.X] = s.x; a[i + RawTouchFrame.Y] = s.y
+                a[i + RawTouchFrame.MAJOR] = s.major; a[i + RawTouchFrame.MINOR] = s.minor
+                a[i + RawTouchFrame.PRESSURE] = s.pressure; a[i + RawTouchFrame.TOOL] = s.tool
+                i += k
+            }
+        }
+        // Our fd reports CLOCK_REALTIME (Android sets CLOCK_MONOTONIC only on its own fds);
+        // the app and the host work in the monotonic clock of System.nanoTime().
+        val realMinusMonoUs = System.currentTimeMillis() * 1000 - System.nanoTime() / 1000
+        try {
+            l.onFrame(index, tUs - realMinusMonoUs, a)
+        } catch (e: Exception) {
+            running = false  // the app went away
+        }
+    }
+
+    companion object { private const val TAG = "inkwire-raw" }
+}

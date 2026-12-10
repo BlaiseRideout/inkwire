@@ -40,6 +40,36 @@ class InputCapture(private val bridge: NativeBridge) {
     val palm = PalmClassifier()
     /** Four fingers held still for 1.2 s: opens the session menu (hard to hit while drawing). */
     var onFourFingerHold: (() -> Unit)? = null
+    /**
+     * Forward input to the computer. Off while the menu or an idle screen is up: what lands
+     * on the picture around the menu must not reach the desktop. Turning it off lifts
+     * everything the computer has down.
+     */
+    var forwarding = true
+        set(on) {
+            if (field == on) return
+            field = on
+            if (!on) releaseAll() else awaitDown = true
+        }
+    /** Fingers still down from before forwarding resumed are skipped until all lift. */
+    private var awaitDown = false
+    /**
+     * Raw touch mode: fingers come from the touchscreen node ([onRawContacts]) instead of
+     * Android's MotionEvents, and the size/shape check is the only palm rejection.
+     */
+    var rawMode = false
+        set(on) {
+            if (field == on) return
+            cancelFingers(nowUs())
+            resetTouchState()
+            field = on
+        }
+
+    /** One contact from the touchscreen node, already in view pixels. */
+    class RawContact(
+        val id: Int, val down: Boolean, val x: Float, val y: Float,
+        val pressure: Float, val majorPx: Float, val minorPx: Float, val palm: Boolean,
+    )
 
     private val buf: ByteBuffer = ByteBuffer.allocateDirect(12 + 16 * 20).order(ByteOrder.LITTLE_ENDIAN)
     private val handler = Handler(Looper.getMainLooper())
@@ -51,6 +81,11 @@ class InputCapture(private val bridge: NativeBridge) {
     private var lastPenButtonState = -1
     private var lastPen = FloatArray(5)  // x, y, tiltX, tiltY, distance
     private val activeFingers = HashSet<Int>()  // contacts the host currently has down
+    /** Contacts cancelled on the host that Android still reports: ignored until they lift. */
+    private val ignored = HashSet<Int>()
+    private val lastFingerEventMs = HashMap<Int, Long>()  // id -> uptime of its latest event
+    private var penInRangeSinceMs = 0L
+    private val dropFrozenFingers = Runnable { cancelFrozenFingers() }
     private val lastSample = HashMap<Int, FloatArray>()  // id -> view x, y, pressure, major
     private val promotePending = Runnable { promotePendingContacts() }
 
@@ -59,6 +94,7 @@ class InputCapture(private val bridge: NativeBridge) {
     private var suppressFingers = false  // after a hold fired, until all fingers lift
     private val holdFired = Runnable {
         holdStart.clear()
+        handler.removeCallbacks(promotePending)  // nothing may come down while suppressed
         cancelFingers(nowUs())  // host sees the touches cancelled, so no gesture fires
         suppressFingers = true
         onFourFingerHold?.invoke()
@@ -87,6 +123,7 @@ class InputCapture(private val bridge: NativeBridge) {
     }
 
     fun onMotionEvent(ev: MotionEvent): Boolean {
+        if (!forwarding) return true  // swallowed: the menu or an idle screen is up
         var penIndex = -1
         var hasFinger = false
         for (i in 0 until ev.pointerCount) {
@@ -96,7 +133,7 @@ class InputCapture(private val bridge: NativeBridge) {
             }
         }
         if (penIndex >= 0) handlePen(ev, penIndex)
-        if (hasFinger) handleTouch(ev)
+        if (hasFinger && !rawMode) handleTouch(ev)
         return penIndex >= 0 || hasFinger
     }
 
@@ -117,7 +154,14 @@ class InputCapture(private val bridge: NativeBridge) {
             handler.postDelayed(penOutOfRange, 40)
             return
         }
-        penInRange = true
+        if (!penInRange) {
+            penInRange = true
+            penInRangeSinceMs = ev.eventTime
+            if (activeFingers.isNotEmpty() && !rawMode) {
+                handler.removeCallbacks(dropFrozenFingers)
+                handler.postDelayed(dropFrozenFingers, FROZEN_FINGER_MS)
+            }
+        }
         if (ev.buttonState != lastPenButtonState) {
             Log.d(TAG, "pen buttonState=0x${Integer.toHexString(ev.buttonState)}")
             lastPenButtonState = ev.buttonState
@@ -227,6 +271,16 @@ class InputCapture(private val bridge: NativeBridge) {
 
     private fun handleTouch(ev: MotionEvent) {
         val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            // A new gesture: no other finger is down, whatever we thought. Anything the
+            // computer still has down (a contact whose lift never came) goes now, so it
+            // can't turn the next one-finger touch into a two-finger gesture.
+            cancelFingers(eventTimeUs(ev))
+            resetTouchState()
+            awaitDown = false
+        }
+        if (awaitDown) return
+        for (i in 0 until ev.pointerCount) if (isFinger(ev, i)) lastFingerEventMs[ev.getPointerId(i)] = ev.eventTime
         if (suppressFingers) {
             if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                 suppressFingers = false
@@ -243,6 +297,7 @@ class InputCapture(private val bridge: NativeBridge) {
             for (i in 0 until ev.pointerCount) {
                 if (!isFinger(ev, i)) continue
                 val id = ev.getPointerId(i)
+                if (id in ignored) continue
                 val kind = palm.update(id, tMs, mm(ev.getHistoricalTouchMajor(i, h)), mm(ev.getHistoricalTouchMinor(i, h)),
                     ev.getToolType(i) == TOOL_TYPE_PALM, penTouching)
                 if (kind == PalmClassifier.Kind.PALM || id !in activeFingers) continue
@@ -261,6 +316,15 @@ class InputCapture(private val bridge: NativeBridge) {
             val id = ev.getPointerId(i)
             val lifting = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL ||
                 (action == MotionEvent.ACTION_POINTER_UP && ev.actionIndex == i)
+            if (id in ignored) {
+                // Already cancelled on the computer: nothing to send, not even the lift.
+                if (lifting) {
+                    ignored.remove(id)
+                    palm.remove(id)
+                    lastFingerEventMs.remove(id)
+                }
+                continue
+            }
             // The tablet's own palm rejection: palm tool type, a cancelled lift, or ACTION_CANCEL.
             val systemPalm = ev.getToolType(i) == TOOL_TYPE_PALM || action == MotionEvent.ACTION_CANCEL ||
                 (lifting && (ev.flags and FLAG_CANCELED) != 0)
@@ -280,6 +344,7 @@ class InputCapture(private val bridge: NativeBridge) {
             if (lifting) {
                 palm.remove(id)
                 lastSample.remove(id)
+                lastFingerEventMs.remove(id)
             } else {
                 lastSample[id] = sample
             }
@@ -326,23 +391,134 @@ class InputCapture(private val bridge: NativeBridge) {
         endTouch(n)
     }
 
+    /**
+     * The pen came into range while fingers were down. Some tablets (Wacom's MovinkPad) turn
+     * the touchscreen off while the pen hovers, and the fingers then neither move nor lift:
+     * the computer would keep them down for good. Fingers that sent nothing since the pen
+     * arrived are cancelled (like a palm) and ignored until Android lifts them; fingers
+     * that keep moving are left alone.
+     */
+    private fun cancelFrozenFingers() {
+        if (!penInRange) return
+        val frozen = activeFingers.filter { (lastFingerEventMs[it] ?: 0L) < penInRangeSinceMs }
+        if (frozen.isEmpty()) return
+        beginTouch(nowUs())
+        var n = 0
+        for (id in frozen) {
+            if (n == 16) break
+            buf.putShort(id.toShort()); buf.put(Proto.TOUCH_CANCELLED.toByte()); buf.put(0)
+            buf.putFloat(0f); buf.putFloat(0f); buf.putFloat(0f); buf.putFloat(0f)
+            n++
+            activeFingers.remove(id)
+            ignored.add(id)
+            lastSample.remove(id)
+        }
+        endTouch(n)
+        Log.i(TAG, "cancelled ${frozen.size} finger(s) that froze when the pen came near")
+    }
+
+    private fun resetTouchState() {
+        handler.removeCallbacks(promotePending)
+        handler.removeCallbacks(holdFired)
+        handler.removeCallbacks(dropFrozenFingers)
+        holdStart.clear()
+        suppressFingers = false
+        palm.clear()
+        lastSample.clear()
+        ignored.clear()
+        lastFingerEventMs.clear()
+    }
+
+    /** Lifts everything the computer has down (fingers cancelled, pen out of range). */
+    fun releaseAll() {
+        cancelFingers(nowUs())
+        resetTouchState()
+        handler.removeCallbacks(penOutOfRange)
+        if (penInRange || penTouching) {
+            penInRange = false
+            penTouching = false
+            sendPen(nowUs(), Proto.PEN_TOOL_NONE, 0, lastPen[0], lastPen[1], 0f, 0f, 0f, -1f)
+        }
+    }
+
     private fun checkHold(ev: MotionEvent) {
+        val points = ArrayList<Triple<Int, Float, Float>>(ev.pointerCount)
+        for (i in 0 until ev.pointerCount) if (isFinger(ev, i)) points += Triple(ev.getPointerId(i), ev.getX(i), ev.getY(i))
+        checkHold(points)
+    }
+
+    /** [points]: (id, x, y) of the fingers down now. */
+    private fun checkHold(points: List<Triple<Int, Float, Float>>) {
         if (activeFingers.size < 4) {
             disarmHold()
             return
         }
         if (holdStart.isEmpty()) {
-            for (i in 0 until ev.pointerCount) if (isFinger(ev, i)) holdStart[ev.getPointerId(i)] = ev.getX(i) to ev.getY(i)
+            for ((id, x, y) in points) holdStart[id] = x to y
             handler.postDelayed(holdFired, HOLD_MS)
             return
         }
-        for (i in 0 until ev.pointerCount) {
-            val start = holdStart[ev.getPointerId(i)] ?: continue
-            if (kotlin.math.hypot(ev.getX(i) - start.first, ev.getY(i) - start.second) > HOLD_SLOP_PX) {
+        for ((id, x, y) in points) {
+            val start = holdStart[id] ?: continue
+            if (kotlin.math.hypot(x - start.first, y - start.second) > HOLD_SLOP_PX) {
                 disarmHold()  // moving: it's a gesture, not a hold
                 return
             }
         }
+    }
+
+    /**
+     * One report from the touchscreen node (raw touch mode): every contact down, plus those
+     * that lifted. Same per-contact palm rejection as for MotionEvents, but nothing from the
+     * tablet's own rejection: the pen near the screen makes the size check stricter instead.
+     */
+    fun onRawContacts(tUs: Long, contacts: List<RawContact>) {
+        if (!forwarding || !rawMode) return
+        val tMs = tUs / 1000
+        val nearPen = penTouching || penInRange
+        val rows = ArrayList<Row>()
+        val taps = ArrayList<Row>()
+        val points = ArrayList<Triple<Int, Float, Float>>()
+        if (suppressFingers) {
+            if (contacts.none { it.down }) {
+                suppressFingers = false
+                palm.clear()
+                lastSample.clear()
+            }
+            return
+        }
+        for (c in contacts) {
+            val id = c.id
+            val lifting = !c.down
+            val sample = floatArrayOf(c.x, c.y, c.pressure, c.majorPx)
+            val kind = palm.update(id, tMs, mm(c.majorPx), mm(c.minorPx), c.palm, nearPen)
+            when {
+                kind == PalmClassifier.Kind.PALM -> {
+                    if (activeFingers.remove(id)) rows += Row(id, Proto.TOUCH_CANCELLED, sample)
+                }
+                kind == PalmClassifier.Kind.FINGER || lifting -> {
+                    // A pending contact that lifted before its window ended: still a tap.
+                    if (lifting && id !in activeFingers) taps += Row(id, Proto.TOUCH_DOWN, sample)
+                    rows += Row(id, if (lifting) Proto.TOUCH_LIFTED else Proto.TOUCH_DOWN, sample)
+                    if (lifting) activeFingers.remove(id) else activeFingers.add(id)
+                }
+                else -> {}
+            }
+            if (lifting) {
+                palm.remove(id)
+                lastSample.remove(id)
+            } else {
+                lastSample[id] = sample
+                points += Triple(id, c.x, c.y)
+            }
+        }
+        if (taps.isNotEmpty()) sendRows(tUs, rows.filter { it.state == Proto.TOUCH_DOWN } + taps)
+        sendRows(tUs, rows)
+        if (lastSample.keys.any { palm.kind(it) == PalmClassifier.Kind.PENDING }) {
+            handler.removeCallbacks(promotePending)
+            handler.postDelayed(promotePending, palm.windowFor(nearPen))
+        }
+        checkHold(points)
     }
 
     private fun disarmHold() {
@@ -407,5 +583,7 @@ class InputCapture(private val bridge: NativeBridge) {
         private const val TOOL_TYPE_PALM = 5  // MotionEvent.TOOL_TYPE_PALM
         private const val HOLD_MS = 1200L
         private const val HOLD_SLOP_PX = 48f
+        /** A finger silent this long after the pen arrived counts as frozen (see [cancelFrozenFingers]). */
+        private const val FROZEN_FINGER_MS = 120L
     }
 }
