@@ -70,13 +70,15 @@ struct DebugStats {
     // waiting for its Wi-Fi part, waiting for a screen image, the submit and
     // present calls; and the GPU's own time per frame (-1 = not measured).
     float slot_wait_ms = 0, data_wait_ms = 0, aux_wait_ms = 0, acquire_ms = 0, present_ms = 0;
-    float gpu_ms = -1;
+    float gpu_ms = -1, gpu_pyrowave_ms = -1;
     // From HOST_STATS.
     bool host_valid = false;
     float budget_primary_mbps = 0, budget_aux_mbps = 0, rtt_ms = 0;
     float host_capture_fps = 0, host_skipped_fps = 0, encode_ms = 0, input_ms = -1;
     float host_tx_primary_mbps = 0, host_tx_aux_mbps = 0;
     float host_compressed_fps = 0, host_refresh_hz = 0;
+    // Host encoder time per frame and its parts (-1 = host doesn't say).
+    float host_encode_cpu_ms = -1, host_pan_ms = 0, host_lossless_ms = 0, host_pyrowave_ms = 0;
 };
 
 // Multi-line text for the overlay.
@@ -325,8 +327,8 @@ private:
         uint64_t lossless_bytes = 0, lossless_raw = 0, lossless_px = 0, pw_bytes = 0, pw_px = 0;
         uint32_t striped = 0, stripe_missed = 0;
         uint64_t slot_wait_sum = 0, data_wait_sum = 0, aux_wait_sum = 0, acquire_sum = 0, present_sum = 0;
-        uint64_t gpu_sum = 0;
-        uint32_t gpu_n = 0;
+        uint64_t gpu_sum = 0, gpu_pw_sum = 0;
+        uint32_t gpu_n = 0, gpu_pw_n = 0;
         uint64_t stripes_late0 = 0;
     };
     Window win_;

@@ -452,10 +452,15 @@ pub struct HostStats {
     pub aux_tx_kbps: u32,
     pub compressed_frames: u32,
     pub refresh_mhz: u32,
+    /// Mean encoder time per frame, and its pan search, lossless and PyroWave parts.
+    pub encode_cpu_us: u32,
+    pub pan_us: u32,
+    pub lossless_us: u32,
+    pub pyrowave_us: u32,
 }
 
 impl HostStats {
-    pub const LEN: usize = 56;
+    pub const LEN: usize = 72;
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Buf::default();
         b.u32(self.primary_budget_kbps)
@@ -471,6 +476,10 @@ impl HostStats {
             .u32(self.aux_tx_kbps)
             .u32(self.compressed_frames)
             .u32(self.refresh_mhz);
+        b.u32(self.encode_cpu_us)
+            .u32(self.pan_us)
+            .u32(self.lossless_us)
+            .u32(self.pyrowave_us);
         b.0
     }
     pub fn decode(p: &[u8]) -> Result<Self> {
@@ -489,6 +498,10 @@ impl HostStats {
             aux_tx_kbps: c.u32()?,
             compressed_frames: c.u32().unwrap_or(0),
             refresh_mhz: c.u32().unwrap_or(0),
+            encode_cpu_us: c.u32().unwrap_or(0),
+            pan_us: c.u32().unwrap_or(0),
+            lossless_us: c.u32().unwrap_or(0),
+            pyrowave_us: c.u32().unwrap_or(0),
         })
     }
 }

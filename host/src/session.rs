@@ -1251,18 +1251,24 @@ pub fn run(
         acc.frames += 1;
         acc.bytes += bytes;
         acc.encode_us += st.encode_us;
+        acc.pan_us += st.pan_us;
+        acc.lossless_us += st.lossless_us;
+        acc.pyro_us += st.pyro_us;
         acc.pyro += (st.pyro_bytes > 0) as u64;
         acc.copies += (st.copied_px > 0) as u64;
         acc.send_us += proto::now_us() - capture_us - st.encode_us;
         acc.queued_us += proto::now_us() - capture_us;
         debug!(
-            "frame {frame_id}: {} updates, {} B, tiles {} pyro {} refine {} enc {}us",
+            "frame {frame_id}: {} updates, {} B, tiles {} pyro {} refine {} enc {}us (pan {} lz4 {} pyro {})",
             updates.len(),
             bytes,
             st.changed_tiles,
             st.pyro_bytes,
             st.refine_bytes,
-            st.encode_us
+            st.encode_us,
+            st.pan_us,
+            st.lossless_us,
+            st.pyro_us
         );
     };
     a.ctl.set_status(|s| s.connected = false);
@@ -1509,6 +1515,9 @@ struct Acc {
     frames: u64,
     bytes: u64,
     encode_us: u64,
+    pan_us: u64,
+    lossless_us: u64,
+    pyro_us: u64,
     send_us: u64,
     /// Capture to last byte queued.
     queued_us: u64,
@@ -1582,6 +1591,10 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
             .unwrap_or(0),
         compressed_frames: acc.pyro as u32,
         refresh_mhz: cx.refresh_mhz,
+        encode_cpu_us: (acc.encode_us / n) as u32,
+        pan_us: (acc.pan_us / n) as u32,
+        lossless_us: (acc.lossless_us / n) as u32,
+        pyrowave_us: (acc.pyro_us / n) as u32,
     };
     let _ = send(w, msg::HOST_STATS, 0, &hs.encode());
 

@@ -106,7 +106,11 @@ public:
         uint64_t target_acquire = 0;  // waiting for a swapchain image
         uint64_t present = 0;         // submit + queue present call
         uint64_t gpu = 0;             // GPU time of the latest finished frame (0 = unknown)
+        uint64_t gpu_pyrowave = 0;    // of which PyroWave decode + conversion (0 = none)
     };
+    // Brackets a frame's PyroWave GPU work for timing: call before recording
+    // the first decode into the slot (later calls do nothing).
+    void mark_pyrowave_begin(Slot *slot);
     const Timing &timing() const { return timing_; }
 
     // Barrier the user must emit after writing the canvas from a shader inside
@@ -153,6 +157,9 @@ private:
     // GPU timestamps: two per slot (start, end), when the queue supports them.
     VkQueryPool timestamps_ = VK_NULL_HANDLE;
     bool slot_timed_[kSlots] = {};
+    bool slot_pw_[kSlots] = {};      // PyroWave begin written in this recording
+    bool slot_pw_timed_[kSlots] = {};  // PyroWave begin/end both written (submitted)
+    static constexpr uint32_t kQueriesPerSlot = 4;  // frame start, end, PyroWave start, end
     Timing timing_;
 };
 

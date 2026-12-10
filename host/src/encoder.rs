@@ -134,6 +134,10 @@ pub struct EncodeStats {
     /// Pixels moved with COPY (pan/scroll detection).
     pub copied_px: usize,
     pub encode_us: u64,
+    /// Parts of `encode_us`: pan/scroll search, lossless compression, PyroWave.
+    pub pan_us: u64,
+    pub lossless_us: u64,
+    pub pyro_us: u64,
 }
 
 pub struct Encoder {
@@ -253,6 +257,7 @@ impl Encoder {
         // previous picture shifted, move that on the device with COPY (and in
         // the shadow), so only what's left differs below.
         let mut copy = None;
+        let tpan = crate::proto::now_us();
         if !full {
             let n = candidate.iter().filter(|c| **c).count();
             let tc = crate::proto::now_us();
@@ -285,6 +290,7 @@ impl Encoder {
                 copy = Some(Update::Copy { src, dx, dy });
             }
         }
+        stats.pan_us = crate::proto::now_us() - tpan;
 
         // 2. Convert candidate tiles into the shadow, noting which really changed.
         let tile = self.tile as usize;
@@ -341,9 +347,11 @@ impl Encoder {
 
         // 3. Group changed tiles into clusters; lossless runs per cluster.
         let (label, boxes) = self.clusters(&changed);
+        let tl = crate::proto::now_us();
         let mut per: Vec<Vec<Update>> = (0..boxes.len())
             .map(|k| self.compress_runs(&self.runs(|i| changed[i] && label[i] == k as u16)))
             .collect();
+        stats.lossless_us = crate::proto::now_us() - tl;
         let size = |u: &[Update]| u.iter().map(|u| u.wire_len()).sum::<usize>();
         let mut cost: Vec<usize> = per.iter().map(|u| size(u)).collect();
         let lossless: usize = cost.iter().sum();
@@ -351,6 +359,7 @@ impl Encoder {
         // 4. Over budget → the clusters that cost most go as PyroWave, one
         // rectangle each, until the rest fits.
         let mut pyro_k: Vec<usize> = vec![];
+        let tp = crate::proto::now_us();
         if lossless > budget && self.pyro.is_some() {
             let n_tiles = (self.cols * self.rows) as f64;
             let mut order: Vec<usize> = (0..boxes.len()).collect();
@@ -424,6 +433,7 @@ impl Encoder {
                 }
             }
         }
+        stats.pyro_us = crate::proto::now_us() - tp;
         for (i, ch) in changed.iter().enumerate() {
             if *ch && !pyro_k.contains(&(label[i] as usize)) {
                 self.lossy[i] = false;
