@@ -10,7 +10,7 @@ wire protocol.
 |---|---|
 | `native/` | Platform-neutral C++17 client core: protocol engine (`session.cpp`), lossless tile decode (`tile_codec.cpp`), Vulkan compositor and swapchain (`compositor.cpp`, `targets.cpp`), PyroWave GPU decode (`pyrowave_stage_impl.cpp`). Built into the app and on Linux for tests. |
 | `app/src/main/cpp/` | JNI bridge (Android surface, session thread). |
-| `app/src/main/java/.../` | Kotlin: `MainActivity` (surface, panel-rate reporting, settings overlay), `InputCapture` (pen/touch/keys to PEN/TOUCH/KEY), `Connections` (AOA, adb, Wi-Fi + mDNS), `HostDiscovery` (finds hosts on the network), `DeviceProbe` (capabilities for HELLO_DEVICE). |
+| `app/src/main/java/.../` | Kotlin: `MainActivity` (surface, panel-rate reporting, settings overlay), `InputCapture` (pen/touch/keys to PEN/TOUCH/KEY), `RawTouch`/`RawTouchService` (optional touchscreen reading through Shizuku), `Connections` (AOA, adb, Wi-Fi + mDNS), `HostDiscovery` (finds hosts on the network), `DeviceProbe` (capabilities for HELLO_DEVICE). |
 | `third_party/` | Submodules built from source: PyroWave, Granite (volk, Vulkan backend for PyroWave), LZ4, zstd. No prebuilt binaries. |
 
 ## How a frame gets to the screen
@@ -56,6 +56,16 @@ own tests also crash on lavapipe.
   (tap another to switch). "Allow Wi-Fi connections" turns on by itself the first time a
   computer is found, unless you've set it. The app advertises `_inkwire._tcp` with the
   picked host's id, and that host connects.
+
+## Raw touch (optional, Shizuku)
+
+Some tablets (the MovinkPad) stop delivering touch to apps while the pen hovers, although
+the kernel still reports it (`adb shell getevent -lt`). The setting "Read touch straight from
+the touchscreen" reads the touchscreen's `/dev/input/event*` node instead, through a
+[Shizuku](https://shizuku.rikka.app/) user service running as the shell user
+(`RawTouchService`, found with `getevent -p`). Inkwire is then the only palm rejection: the
+size/shape check is always on, stricter while the pen is near. Needs Shizuku installed and
+started (wireless debugging or adb), and its permission for Inkwire.
 
 ## Status / to verify on the device
 

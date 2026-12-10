@@ -199,16 +199,43 @@ impl Drop for Device {
     }
 }
 
+/// Where to look for PyroWave without `--pyrowave-lib`: the library path
+/// first, then the lib directory next to our own bin directory (install.sh's
+/// prefix, e.g. ~/.local), ~/.local/lib and /usr/local/lib. The menu entry and
+/// autostart don't get the shell's LD_LIBRARY_PATH, so the library path alone
+/// often misses a library installed under ~/.local.
+fn default_lib_paths() -> Vec<String> {
+    const NAMES: [&str; 2] = ["libpyrowave-shared.so.1", "libpyrowave-shared.so"];
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(prefix) = exe.parent().and_then(|bin| bin.parent())
+    {
+        dirs.push(prefix.join("lib"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::Path::new(&home).join(".local/lib"));
+    }
+    dirs.push("/usr/local/lib".into());
+    let mut out: Vec<String> = NAMES.iter().map(|n| n.to_string()).collect();
+    for d in dirs {
+        for n in NAMES {
+            let p = d.join(n);
+            let s = p.to_string_lossy().into_owned();
+            if p.exists() && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
 impl Device {
     /// Load the library (from `path` or the default search path) and create a
     /// Vulkan device on the default GPU.
     pub fn open(path: Option<&str>) -> Result<Device> {
         let names: Vec<String> = match path {
             Some(p) => vec![p.to_string()],
-            None => vec![
-                "libpyrowave-shared.so.1".into(),
-                "libpyrowave-shared.so".into(),
-            ],
+            None => default_lib_paths(),
         };
         let mut last_err = None;
         let mut lib = None;

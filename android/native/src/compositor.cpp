@@ -239,6 +239,7 @@ Compositor::Slot *Compositor::acquire_slot() {
     Slot &s = slots_[next_slot_];
     next_slot_ = (next_slot_ + 1) % kSlots;
     vkWaitForFences(ctx_->device, 1, &s.fence, VK_TRUE, UINT64_MAX);
+    s.serial = ++serial_;
     s.used = 0;
     s.uploads.clear();
     s.damage.clear();

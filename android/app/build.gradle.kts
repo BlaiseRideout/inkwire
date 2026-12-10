@@ -52,13 +52,19 @@ android {
     }
 
     packaging { jniLibs { useLegacyPackaging = false } }
+
+    // IRawTouchService: the optional raw touchscreen reader that runs under Shizuku.
+    buildFeatures { aidl = true }
 }
 
 kotlin {
     jvmToolchain(17)
 }
 
-// Unit tests only (JVM); nothing ships in the APK.
 dependencies {
+    // Shizuku (Apache-2.0, built from source on Maven Central): optional, for reading the
+    // touchscreen's /dev/input node as the shell user ("raw touch" setting).
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     testImplementation("junit:junit:4.13.2")
 }

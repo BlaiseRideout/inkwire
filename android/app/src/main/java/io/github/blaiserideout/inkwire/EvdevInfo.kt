@@ -1,0 +1,143 @@
+package io.github.blaiserideout.inkwire
+
+/**
+ * Finds touchscreens in the output of `getevent -p` (run as the shell user, which may read
+ * /dev/input) and reads their axis ranges. Pure Kotlin so it can be unit tested on the JVM.
+ */
+object EvdevInfo {
+    const val EV_SYN = 0
+    const val EV_KEY = 1
+    const val EV_ABS = 3
+    const val SYN_REPORT = 0
+    const val SYN_DROPPED = 3
+    const val ABS_MT_SLOT = 0x2f
+    const val ABS_MT_TOUCH_MAJOR = 0x30
+    const val ABS_MT_TOUCH_MINOR = 0x31
+    const val ABS_MT_POSITION_X = 0x35
+    const val ABS_MT_POSITION_Y = 0x36
+    const val ABS_MT_TOOL_TYPE = 0x37
+    const val ABS_MT_TRACKING_ID = 0x39
+    const val ABS_MT_PRESSURE = 0x3a
+    const val BTN_TOOL_PEN = 0x140
+    const val BTN_STYLUS = 0x14b
+    const val MT_TOOL_PALM = 2
+
+    data class Abs(val min: Int, val max: Int, val resolution: Int)
+
+    data class Device(
+        val path: String,
+        val name: String,
+        val keys: Set<Int>,
+        val abs: Map<Int, Abs>,
+        val direct: Boolean,
+    ) {
+        /** A multitouch touchscreen (slots, positions) that isn't the pen digitizer. */
+        val isTouchscreen: Boolean
+            get() = ABS_MT_SLOT in abs && ABS_MT_POSITION_X in abs && ABS_MT_POSITION_Y in abs &&
+                BTN_TOOL_PEN !in keys && BTN_STYLUS !in keys && (direct || ABS_MT_TRACKING_ID in abs)
+
+        /** Ranges sent to the app: see [TouchAxes]. */
+        fun axes(): TouchAxes {
+            fun a(code: Int) = abs[code] ?: Abs(0, 0, 0)
+            return TouchAxes(
+                a(ABS_MT_POSITION_X), a(ABS_MT_POSITION_Y), a(ABS_MT_TOUCH_MAJOR),
+                a(ABS_MT_PRESSURE), (abs[ABS_MT_SLOT]?.max ?: 9) + 1,
+            )
+        }
+    }
+
+    data class TouchAxes(val x: Abs, val y: Abs, val major: Abs, val pressure: Abs, val slots: Int) {
+        fun pack(): IntArray = intArrayOf(
+            x.min, x.max, x.resolution, y.min, y.max, y.resolution,
+            major.min, major.max, major.resolution, pressure.min, pressure.max, slots,
+        )
+
+        companion object {
+            fun unpack(a: IntArray): TouchAxes? {
+                if (a.size < 12) return null
+                return TouchAxes(
+                    Abs(a[0], a[1], a[2]), Abs(a[3], a[4], a[5]), Abs(a[6], a[7], a[8]),
+                    Abs(a[9], a[10], 0), a[11],
+                )
+            }
+        }
+    }
+
+    private val addDevice = Regex("""^add device \d+:\s*(\S+)""")
+    private val name = Regex("""^\s*name:\s*"(.*)"""")
+    private val section = Regex("""^\s*([A-Z]+)\s*\(([0-9a-fA-F]{4})\):\s*(.*)$""")
+    private val absLine = Regex(
+        """([0-9a-fA-F]{4})\s*:\s*value -?\d+, min (-?\d+), max (-?\d+), fuzz -?\d+, flat -?\d+(?:, resolution (-?\d+))?"""
+    )
+    private val code = Regex("""\b([0-9a-fA-F]{4})\b""")
+
+    /** Parses `getevent -p` (numeric codes, without -l). */
+    fun parse(text: String): List<Device> {
+        val out = ArrayList<Device>()
+        var path: String? = null
+        var devName = ""
+        var keys = HashSet<Int>()
+        var abs = HashMap<Int, Abs>()
+        var direct = false
+        var sectionType = -1  // event type of the current "events:" section
+        var inProps = false
+        fun flush() {
+            path?.let { out += Device(it, devName, keys, abs, direct) }
+        }
+        for (line in text.lineSequence()) {
+            val add = addDevice.find(line)
+            if (add != null) {
+                flush()
+                path = add.groupValues[1]
+                devName = ""
+                keys = HashSet(); abs = HashMap(); direct = false
+                sectionType = -1; inProps = false
+                continue
+            }
+            if (path == null) continue
+            val n = name.find(line)
+            if (n != null) {
+                devName = n.groupValues[1]
+                continue
+            }
+            if (line.trim() == "input props:") {
+                inProps = true
+                sectionType = -1
+                continue
+            }
+            if (inProps) {
+                if (line.contains("INPUT_PROP_DIRECT")) direct = true
+                continue
+            }
+            val sec = section.find(line)
+            val rest = if (sec != null) {
+                sectionType = sec.groupValues[2].toInt(16)
+                sec.groupValues[3]
+            } else line
+            when (sectionType) {
+                EV_KEY -> code.findAll(rest).forEach { keys += it.groupValues[1].toInt(16) }
+                EV_ABS -> absLine.find(rest)?.let {
+                    abs[it.groupValues[1].toInt(16)] = Abs(
+                        it.groupValues[2].toInt(), it.groupValues[3].toInt(),
+                        it.groupValues[4].ifEmpty { "0" }.toInt(),
+                    )
+                }
+            }
+        }
+        flush()
+        return out
+    }
+}
+
+/** Layout of [IRawTouchListener.onFrame]'s contact array. */
+object RawTouchFrame {
+    const val INTS_PER_CONTACT = 8
+    const val ID = 0
+    const val DOWN = 1
+    const val X = 2
+    const val Y = 3
+    const val MAJOR = 4
+    const val MINOR = 5
+    const val PRESSURE = 6
+    const val TOOL = 7
+}

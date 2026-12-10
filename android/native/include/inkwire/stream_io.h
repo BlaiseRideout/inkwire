@@ -26,6 +26,8 @@ public:
     // Bytes already read from the fd but not yet consumed.
     size_t buffered() const { return end_ - pos_; }
     bool timed_out() const { return timed_out_; }
+    // Changes the idle timeout for later reads (0 = wait forever).
+    void set_timeout(int timeout_ms) { timeout_ms_ = timeout_ms; }
 
 private:
     bool refill();

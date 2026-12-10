@@ -65,6 +65,12 @@ static void signal_fd(int fd) {
 }
 
 void Session::stop() {
+    wake_all();
+    std::lock_guard<std::mutex> lock(fds_mu_);
+    for (int fd : fds_) ::shutdown(fd, SHUT_RDWR);  // sockets; AOA fds use wake_fd_
+}
+
+void Session::wake_all() {
     stop_ = true;
     signal_fd(wake_fd_);
     signal_fd(primary_wake_fd_);
@@ -76,8 +82,6 @@ void Session::stop() {
         std::lock_guard<std::mutex> lock(stripe_mu_);
         stripe_cv_.notify_all();
     }
-    std::lock_guard<std::mutex> lock(fds_mu_);
-    for (int fd : fds_) ::shutdown(fd, SHUT_RDWR);  // sockets; AOA fds use wake_fd_
 }
 
 void Session::set_end_reason(const std::string &r, int kind) {
@@ -139,8 +143,13 @@ void Session::end(uint32_t reason, const std::string &message) {
     std::vector<uint8_t> p(4);
     std::memcpy(p.data(), &reason, 4);
     put_string(p, message);
-    send(INKW_BYE, p.data(), uint32_t(p.size()));
-    stop();
+    {
+        std::lock_guard<std::mutex> lock(reason_mu_);
+        bye_ = std::move(p);
+    }
+    // Never blocks the caller (the UI thread): the session thread wakes up,
+    // sends BYE (a USB write waits for the host to read it) and closes.
+    wake_all();
 }
 
 void Session::set_target(PresentTarget *target) {
@@ -162,6 +171,7 @@ bool Session::send(uint16_t type, const void *payload, uint32_t len) {
         auto w = writer();
         return w && w->send(type, payload, len);
     }
+    if (!input_ready_) return false;
     // One sequence for both links; the host injects each number once (§7).
     std::lock_guard<std::mutex> in(input_mu_);
     uint16_t seq = ++input_seq_;
@@ -192,7 +202,7 @@ void Session::drop_aux() {
     aux_writer_.reset();
 }
 
-bool Session::handshake() {
+bool Session::handshake(FdWriter &w) {
     std::vector<uint8_t> hello(sizeof(inkw_hello_device));
     inkw_hello_device h{};
     std::memcpy(h.magic, INKW_MAGIC, 4);
@@ -219,9 +229,9 @@ bool Session::handshake() {
     put_string(hello, info_.app_version);
     put_string(hello, info_.wifi_addrs);  // v0.1 trailing field (§4.1)
     MV_LOGI("HELLO_DEVICE %ux%u codecs=0x%x input=0x%x", h.panel_width, h.panel_height, h.codecs, h.input_caps);
-    if (!writer_->send(INKW_HELLO_DEVICE, hello.data(), uint32_t(hello.size()))) return false;
+    if (!w.send(INKW_HELLO_DEVICE, hello.data(), uint32_t(hello.size()))) return false;
     uint8_t pref[4] = {preset_.load(), 0, 0, 0};
-    return writer_->send(INKW_PREFERENCES, pref, sizeof(pref));
+    return w.send(INKW_PREFERENCES, pref, sizeof(pref));
 }
 
 bool Session::handle_configure(const uint8_t *p, uint32_t len) {
@@ -262,6 +272,7 @@ bool Session::handle_configure(const uint8_t *p, uint32_t len) {
         if (pyrowave_) pyrowave_->reset();
         config_id_ = c.config_id;
         configured_ = status == 0;
+        input_ready_ = configured_;
     }
     MV_LOGI("CONFIGURE id=%u %ux%u @%u mHz codecs=0x%x budget=%u kbps -> %u", c.config_id, c.width, c.height,
             c.refresh_mhz, c.codecs, c.link_budget_kbps, status);
@@ -858,6 +869,7 @@ Session::Served Session::serve(FdReader &reader) {
         const uint8_t *p = payload.data();
         switch (h.type) {
         case INKW_HELLO_HOST: {
+            reader.set_timeout(info_.idle_timeout_ms);
             if (h.length < sizeof(inkw_hello_host) || std::memcmp(p, INKW_MAGIC, 4) != 0) return Served::ENDED;
             inkw_hello_host hh;
             std::memcpy(&hh, p, sizeof(hh));
@@ -967,18 +979,20 @@ void Session::run_primary(int fd) {
         std::lock_guard<std::mutex> lock(fds_mu_);
         fds_.push_back(fd);
     }
+    // HELLO_DEVICE must be the first message on the stream: the writer is
+    // published (for input, stats, preferences from other threads) only after.
+    auto w = std::make_shared<FdWriter>(fd);
+    if (!handshake(*w)) return;
     {
         std::lock_guard<std::mutex> lock(writer_mu_);
-        writer_ = std::make_shared<FdWriter>(fd);
+        writer_ = w;
     }
-    FdReader reader(fd, 256 * 1024, info_.idle_timeout_ms, primary_wake_fd_);
+    // Over USB accessory the tablet may be waiting for a host that isn't
+    // running yet (after a session ended, until the tray starts a new one):
+    // wait for HELLO_HOST without a timeout, then apply the idle timeout.
+    bool aoa = info_.link_name.find("accessory") != std::string::npos;
+    FdReader reader(fd, 256 * 1024, aoa ? 0 : info_.idle_timeout_ms, primary_wake_fd_);
     primary_reader_ = &reader;
-    if (!handshake()) {
-        primary_reader_ = nullptr;
-        std::lock_guard<std::mutex> lock(writer_mu_);
-        writer_.reset();
-        return;
-    }
     FdReader *rd = &reader;
     std::unique_ptr<FdReader> promoted;
     int promoted_fd = -1;
@@ -1004,6 +1018,13 @@ void Session::run_primary(int fd) {
         set_end_reason("Connection lost (nothing received for " + std::to_string(info_.idle_timeout_ms) + " ms)",
                        END_LOST);
     set_end_reason("Connection lost", END_LOST);
+    std::vector<uint8_t> bye;
+    {
+        std::lock_guard<std::mutex> lock(reason_mu_);
+        bye.swap(bye_);
+    }
+    if (!bye.empty())
+        if (auto w = writer()) w->send(INKW_BYE, bye.data(), uint32_t(bye.size()));
     MV_LOGI("primary link closed after %llu bytes: %s", (unsigned long long)rd->bytes_read(), end_reason().c_str());
     stop();
     primary_reader_ = nullptr;

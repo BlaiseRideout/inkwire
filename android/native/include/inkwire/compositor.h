@@ -57,6 +57,7 @@ public:
         VkFence fence = VK_NULL_HANDLE;
         bool recording = false;
         bool has_gpu_work = false;  // canvas writes recorded directly (PyroWave)
+        uint64_t serial = 0;        // bumped on every acquire_slot (never 0 once acquired)
         Compositor *owner = nullptr;
         // Returns a pointer to w*h*3 bytes of packed RGB888 staging for a rect at
         // (x,y), rows w*3 bytes. The GPU expands it into the canvas at submit.
@@ -67,6 +68,9 @@ public:
             damage.push_back({{int32_t(x), int32_t(y)}, {w, h}});
         }
     };
+
+    // Frame slots; a slot is reused only after its previous submission finished.
+    static constexpr int kSlots = 3;
 
     bool init(VkContext *ctx, uint32_t width, uint32_t height);
     void destroy();
@@ -132,9 +136,9 @@ private:
     Image scratch_;  // COPY bounce image (source and destination may overlap)
     bool scratch_ready_ = false;
     VkCommandPool pool_ = VK_NULL_HANDLE;
-    static constexpr int kSlots = 3;
     Slot slots_[kSlots];
     int next_slot_ = 0;
+    uint64_t serial_ = 0;
     std::mutex slot_mu_, queue_mu_;
 };
 

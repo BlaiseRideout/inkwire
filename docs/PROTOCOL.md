@@ -176,9 +176,20 @@ Device                         Host
   |<-- PING / frames ...        |
 ```
 
-The device sends `HELLO_DEVICE` as soon as the stream opens. The host
+The device sends `HELLO_DEVICE` as soon as the stream opens, and nothing
+else (no input, stats or preferences) until it has accepted `CONFIGURE`. The host
 replies with `HELLO_HOST`, then `CONFIGURE`. Major-version mismatch: the
 side that notices sends `BYE` (reason 2) and closes.
+
+USB accessory mode has no hang-up: a host that quit or restarted looks to the
+device like a quiet stream, and the device may still be sending on the old
+session when a new host opens the accessory. A host that reads anything other
+than `HELLO_DEVICE` first sends `BYE` reason 5 (replaced) once and skips messages
+until `HELLO_DEVICE` arrives; the device ends that stream quietly, opens the
+accessory again and starts over with `HELLO_DEVICE`. After any accessory session
+ends, the device opens the accessory again right away and waits (without an idle
+timeout until `HELLO_HOST`) with its `HELLO_DEVICE` queued, so the host can start
+the next session whenever it likes.
 
 ### 4.1 `HELLO_DEVICE` (D→H)
 
