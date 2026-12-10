@@ -1174,6 +1174,7 @@ pub fn run(
                     split = FrameSplit {
                         aux_updates: rects.len() as u32,
                         aux_wait_us: (interval_us / 2.0) as u32,
+                        rects: rects.clone(),
                     };
                     striped.push_back((frame_id, rects));
                     if striped.len() > 64 {
@@ -1713,12 +1714,15 @@ fn write_update<W: Write + ?Sized>(w: &mut W, u: &Update) -> Result<u64> {
 }
 
 /// How a frame is split across links (§8.3).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct FrameSplit {
     /// Updates sent over Wi-Fi as `STRIPE`s.
     aux_updates: u32,
     /// How long the device waits for them after this part's `FRAME_END`.
     aux_wait_us: u32,
+    /// The areas those `STRIPE`s write, listed in `FRAME_BEGIN` so the
+    /// device knows this frame changed them even if a part arrives late.
+    rects: Vec<Rect>,
 }
 
 /// Writes the primary part of a frame: `updates` are the ones sent on this
@@ -1737,13 +1741,16 @@ fn write_frame(
         .iter()
         .filter(|u| !matches!(u, Update::Copy { .. }))
         .count();
-    let mut b = Buf::with_capacity(28);
+    let mut b = Buf::with_capacity(28 + 8 * split.rects.len());
     b.u32(frame_id)
         .u32(config_id)
         .u64(capture_us)
         .u32(n as u32)
         .u32(split.aux_updates)
         .u32(split.aux_wait_us);
+    for r in &split.rects {
+        b.u16(r.x as u16).u16(r.y as u16).u16(r.w as u16).u16(r.h as u16);
+    }
     proto::write_msg(
         &mut *w,
         msg::FRAME_BEGIN,

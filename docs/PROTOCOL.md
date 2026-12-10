@@ -385,6 +385,11 @@ doesn't need to track this.
 | 16 | u32 | `num_updates` — number of TILE + PYROWAVE messages that follow on this stream |
 | 20 | u32 | `aux_updates` — number of this frame's updates sent as `STRIPE` on the aux stream (§8.3); 0 = none |
 | 24 | u32 | `aux_wait_us` — how long the device waits for them after this stream's `FRAME_END` |
+| 28 | u16×4 × `aux_updates` | `x, y, w, h` of each striped update |
+
+The device counts the striped areas as written by this frame even when their
+`STRIPE` misses the deadline, so a `REFINE` based on an earlier frame never paints
+older pixels over them (the per-cell rule in §8).
 
 ### 5.3 `TILE` (H→D) — lossless rectangle
 

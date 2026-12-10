@@ -576,6 +576,19 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     // whose cells this frame changed (tiles, PyroWave or a COPY destination) is
     // older than the new content and is dropped. Refine uploads run after the
     // frame's own writes, so applying it would overwrite the new pixels.
+    // Striped areas (§8.3) count as changed by this frame even if their part
+    // missed the deadline: an older REFINE must not paint over them. Their
+    // late part (based on this frame) or the host's re-send still applies.
+    // The rects follow the 28 wire bytes of FRAME_BEGIN (the struct is padded to 32).
+    constexpr size_t kFbWire = offsetof(inkw_frame_begin, aux_wait_us) + 4;
+    if (fb.aux_updates && len >= kFbWire + 8ull * fb.aux_updates) {
+        const uint8_t *q = begin + kFbWire;
+        for (uint32_t i = 0; i < fb.aux_updates; i++, q += 8) {
+            uint16_t v[4];
+            std::memcpy(v, q, 8);
+            if (in_bounds(v[0], v[1], v[2], v[3], width_, height_)) rects.insert(rects.end(), {v[0], v[1], v[2], v[3]});
+        }
+    }
     for (size_t i = 0; i + 3 < rects.size(); i += 4) mark_cells(rects[i], rects[i + 1], rects[i + 2], rects[i + 3], fb.frame_id);
     last_frame_id_ = fb.frame_id;
     have_frame_ = true;
