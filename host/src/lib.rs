@@ -2,6 +2,7 @@ pub mod aoa;
 pub mod autostart;
 pub mod auxlink;
 pub mod capture;
+pub mod chroma;
 pub mod compositor;
 pub mod discovery;
 pub mod encoder;

@@ -78,8 +78,13 @@ struct Args {
     /// Path to libpyrowave-shared.so.
     #[arg(long)]
     pyrowave_lib: Option<String>,
-    /// Use 4:2:0 chroma for PyroWave instead of 4:4:4.
-    #[arg(long)]
+    /// PyroWave chroma for motion: auto (4:2:0 unless the tablet's GPU and
+    /// the link have room for 4:4:4), 420 or 444. Refinement ends lossless
+    /// either way.
+    #[arg(long, default_value = "auto")]
+    chroma: inkwire_host::chroma::Mode,
+    /// Same as --chroma 420.
+    #[arg(long, hide = true)]
     chroma420: bool,
     /// Don't create virtual input devices.
     #[arg(long)]
@@ -205,7 +210,11 @@ fn main() -> Result<()> {
         link_mbps: a.link_mbps,
         pyrowave: !a.no_pyrowave,
         pyrowave_lib: a.pyrowave_lib.clone(),
-        chroma444: !a.chroma420,
+        chroma: if a.chroma420 {
+            inkwire_host::chroma::Mode::Fixed420
+        } else {
+            a.chroma
+        },
         no_input: a.no_input,
         max_in_flight: a.max_in_flight.max(1),
         gestures: a.touch_gestures,

@@ -201,6 +201,10 @@ struct inkw_stats {
     uint32_t latency_max_us;
     uint32_t primary_rx_kbps;
     uint32_t aux_rx_kbps;
+    /* GPU time of PyroWave decodes in this window, and the rect pixels they
+       decoded (thousands): the host's 4:2:0 / 4:4:4 choice uses the ratio. */
+    uint32_t pyrowave_gpu_us;
+    uint32_t pyrowave_kpx;
 };
 
 struct inkw_host_stats {

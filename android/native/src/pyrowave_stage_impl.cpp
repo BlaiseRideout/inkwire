@@ -99,7 +99,7 @@ public:
             destroy_entry(retired_.front());
             retired_.pop_front();
         }
-        DecoderEntry *e = get_decoder(w, h, chroma, comp);
+        DecoderEntry *e = get_decoder(w, h, chroma, slot->serial, comp);
         if (!e) return false;
         e->last_serial = slot->serial;
         if (slot->serial != last_serial_) {
@@ -126,10 +126,10 @@ public:
         VkCommandBuffer cmd = slot->cmd;
         comp.mark_pyrowave_begin(slot);
         VkImageLayout plane_layout = VK_IMAGE_LAYOUT_GENERAL;
-        // Several PyroWave rects in one frame (bands, striped parts) can share a
-        // decoder: its planes and PyroWave's own payload buffers are rewritten
-        // while the previous rect's conversion may still read them. Order every
-        // decode after all earlier work (this command buffer and earlier frames).
+        // Each rect of a frame has a decoder of its own (see get_decoder), but a
+        // decoder's planes and payload buffers are reused by the next frames:
+        // order every decode after all earlier work (this command buffer and
+        // earlier frames).
         {
             VkMemoryBarrier all{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             all.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
@@ -259,9 +259,12 @@ private:
 
     // LRU of decoders keyed by (w, h, chroma): PyroWave decoders have fixed
     // dimensions, and the host snaps motion rects to a few sizes (§5.4 note).
-    DecoderEntry *get_decoder(uint32_t w, uint32_t h, uint8_t chroma, Compositor &comp) {
+    // A decoder already used in this slot is skipped, so two same-size rects
+    // of one frame (the two halves of a striped region) get one each. Sharing
+    // one showed the second rect's picture in both places on the MovinkPad.
+    DecoderEntry *get_decoder(uint32_t w, uint32_t h, uint8_t chroma, uint64_t serial, Compositor &comp) {
         for (auto it = decoders_.begin(); it != decoders_.end(); ++it)
-            if (it->w == w && it->h == h && it->chroma == chroma) {
+            if (it->w == w && it->h == h && it->chroma == chroma && it->last_serial != serial) {
                 decoders_.splice(decoders_.begin(), decoders_, it);
                 return &decoders_.front();
             }

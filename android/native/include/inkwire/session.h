@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "inkwire/compositor.h"
@@ -351,11 +352,14 @@ private:
         uint64_t lossless_bytes = 0, lossless_raw = 0, lossless_px = 0, pw_bytes = 0, pw_px = 0;
         uint32_t striped = 0, stripe_missed = 0;
         uint64_t slot_wait_sum = 0, data_wait_sum = 0, aux_wait_sum = 0, acquire_sum = 0, present_sum = 0;
-        uint64_t gpu_sum = 0, gpu_pw_sum = 0;
+        uint64_t gpu_sum = 0, gpu_pw_sum = 0, gpu_pw_px = 0;
         uint32_t gpu_n = 0, gpu_pw_n = 0;
         uint64_t stripes_late0 = 0;
     };
     Window win_;
+    // PyroWave rect pixels each compositor slot last decoded: its GPU time is
+    // read when the slot comes round again, and STATS pairs the two.
+    std::unordered_map<const void *, uint64_t> slot_pw_px_;
     const FdReader *primary_reader_ = nullptr;
     std::atomic<uint64_t> aux_rx_bytes_{0}, refine_bytes_{0}, refine_px_{0};
     std::atomic<bool> aux_connected_{false};

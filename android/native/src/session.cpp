@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <utility>
 
 #include "inkwire/log.h"
 #include "inkwire/pyrowave_stage.h"
@@ -23,7 +24,7 @@
 using HostStatsWire = inkw_host_stats;
 using StatsWire = inkw_stats;
 static_assert(sizeof(HostStatsWire) == 72, "HOST_STATS layout");
-static_assert(sizeof(StatsWire) == 36, "STATS layout");
+static_assert(sizeof(StatsWire) == 44, "STATS layout");
 
 namespace inkwire {
 
@@ -540,6 +541,9 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     const uint64_t slot_wait_ns = slot ? compositor_->timing().slot_wait : 0;
     const uint64_t gpu_ns = slot ? compositor_->timing().gpu : 0;
     const uint64_t gpu_pw_ns = slot ? compositor_->timing().gpu_pyrowave : 0;
+    // What the slot decoded the last time round, the work gpu_pw_ns timed.
+    const uint64_t slot_pw_px_prev = slot ? std::exchange(slot_pw_px_[slot], 0) : 0;
+    uint64_t frame_pw_px = 0;
     const uint64_t body_start_us = now_us();
     std::vector<uint8_t> payload;
     uint32_t updates = 0;
@@ -551,6 +555,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
         std::memcpy(&pw, p, sizeof(pw));
         if (!pyrowave_ || !in_bounds(pw.x, pw.y, pw.w, pw.h, width_, height_)) return;
         auto regions = pyrowave_regions(pw, p + sizeof(pw), n - sizeof(pw), tile_size_);
+        frame_pw_px += uint64_t(pw.w) * pw.h;  // decoded whole, whatever the mask
         if (!pyrowave_->decode(slot, *compositor_, pw.x, pw.y, pw.w, pw.h, pw.chroma, pw.num_packets,
                                p + sizeof(pw), n - sizeof(pw), regions))
             MV_LOGW("PyroWave decode failed %ux%u", pw.w, pw.h);
@@ -659,6 +664,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
         decode_ns += now_ns() - t0;
     }
     if (!slot) return true;  // stale frame dropped
+    slot_pw_px_[slot] = frame_pw_px;
     // Mark this frame's cells first, then apply pending refinements: a refine
     // whose cells this frame changed (tiles, PyroWave or a COPY destination) is
     // older than the new content and is dropped. Refine uploads run after the
@@ -713,6 +719,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
             win_.gpu_n++;
             win_.gpu_pw_sum += gpu_pw_ns / 1000;
             win_.gpu_pw_n += gpu_pw_ns ? 1 : 0;
+            if (gpu_pw_ns) win_.gpu_pw_px += slot_pw_px_prev;
         }
     }
     uint32_t dec_us = uint32_t(decode_ns / 1000);
@@ -894,7 +901,9 @@ void Session::maybe_send_stats() {
                  pa.lat_n ? uint32_t(pa.lat_sum / pa.lat_n) : 0,
                  pa.lat_max,
                  uint32_t(float(rx - w.rx0) * 8.f / 1000.f / dt),
-                 uint32_t(float(aux_rx - w.aux_rx0) * 8.f / 1000.f / dt)};
+                 uint32_t(float(aux_rx - w.aux_rx0) * 8.f / 1000.f / dt),
+                 uint32_t(w.gpu_pw_sum),
+                 uint32_t(w.gpu_pw_px / 1000)};
     writer_->send(INKW_STATS, &sw, sizeof(sw));
 
     DebugStats d;

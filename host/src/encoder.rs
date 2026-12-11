@@ -212,6 +212,11 @@ impl Encoder {
         }
     }
 
+    /// PyroWave chroma for the next frames (`pyrowave::CHROMA_*`).
+    pub fn set_pyro_chroma(&mut self, chroma: i32) {
+        self.pyro_chroma = chroma;
+    }
+
     pub fn disable_pyro(&mut self) {
         self.pyro = None;
     }

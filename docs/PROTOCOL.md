@@ -426,7 +426,7 @@ valid.
 | 2 | u16 | `y` |
 | 4 | u16 | `w` — even |
 | 6 | u16 | `h` — even |
-| 8 | u8 | `chroma` — 0 = 4:2:0, 1 = 4:4:4 |
+| 8 | u8 | `chroma` — 0 = 4:2:0, 1 = 4:4:4. With both PyroWave bits in `CONFIGURE.codecs` the host may change it from frame to frame: it uses 4:2:0 while the device's decode time or the link budget can't afford 4:4:4 at full motion (refinement still ends lossless) |
 | 9 | u8[3] | reserved |
 | 12 | u32 | `num_packets` |
 | 16 | … | `num_packets` × (`u32 size` + `size` bytes): the packets of one PyroWave frame for a `w`×`h` image, as produced by `pyrowave_encoder_packetize` |
@@ -443,7 +443,10 @@ separate tiles, and uses the mask so only changed tiles turn lossy.
 The device feeds each packet to `pyrowave_decoder_push_packet` in order, then
 decodes once `pyrowave_decoder_decode_is_ready(dec, false)` is true (it will
 be after the last packet, since the stream is reliable). A decoder is created
-per distinct `w`×`h`×`chroma`; the device should cache a few. The host keeps
+per distinct `w`×`h`×`chroma`; the device should cache a few, and give two
+rectangles of the same size in one frame (the two bands of a striped region)
+a decoder each: one decoder reused within a frame showed the second
+rectangle's picture in both places on a Mali GPU. The host keeps
 the set of rectangle sizes small: widths and heights are multiples of 128 (or
 the full stream size), and it keeps **one encoder per (w, h, chroma)**,
 because each decoder tracks its encoder's sequence counter and drops frames
@@ -546,6 +549,8 @@ Device timestamps in input events and acks are converted with it.
 | 24 | u32 | `latency_max_us` |
 | 28 | u32 | `primary_rx_kbps` |
 | 32 | u32 | `aux_rx_kbps` |
+| 36 | u32 | `pyrowave_gpu_us` — GPU time of this window's PyroWave decodes (decode and colour conversion), µs |
+| 40 | u32 | `pyrowave_kpx` — pixels of the PyroWave rects those decodes covered, thousands. The host picks 4:2:0 or 4:4:4 (§5.4) from the ratio |
 
 Each `STATS` covers the window since the previous one. Fields from offset 16
 were added later; a receiver treats missing trailing fields as 0 and ignores
