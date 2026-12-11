@@ -87,10 +87,7 @@ bool Compositor::resize(uint32_t width, uint32_t height) {
     std::lock_guard<std::mutex> l3(queue_mu_);
     vkDeviceWaitIdle(ctx_->device);
     for (auto &s : slots_) {
-        if (s.recording) {
-            vkEndCommandBuffer(s.cmd);
-            s.recording = false;
-        }
+        flush_abandoned_locked(s);
         s.uploads.clear();
         s.damage.clear();
         s.used = 0;
@@ -102,6 +99,10 @@ bool Compositor::resize(uint32_t width, uint32_t height) {
 
 void Compositor::destroy() {
     if (!ctx_) return;
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        for (auto &s : slots_) flush_abandoned_locked(s);
+    }
     vkDeviceWaitIdle(ctx_->device);
     for (auto &s : slots_) {
         s.staging.destroy(*ctx_);
@@ -129,6 +130,28 @@ void Compositor::destroy() {
     canvas_.destroy(*ctx_);
     scratch_.destroy(*ctx_);
     ctx_ = nullptr;
+}
+
+// A slot recorded but never submitted: a frame cut short (the link dropped
+// mid-frame, then the session went on over Wi-Fi) or a resize. Its commands
+// still run, because PyroWave (Granite) wrote timestamp queries into it and
+// later waits for their results when it recycles that frame context: a
+// discarded command buffer left it waiting on a destroyed driver object
+// (SIGABRT in vkGetQueryPoolResults on Mali). Caller holds queue_mu_.
+void Compositor::flush_abandoned_locked(Slot &s) {
+    if (!s.recording) return;
+    vkEndCommandBuffer(s.cmd);
+    s.recording = false;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s.cmd;
+    vkResetFences(ctx_->device, 1, &s.fence);
+    if (vkQueueSubmit(ctx_->queue, 1, &si, s.fence) != VK_SUCCESS) {
+        MV_LOGE("vkQueueSubmit (abandoned frame) failed");
+        vkQueueSubmit(ctx_->queue, 0, nullptr, s.fence);  // keep the fence signalable
+    }
+    vkWaitForFences(ctx_->device, 1, &s.fence, VK_TRUE, UINT64_MAX);
+    MV_LOGW("submitted an unfinished frame's GPU work");
 }
 
 bool Compositor::begin_cmd(Slot &s) {
@@ -292,6 +315,10 @@ Compositor::Slot *Compositor::acquire_slot() {
             timing_.gpu_pyrowave = uint64_t(double(ts[1] - ts[0]) * period);
         slot_timed_[idx] = false;
         slot_pw_timed_[idx] = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        flush_abandoned_locked(s);
     }
     s.serial = ++serial_;
     s.used = 0;

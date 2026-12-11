@@ -134,6 +134,7 @@ private:
     bool create_unpack_pipeline();
     void record_uploads(Slot &s);
     bool begin_cmd(Slot &s);
+    void flush_abandoned_locked(Slot &s);
     void record_present_blit(VkCommandBuffer cmd, const TargetImage &t);
     void record_present_damage(VkCommandBuffer cmd, const TargetImage &t, const std::vector<VkRect2D> &rects);
     static constexpr size_t kMaxPresentRects = 64;
