@@ -75,6 +75,26 @@ pub fn tablet_apps() -> Vec<String> {
     }
 }
 
+/// Pen tap with the barrel button held on the tray, a bar or another shell
+/// surface = right click (Hyprland). `barrel_right_click = off` turns it off.
+pub fn barrel_right_click() -> bool {
+    get("barrel_right_click").is_none_or(|v| v.trim() != "off")
+}
+
+/// Window classes (case-insensitive substrings) that also get a right click
+/// for a barrel-button tap, e.g. `barrel_right_click_apps = nautilus, firefox`.
+/// Empty by default: in drawing apps the button keeps its own meaning.
+pub fn barrel_right_click_apps() -> Vec<String> {
+    get("barrel_right_click_apps")
+        .map(|v| {
+            v.split(',')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// "Prefer quality" (true) or "prefer responsiveness" (false), if saved.
 pub fn prefer_quality() -> Option<bool> {
     match get("prefer")?.as_str() {

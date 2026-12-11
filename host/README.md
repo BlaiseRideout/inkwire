@@ -97,6 +97,13 @@ and new ones (set `tablet_apps = krita, clipstudio, ...` in
 `~/.config/inkwire/host.conf` to change the list, or `tablet_apps = none`). The pen, touch and
 pointer devices are mapped to it automatically.
 
+Under Hyprland, tapping with the pen's (lower) barrel button held is a right
+click on the tray, bars, launchers and other shell surfaces, which don't
+take tablet input. In app windows the button keeps its own meaning (Clip
+Studio Paint's hold-to-erase, for example). To get right clicks in some apps
+as well, list their window classes, e.g. `barrel_right_click_apps = nautilus,
+firefox`; `barrel_right_click = off` turns it off.
+
 ### Touch
 
 Touch is passed through as a real multitouch touchscreen ("Inkwire Touch") on
