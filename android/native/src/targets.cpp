@@ -123,7 +123,7 @@ bool SwapchainTarget::acquire(TargetImage &out) {
         out_of_date_ = true;
         return false;
     }
-    if (r == VK_SUBOPTIMAL_KHR) out_of_date_ = true;  // use this image, rebuild next frame
+    if (r == VK_SUBOPTIMAL_KHR) suboptimal();  // use this image; maybe rebuild next frame
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;
     acquire_idx_ = (acquire_idx_ + 1) % uint32_t(acquire_sems_.size());
     out.image = images_[index];
@@ -144,11 +144,36 @@ bool SwapchainTarget::present(VkQueue queue, const TargetImage &img) {
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &img.index;
     VkResult r = vkQueuePresentKHR(queue, &pi);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         out_of_date_ = true;
-        return r == VK_SUBOPTIMAL_KHR;  // suboptimal still presented
+        return false;
     }
-    return r == VK_SUCCESS;
+    if (r == VK_SUBOPTIMAL_KHR) suboptimal();  // still presented
+    return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+}
+
+// Android also reports SUBOPTIMAL on every frame when the surface's transform
+// isn't the one we render for (the MovinkPad's panel is rotated from the
+// display's natural orientation): rebuilding then changes nothing and cost a
+// device-wide GPU wait plus a new swapchain about every 30 ms. Rebuild only
+// when the size changed; SurfaceFlinger applies the rotation.
+void SwapchainTarget::suboptimal() {
+    VkSurfaceCapabilitiesKHR caps;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx_->phys, surface_, &caps) != VK_SUCCESS) {
+        out_of_date_ = true;
+        return;
+    }
+    const bool same = caps.currentExtent.width == UINT32_MAX ||
+                      (caps.currentExtent.width == extent_.width && caps.currentExtent.height == extent_.height);
+    if (!same) {
+        out_of_date_ = true;
+        return;
+    }
+    if (!suboptimal_logged_) {
+        suboptimal_logged_ = true;
+        MV_LOGI("swapchain suboptimal (surface transform %u): keeping it, the system rotates",
+                unsigned(caps.currentTransform));
+    }
 }
 
 bool OffscreenTarget::create(VkContext *ctx, uint32_t w, uint32_t h) {

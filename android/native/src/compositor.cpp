@@ -508,6 +508,17 @@ bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns, Pr
     }
     vkEndCommandBuffer(cmd);
     s->recording = false;
+    // At most one frame of canvas work on the GPU: queue this one only once the
+    // previous one finished. When decoding takes the whole GPU (PyroWave on a
+    // small mobile GPU), a deeper queue only delays the present copies queued
+    // behind it: frames were decoded at 40/s but shown at 12/s, ~70 ms late.
+    timing_.queue_wait = 0;
+    if (last_submitted_ >= 0 && last_submitted_ != idx) {
+        const uint64_t w0 = now_ns();
+        vkWaitForFences(ctx_->device, 1, &slots_[last_submitted_].fence, VK_TRUE, UINT64_MAX);
+        timing_.queue_wait = now_ns() - w0;
+    }
+    last_submitted_ = idx;
     {
         std::lock_guard<std::mutex> lock(queue_mu_);
         vkResetFences(ctx_->device, 1, &s->fence);

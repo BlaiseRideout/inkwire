@@ -47,6 +47,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: InkSurfaceView
     private lateinit var overlay: LinearLayout
+    /** Under the menu box, over the picture: a tap outside the box closes the menu. */
+    private lateinit var menuScrim: View
     private lateinit var statusText: TextView
     private lateinit var settings: LinearLayout
     private lateinit var holdButton: TextView
@@ -102,6 +104,13 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
+        // Only a touch that starts on it counts: the fingers of the hold that opened the
+        // menu started on the picture, so lifting them doesn't close it.
+        menuScrim = View(this).apply {
+            visibility = View.GONE
+            setOnClickListener { if (ui == Ui.MENU) setUi(Ui.CONNECTED) }
+        }
+        root.addView(menuScrim, FrameLayout.LayoutParams(-1, -1))
         root.addView(buildOverlay(), FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         statsText = TextView(this).apply {
             typeface = android.graphics.Typeface.MONOSPACE
@@ -185,6 +194,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         overlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 48, 48, 48)
+            isClickable = true  // a tap inside the box, between buttons, doesn't reach the scrim
         }
         overlay.addView(TextView(this).apply {
             text = "Inkwire"
@@ -300,6 +310,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         surfaceView.visibility =
             if (state == Ui.CONNECTED || state == Ui.MENU || state == Ui.RECONNECTING) View.VISIBLE else View.INVISIBLE
         val menu = state == Ui.MENU
+        menuScrim.visibility = if (menu) View.VISIBLE else View.GONE
         overlay.visibility = if (state == Ui.CONNECTED) View.GONE else View.VISIBLE
         // Reconnecting and the menu sit over the last frame, dimmed; idle states are opaque.
         overlay.setBackgroundColor(if (state == Ui.RECONNECTING || menu) 0xB0000000.toInt() else 0xEE202020.toInt())

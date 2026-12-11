@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <list>
 #include <vector>
 
@@ -27,6 +28,7 @@ struct DecoderEntry {
     Image planes[3];
     VkDescriptorSet set = VK_NULL_HANDLE;
     bool initialized = false;  // planes transitioned to GENERAL
+    uint64_t last_serial = 0;  // compositor slot serial of its latest decode
 };
 
 class PyroWaveStageImpl final : public PyroWaveStage {
@@ -75,9 +77,11 @@ public:
     void reset() override {
         if (!ctx_) return;
         Util::register_thread_index(0);
-        if (!decoders_.empty()) vkDeviceWaitIdle(ctx_->device);
+        if (!decoders_.empty() || !retired_.empty()) vkDeviceWaitIdle(ctx_->device);
         for (auto &e : decoders_) destroy_entry(e);
         decoders_.clear();
+        for (auto &e : retired_) destroy_entry(e);
+        retired_.clear();
         if (pool_) vkResetDescriptorPool(ctx_->device, pool_, 0);
     }
 
@@ -89,8 +93,15 @@ public:
         // thread in some entry points (not decoder_create), and we call it from
         // the session's receive thread, so register it ourselves.
         Util::register_thread_index(0);
+        // Evicted decoders whose last frame has finished: slot serial s's slot is
+        // acquired again (and its fence waited) by serial s + kSlots.
+        while (!retired_.empty() && retired_.front().last_serial + Compositor::kSlots <= slot->serial) {
+            destroy_entry(retired_.front());
+            retired_.pop_front();
+        }
         DecoderEntry *e = get_decoder(w, h, chroma, comp);
         if (!e) return false;
+        e->last_serial = slot->serial;
         if (slot->serial != last_serial_) {
             // First decode in a newly acquired slot: its previous submission
             // finished, so the frame context it used can be recycled.
@@ -228,11 +239,12 @@ private:
         vkDestroyShaderModule(d, mod, nullptr);
         if (r != VK_SUCCESS) return false;
 
-        VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kMaxDecoders},
-                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxDecoders}};
+        constexpr uint32_t sets = kMaxDecoders + kMaxRetired;
+        VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * sets},
+                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets}};
         VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        dpi.maxSets = kMaxDecoders;
+        dpi.maxSets = sets;
         dpi.poolSizeCount = 2;
         dpi.pPoolSizes = sizes;
         return vkCreateDescriptorPool(d, &dpi, nullptr, &pool_) == VK_SUCCESS;
@@ -254,9 +266,15 @@ private:
                 return &decoders_.front();
             }
         if (decoders_.size() >= kMaxDecoders) {
-            vkDeviceWaitIdle(ctx_->device);  // rare: evicting a decoder in use by an in-flight frame
-            destroy_entry(decoders_.back());
-            decoders_.pop_back();
+            // Destroyed once the frames that used it are done, not here: waiting
+            // for the GPU to go idle on every eviction stalled pans that cycle
+            // through many rect sizes.
+            if (retired_.size() >= kMaxRetired) {
+                vkDeviceWaitIdle(ctx_->device);
+                for (auto &r : retired_) destroy_entry(r);
+                retired_.clear();
+            }
+            retired_.splice(retired_.end(), decoders_, std::prev(decoders_.end()));
         }
         decoders_.emplace_front();
         DecoderEntry &e = decoders_.front();
@@ -308,7 +326,8 @@ private:
         return &e;
     }
 
-    static constexpr uint32_t kMaxDecoders = 4;
+    // Live decoders, and evicted ones waiting for their last frame to finish.
+    static constexpr uint32_t kMaxDecoders = 12, kMaxRetired = 8;
     VkContext *ctx_ = nullptr;
     pyrowave_device dev_ = nullptr;
     bool fragment_path_ = false;
@@ -318,7 +337,8 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
-    std::list<DecoderEntry> decoders_;
+    std::list<DecoderEntry> decoders_;  // most recently used first
+    std::list<DecoderEntry> retired_;   // oldest first
 };
 
 }  // namespace

@@ -24,6 +24,8 @@ public:
 
 private:
     bool build();
+    void suboptimal();
+    bool suboptimal_logged_ = false;
     VkContext *ctx_ = nullptr;
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;

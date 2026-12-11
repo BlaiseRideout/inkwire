@@ -116,6 +116,7 @@ public:
     // acquire_slot/submit on the session thread; read there too.
     struct Timing {
         uint64_t slot_wait = 0;       // acquire_slot waiting for a free slot (GPU busy)
+        uint64_t queue_wait = 0;      // submit waiting for the previous frame's GPU work
         uint64_t gpu = 0;             // GPU time of the latest finished frame (0 = unknown)
         uint64_t gpu_pyrowave = 0;    // of which PyroWave decode + conversion (0 = none)
     };
@@ -173,6 +174,7 @@ private:
     int next_present_ = 0;
     Slot slots_[kSlots];
     int next_slot_ = 0;
+    int last_submitted_ = -1;  // slot submitted last (submit runs on one thread at a time)
     uint64_t serial_ = 0;
     std::mutex slot_mu_, queue_mu_;
     // GPU timestamps: two per slot (start, end), when the queue supports them.
