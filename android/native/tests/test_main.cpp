@@ -1037,6 +1037,87 @@ static void test_pyrowave_mask() {
     std::printf("pyrowave mask ok\n");
 }
 
+// Presenting on its own thread (DeviceInfo::async_present): frames are acked
+// while the screen image is unavailable, and the next present shows the
+// newest canvas.
+static void test_async_present(VkContext &ctx) {
+    struct GatedTarget : PresentTarget {
+        OffscreenTarget inner;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open = true;
+        std::atomic<int> waiting{0};
+        bool acquire(TargetImage &out) override {
+            std::unique_lock<std::mutex> l(mu);
+            waiting++;
+            cv.wait(l, [&] { return open; });
+            waiting--;
+            return inner.acquire(out);
+        }
+        bool present(VkQueue q, const TargetImage &img) override { return inner.present(q, img); }
+        void set(bool o) {
+            std::lock_guard<std::mutex> l(mu);
+            open = o;
+            cv.notify_all();
+        }
+    };
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    DeviceInfo info;
+    info.panel_width = 64;
+    info.panel_height = 32;
+    info.refresh_mhz = {60000};
+    info.name = "async";
+    info.app_version = "0.0";
+    info.idle_timeout_ms = 2000;
+    info.async_present = true;
+    Session session(&ctx, info, SessionCallbacks{});
+    GatedTarget target;
+    CHECK(target.inner.create(&ctx, 64, 32));
+    session.set_target(&target);
+    std::thread client([&] { session.run_primary(sv[0]); });
+    FakeHost host(sv[1]);
+    std::vector<uint8_t> p;
+    CHECK(host.expect(INKW_HELLO_DEVICE, p));
+    host.hello_and_configure(1, 64, 32);
+    CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+    auto wait_presents = [&](uint64_t n) {
+        for (int i = 0; i < 200 && session.frames_presented() < n; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return session.frames_presented() >= n;
+    };
+    host.send_frame(1, 1, {FakeHost::tile_msg(0, 0, 64, 32, INKW_ENC_RAW, solid_rgb(64, 32, 200, 0, 0))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    CHECK(wait_presents(1));
+    std::vector<uint8_t> img;
+    CHECK(target.inner.read(img));
+    CHECK(px(img, 64, 10, 10)[2] == 200);  // the target is BGRA
+
+    // No screen image available: frames are still decoded and acked.
+    target.set(false);
+    host.send_frame(2, 1, {FakeHost::tile_msg(0, 0, 64, 32, INKW_ENC_RAW, solid_rgb(64, 32, 0, 100, 0))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    for (int i = 0; i < 200 && target.waiting == 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(target.waiting == 1);
+    host.send_frame(3, 1, {FakeHost::tile_msg(0, 0, 32, 32, INKW_ENC_RAW, solid_rgb(32, 32, 0, 0, 150))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    const uint64_t before = session.frames_presented();
+    target.set(true);
+    // The blocked present shows frame 3 too (it was in the canvas by then).
+    CHECK(wait_presents(before + 1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(session.frames_presented() <= before + 2);
+    CHECK(target.inner.read(img));
+    CHECK(px(img, 64, 10, 10)[0] == 150);  // frame 3
+    CHECK(px(img, 64, 40, 10)[1] == 100);  // frame 2
+
+    ::shutdown(sv[1], SHUT_RDWR);
+    client.join();
+    session.set_target(nullptr);
+    target.inner.destroy();
+    close(sv[1]);
+}
+
 int main() {
     test_tile_codec();
     test_pyrowave_mask();
@@ -1051,6 +1132,7 @@ int main() {
     test_dual_link(ctx);
     test_aux_dialled(ctx);
     test_striped(ctx);
+    test_async_present(ctx);
 #if INKWIRE_WITH_PYROWAVE
     // PyroWave's own C test crashes on lavapipe (software Vulkan), so the
     // round trip only runs where a real GPU is available: INKWIRE_TEST_PYROWAVE=1.

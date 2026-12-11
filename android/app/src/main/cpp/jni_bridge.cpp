@@ -226,6 +226,7 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
     info.link_name = ln;
     env->ReleaseStringUTFChars(link_name, ln);
     info.user_opened = user_opened;
+    info.async_present = true;
 
     // A Wi-Fi connection while a session runs may be the host dialling us for
     // that session's aux link (PROTOCOL.md §8 step 2b: its firewall dropped

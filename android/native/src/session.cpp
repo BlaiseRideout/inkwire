@@ -32,6 +32,8 @@ static inline uint64_t now_us() { return now_ns() / 1000; }
 // Serial-number comparison: a <= b with wrap-around.
 static inline bool seq_le(uint32_t a, uint32_t b) { return int32_t(b - a) >= 0; }
 
+static void boost_this_thread();
+
 static void put_string(std::vector<uint8_t> &v, const std::string &s) {
     uint16_t n = uint16_t(s.size() > 65535 ? 65535 : s.size());
     v.push_back(uint8_t(n));
@@ -53,6 +55,7 @@ Session::~Session() {
         t->join();
         delete t;
     }
+    if (presenter_.joinable()) presenter_.join();
     if (compositor_) compositor_->destroy();
     if (wake_fd_ >= 0) ::close(wake_fd_);
     if (primary_wake_fd_ >= 0) ::close(primary_wake_fd_);
@@ -81,6 +84,10 @@ void Session::wake_all() {
     {
         std::lock_guard<std::mutex> lock(stripe_mu_);
         stripe_cv_.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> lock(present_wait_mu_);
+        present_cv_.notify_all();
     }
 }
 
@@ -253,6 +260,8 @@ bool Session::handle_configure(const uint8_t *p, uint32_t len) {
         if (!compositor_) {
             compositor_ = std::make_unique<Compositor>();
             ok = compositor_->init(ctx_, c.width, c.height);
+            if (ok && info_.async_present && !presenter_.joinable())
+                presenter_ = std::thread([this] { present_loop(); });
         } else {
             ok = (c.width == width_ && c.height == height_) || compositor_->resize(c.width, c.height);
         }
@@ -396,12 +405,76 @@ bool Session::present_refines(uint64_t interval_ns) {
     return true;
 }
 
-bool Session::commit(Compositor::Slot *slot, uint64_t *present_ns) {
-    std::lock_guard<std::mutex> lock(target_mu_);
-    bool ok = compositor_->submit(slot, target_, present_ns);
-    if (!ok && target_) MV_LOGW("present failed (surface out of date?)");
+bool Session::commit(Compositor::Slot *slot, uint64_t *present_ns, Compositor::PresentInfo *info) {
+    Compositor::PresentInfo pi;
+    if (!info) info = &pi;
+    if (info_.async_present) {
+        // Queue the canvas work and let the presenting thread show it: waiting
+        // here for a screen image would stop reading the link meanwhile.
+        compositor_->submit(slot, nullptr, present_ns, info);
+        request_present(info->frame);
+    } else {
+        std::lock_guard<std::mutex> lock(target_mu_);
+        bool ok = compositor_->submit(slot, target_, present_ns, info);
+        if (!ok && target_) MV_LOGW("present failed (surface out of date?)");
+    }
     last_present_ns_ = now_ns();
     return true;
+}
+
+void Session::request_present(uint64_t frame) {
+    std::lock_guard<std::mutex> lock(present_wait_mu_);
+    if (frame > present_want_) present_want_ = frame;
+    present_cv_.notify_all();
+}
+
+void Session::present_loop() {
+    boost_this_thread();
+    uint64_t shown = 0;
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> l(present_wait_mu_);
+            present_cv_.wait(l, [&] { return stop_ || present_want_ > shown; });
+            if (stop_) return;
+            shown = present_want_;
+        }
+        Compositor::PresentInfo pi;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lock(target_mu_);
+            if (!target_) continue;  // no surface: redraw() shows the canvas when it's back
+            ok = compositor_->present(target_, &pi);
+            if (!ok) ok = compositor_->present(target_, &pi);  // rebuilt after out-of-date
+        }
+        if (!ok) {
+            MV_LOGW("present failed (surface out of date?)");
+            continue;
+        }
+        if (pi.frame > shown) shown = pi.frame;  // newer frames were already in the canvas
+        frames_presented_++;
+        const uint64_t at_us = pi.at / 1000;
+        const int64_t offset = clock_offset_us_.load();
+        const bool have_offset = have_offset_;
+        std::lock_guard<std::mutex> lock(present_stats_mu_);
+        PresentAcc &a = present_acc_;
+        a.presents++;
+        a.acquire_sum += pi.acquire / 1000;
+        a.call_sum += pi.call / 1000;
+        while (!unshown_.empty() && unshown_.front().canvas_frame <= pi.frame) {
+            const Unshown &u = unshown_.front();
+            a.frames++;
+            a.local_sum += at_us > u.first_us ? at_us - u.first_us : 0;
+            if (have_offset) {
+                int64_t lat = int64_t(at_us) - (int64_t(u.capture_us) + offset);
+                if (lat >= 0 && lat < 10000000) {
+                    a.lat_sum += uint64_t(lat);
+                    a.lat_max = std::max(a.lat_max, uint32_t(lat));
+                    a.lat_n++;
+                }
+            }
+            unshown_.pop_front();
+        }
+    }
 }
 
 // The parts of a PYROWAVE rect to write (§5.4): the tiles set in the trailing
@@ -609,8 +682,17 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     drain_refines(slot);
     uint64_t decoded_us = now_us();
     uint64_t present_ns = 0;
-    commit(slot, &present_ns);
-    frames_presented_++;
+    Compositor::PresentInfo pinfo;
+    commit(slot, &present_ns, &pinfo);
+    const bool async = info_.async_present;
+    if (async) {
+        // Latency is measured when the presenting thread shows it.
+        std::lock_guard<std::mutex> lock(present_stats_mu_);
+        unshown_.push_back({pinfo.frame, first_us, fb.capture_us});
+        if (unshown_.size() > 64) unshown_.pop_front();
+    } else {
+        frames_presented_++;
+    }
     // Under frame_mu_, so STRIPE_LATE reports for this frame's late parts
     // (sent under it too) follow the ack. Bit 0: we report them (§8.3).
     inkw_frame_ack ack{fb.frame_id, aux_missing, received_us, decoded_us, present_ns / 1000, aux_done_us};
@@ -621,12 +703,11 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     uint64_t present_us = present_ns ? present_ns / 1000 : now_us();
     win_.frames_presented++;
     {
-        const Compositor::Timing &ct = compositor_->timing();
         win_.slot_wait_sum += slot_wait_ns / 1000;
         win_.data_wait_sum += data_wait_us;
         win_.aux_wait_sum += aux_wait_us;
-        win_.acquire_sum += ct.target_acquire / 1000;
-        win_.present_sum += ct.present / 1000;
+        win_.acquire_sum += pinfo.acquire / 1000;
+        win_.present_sum += pinfo.call / 1000;
         if (gpu_ns) {
             win_.gpu_sum += gpu_ns / 1000;
             win_.gpu_n++;
@@ -639,7 +720,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     if (dec_us > win_.decode_max) win_.decode_max = dec_us;
     win_.local_sum += present_us > first_us ? present_us - first_us : 0;
     if (cb_.on_frame_work) cb_.on_frame_work((present_us > first_us ? present_us - first_us : 0) * 1000);
-    if (have_offset_) {
+    if (have_offset_ && !async) {
         int64_t lat = int64_t(present_us) - (int64_t(fb.capture_us) + clock_offset_us_.load());
         if (lat >= 0 && lat < 10000000) {
             win_.lat_sum += uint64_t(lat);
@@ -786,15 +867,32 @@ void Session::maybe_send_stats() {
     float dt = float(t - w.t0) / 1e9f;
     auto mbps = [dt](uint64_t bytes) { return float(bytes) * 8.f / 1e6f / dt; };
     uint32_t refresh = actual_refresh_mhz_ ? actual_refresh_mhz_.load() : refresh_mhz_;
+    // Frames applied to the canvas (decoded). With a presenting thread, what
+    // was shown, and when, comes from that thread.
     uint32_t n = w.frames_presented;
+    const bool async = info_.async_present;
+    PresentAcc pa;
+    if (async) {
+        std::lock_guard<std::mutex> lock(present_stats_mu_);
+        pa = present_acc_;
+        present_acc_ = PresentAcc{};
+    } else {
+        pa.presents = pa.frames = n;
+        pa.acquire_sum = w.acquire_sum;
+        pa.call_sum = w.present_sum;
+        pa.local_sum = w.local_sum;
+        pa.lat_sum = w.lat_sum;
+        pa.lat_n = w.lat_n;
+        pa.lat_max = w.lat_max;
+    }
 
     StatsWire sw{w.frames_rx,
                  n ? uint32_t(w.decode_sum / n) : 0,
                  w.decode_max,
                  refresh,
-                 n,
-                 w.lat_n ? uint32_t(w.lat_sum / w.lat_n) : 0,
-                 w.lat_max,
+                 pa.presents,
+                 pa.lat_n ? uint32_t(pa.lat_sum / pa.lat_n) : 0,
+                 pa.lat_max,
                  uint32_t(float(rx - w.rx0) * 8.f / 1000.f / dt),
                  uint32_t(float(aux_rx - w.aux_rx0) * 8.f / 1000.f / dt)};
     writer_->send(INKW_STATS, &sw, sizeof(sw));
@@ -809,21 +907,22 @@ void Session::maybe_send_stats() {
     d.aux_connected = aux_connected_;
     d.window_s = dt;
     d.fps_received = w.frames_rx / dt;
-    d.fps_presented = n / dt;
+    d.fps_presented = pa.presents / dt;
     d.refresh_hz = refresh / 1000.f;
     d.decode_mean_ms = n ? float(w.decode_sum) / n / 1000.f : 0;
     d.decode_max_ms = w.decode_max / 1000.f;
-    if (w.lat_n) {
-        d.latency_mean_ms = float(w.lat_sum) / w.lat_n / 1000.f;
-        d.latency_max_ms = w.lat_max / 1000.f;
+    if (pa.lat_n) {
+        d.latency_mean_ms = float(pa.lat_sum) / pa.lat_n / 1000.f;
+        d.latency_max_ms = pa.lat_max / 1000.f;
     }
-    d.receive_to_present_ms = n ? float(w.local_sum) / n / 1000.f : 0;
+    d.receive_to_present_ms = pa.frames ? float(pa.local_sum) / pa.frames / 1000.f : 0;
     auto per_frame = [&](uint64_t sum) { return n ? float(sum) / n / 1000.f : 0.f; };
     d.slot_wait_ms = per_frame(w.slot_wait_sum);
     d.data_wait_ms = per_frame(w.data_wait_sum);
     d.aux_wait_ms = per_frame(w.aux_wait_sum);
-    d.acquire_ms = per_frame(w.acquire_sum);
-    d.present_ms = per_frame(w.present_sum);
+    // Per present (with a presenting thread these waits no longer hold up frames).
+    d.acquire_ms = pa.presents ? float(pa.acquire_sum) / pa.presents / 1000.f : 0;
+    d.present_ms = pa.presents ? float(pa.call_sum) / pa.presents / 1000.f : 0;
     d.gpu_ms = w.gpu_n ? float(w.gpu_sum) / w.gpu_n / 1000.f : -1.f;
     // Mean over the frames that had PyroWave work.
     d.gpu_pyrowave_ms = w.gpu_pw_n ? float(w.gpu_pw_sum) / w.gpu_pw_n / 1000.f : -1.f;
@@ -878,7 +977,7 @@ std::string format_debug_stats(const DebugStats &s) {
         line("Latency capture to screen %.1f ms (max %.1f)", s.latency_mean_ms, s.latency_max_ms);
     line("Receive to screen %.1f ms, decode %.1f ms (max %.1f)", s.receive_to_present_ms, s.decode_mean_ms,
          s.decode_max_ms);
-    line("  waits: GPU slot %.1f, data %.1f, Wi-Fi part %.1f, screen image %.1f, present %.1f ms",
+    line("  waits: GPU slot %.1f, data %.1f, Wi-Fi part %.1f ms; display: screen image %.1f, present %.1f ms",
          s.slot_wait_ms, s.data_wait_ms, s.aux_wait_ms, s.acquire_ms, s.present_ms);
     if (s.gpu_ms >= 0) {
         if (s.gpu_pyrowave_ms >= 0)

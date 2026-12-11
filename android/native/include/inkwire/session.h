@@ -40,6 +40,10 @@ struct DeviceInfo {
     // How this stream reached us ("USB (accessory)", "Wi-Fi 192.168.1.5"), for the stats overlay.
     // The user just opened the app (HELLO_DEVICE flag USER_OPENED, §4).
     bool user_opened = false;
+    // Present on a thread of its own (the app): frames are decoded, queued and
+    // acked without waiting for a screen image, and each present shows the
+    // newest canvas. Off (tests): every frame is presented before its ack.
+    bool async_present = false;
     std::string link_name;
 };
 
@@ -235,7 +239,7 @@ private:
     // passes, then takes what arrived. Later arrivals for it are dropped.
     StripeSet take_stripes(uint32_t frame_id, uint32_t n, uint64_t deadline_us);
     void handle_stripe(const uint8_t *p, uint32_t len);
-    bool commit(Compositor::Slot *slot, uint64_t *present_ns);
+    bool commit(Compositor::Slot *slot, uint64_t *present_ns, Compositor::PresentInfo *info = nullptr);
     void start_aux(const uint8_t *p, uint32_t len);
     void maybe_send_stats();
 
@@ -264,6 +268,26 @@ private:
     void drop_aux();
     std::mutex target_mu_;
     PresentTarget *target_ = nullptr;
+    // Presenting thread (DeviceInfo::async_present). present_wait_mu_ guards
+    // present_want_ (latest canvas frame to show).
+    std::thread presenter_;
+    std::mutex present_wait_mu_;
+    std::condition_variable present_cv_;
+    uint64_t present_want_ = 0;
+    void present_loop();
+    void request_present(uint64_t frame);
+    // Frames waiting to be shown, for latency stats, and what presents
+    // measured since the last stats window; present_stats_mu_.
+    struct Unshown {
+        uint64_t canvas_frame, first_us, capture_us;
+    };
+    struct PresentAcc {
+        uint32_t presents = 0, frames = 0, lat_n = 0, lat_max = 0;
+        uint64_t acquire_sum = 0, call_sum = 0, local_sum = 0, lat_sum = 0;
+    };
+    std::mutex present_stats_mu_;
+    std::deque<Unshown> unshown_;
+    PresentAcc present_acc_;
 
     // Current configuration.
     std::atomic<uint32_t> config_id_{0};
