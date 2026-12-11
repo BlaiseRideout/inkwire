@@ -42,9 +42,11 @@ bool SwapchainTarget::build() {
     if (extent_.width == UINT32_MAX) extent_ = caps.minImageExtent;
     if (extent_.width == 0 || extent_.height == 0) return false;
 
-    // Fewest images that still let us render without stalling: 2 for FIFO
-    // (front + back), 3 for MAILBOX.
-    uint32_t count = mode_ == VK_PRESENT_MODE_MAILBOX_KHR ? 3 : 2;
+    // 3 images: with 2 under FIFO the presenting thread waits for the shown
+    // image to come back after every present (about two vsyncs on Android),
+    // which capped presents at ~35-45/s on a 90 Hz panel. Presents always show
+    // the newest canvas, so the third image adds at most one refresh of queueing.
+    uint32_t count = 3;
     if (count < caps.minImageCount) count = caps.minImageCount;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
 
