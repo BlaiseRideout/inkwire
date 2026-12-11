@@ -1502,6 +1502,9 @@ fn new_desk(
         match Injector::new(geo) {
             Ok(mut i) => {
                 i.pan_mode = opts.pan_mode;
+                i.barrel_right_click = compositor::detect()
+                    .ok()
+                    .and_then(compositor::barrel_right_click_check);
                 Some(i)
             }
             Err(e) => {

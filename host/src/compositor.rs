@@ -22,6 +22,16 @@ pub enum Kind {
     Hyprland,
 }
 
+/// For [`crate::input::Injector::barrel_right_click`], where supported.
+pub fn barrel_right_click_check(kind: Kind) -> Option<fn() -> bool> {
+    match kind {
+        Kind::Hyprland if crate::settings::barrel_right_click() => {
+            Some(hypr::right_click_surface_at_cursor)
+        }
+        _ => None,
+    }
+}
+
 pub fn detect() -> Result<Kind> {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         Ok(Kind::Hyprland)
@@ -468,6 +478,59 @@ mod hypr {
                 Err(e) => warn!("could not move {addr} back: {e:#}"),
             }
         }
+    }
+
+    /// Is the cursor over a desktop shell surface (bar, tray, launcher,
+    /// notification: any layer surface above the wallpaper) or a window of
+    /// an app listed in `barrel_right_click_apps`?
+    pub fn right_click_surface_at_cursor() -> bool {
+        let get = |cmd: &str| -> Option<serde_json::Value> {
+            request(cmd)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+        };
+        let Some(pos) = get("j/cursorpos") else {
+            return false;
+        };
+        let (cx, cy) = (
+            pos["x"].as_f64().unwrap_or(-1.0),
+            pos["y"].as_f64().unwrap_or(-1.0),
+        );
+        let inside =
+            |x: f64, y: f64, w: f64, h: f64| cx >= x && cy >= y && cx < x + w && cy < y + h;
+        if let Some(layers) = get("j/layers").and_then(|v| v.as_object().cloned()) {
+            for mon in layers.values() {
+                let Some(levels) = mon["levels"].as_object() else {
+                    continue;
+                };
+                for (level, list) in levels {
+                    if level == "0" {
+                        continue; // background (wallpaper)
+                    }
+                    for l in list.as_array().into_iter().flatten() {
+                        let f = |k: &str| l[k].as_f64().unwrap_or(0.0);
+                        if inside(f("x"), f("y"), f("w"), f("h")) {
+                            log::debug!("barrel tap on layer {}: right click", l["namespace"]);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        let apps = crate::settings::barrel_right_click_apps();
+        if apps.is_empty() {
+            return false;
+        }
+        // The active window under the cursor (the pen focuses what it hovers).
+        let Some(w) = get("j/activewindow") else {
+            return false;
+        };
+        let class = w["class"].as_str().unwrap_or("").to_lowercase();
+        let (at, size) = (&w["at"], &w["size"]);
+        let n = |v: &serde_json::Value, i| v[i].as_f64().unwrap_or(0.0);
+        !class.is_empty()
+            && apps.iter().any(|a| class.contains(a.as_str()))
+            && inside(n(at, 0), n(at, 1), n(size, 0), n(size, 1))
     }
 
     fn is_tablet_app(class: &str) -> bool {

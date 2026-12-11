@@ -86,6 +86,13 @@ pub struct Injector {
     geo: Geometry,
     pen_tool: u8,
     pen_buttons: u8,
+    pen_touching: bool,
+    /// Says whether a pen tap with the barrel button held, at the cursor,
+    /// should be a right click (desktop shell surfaces like the tray, and
+    /// apps the user listed), rather than a tap with the button held.
+    pub barrel_right_click: Option<fn() -> bool>,
+    /// The current pen touch is being sent as a right click.
+    right_clicking: bool,
     /// Android pointer id → slot.
     slots: HashMap<u16, i32>,
     next_tracking_id: i32,
@@ -198,6 +205,9 @@ impl Injector {
             geo,
             pen_tool: 0,
             pen_buttons: 0,
+            pen_touching: false,
+            barrel_right_click: None,
+            right_clicking: false,
             slots: HashMap::new(),
             next_tracking_id: 1,
         })
@@ -224,6 +234,25 @@ impl Injector {
             proto::pen::TOOL_NONE
         };
 
+        let touching_now = tool != proto::pen::TOOL_NONE && p.buttons & proto::pen::TOUCHING != 0;
+        // Barrel button held as the pen lands on the tray or a panel: a right
+        // click (those don't take tablet input, and Hyprland passes stylus
+        // buttons on only as tablet events). Drawing apps keep the button.
+        if touching_now
+            && !self.pen_touching
+            && p.buttons & proto::pen::BUTTON1 != 0
+            && self.barrel_right_click.is_some_and(|here| here())
+        {
+            self.move_to(p.x, p.y)?;
+            self.pointer.emit(&[ev_key(KeyCode::BTN_RIGHT, true)])?;
+            self.right_clicking = true;
+        }
+        self.pen_touching = touching_now;
+        if self.right_clicking && !touching_now {
+            self.pointer.emit(&[ev_key(KeyCode::BTN_RIGHT, false)])?;
+            self.right_clicking = false;
+        }
+
         // Tool changed (or left range): release everything on the old tool first.
         if self.pen_tool != proto::pen::TOOL_NONE && tool != self.pen_tool {
             evs.push(ev_key(KeyCode::BTN_TOUCH, false));
@@ -246,7 +275,8 @@ impl Injector {
         let (x, y) = self.xy(p.x, p.y);
         evs.push(ev_abs(Abs::ABS_X, x));
         evs.push(ev_abs(Abs::ABS_Y, y));
-        let touching = p.buttons & proto::pen::TOUCHING != 0;
+        // While it's a right click, the pen itself only hovers.
+        let touching = p.buttons & proto::pen::TOUCHING != 0 && !self.right_clicking;
         let pressure = if touching {
             (p.pressure.clamp(0.0, 1.0) * PRESSURE_MAX as f32) as i32
         } else {
