@@ -95,7 +95,12 @@ class InputCapture(private val bridge: NativeBridge) {
     private val holdFired = Runnable {
         holdStart.clear()
         handler.removeCallbacks(promotePending)  // nothing may come down while suppressed
-        cancelFingers(nowUs())  // host sees the touches cancelled, so no gesture fires
+        // The host can only lift a cancelled touch (Hyprland ignores touch cancels), and apps
+        // like Krita fire a four-finger tap on any lift of still fingers, however long they
+        // were held. Moving them past the tap slop first makes it a (tiny) drag, not a tap.
+        val t = nowUs()
+        driftFingers(t)
+        cancelFingers(t + 1)
         suppressFingers = true
         onFourFingerHold?.invoke()
     }
@@ -527,6 +532,20 @@ class InputCapture(private val bridge: NativeBridge) {
         holdStart.clear()
     }
 
+    /** Moves every finger the host has down by [HOLD_DRIFT_PX], so lifting them isn't a tap. */
+    private fun driftFingers(tUs: Long) {
+        if (activeFingers.isEmpty()) return
+        beginTouch(tUs)
+        var n = 0
+        for (id in activeFingers) {
+            if (n == 16) break
+            val s = lastSample[id] ?: continue
+            putContact(id, Proto.TOUCH_DOWN, s[0] + HOLD_DRIFT_PX, s[1], s[2], s[3])
+            n++
+        }
+        endTouch(n)
+    }
+
     private fun cancelFingers(tUs: Long) {
         if (activeFingers.isEmpty()) return
         beginTouch(tUs)
@@ -583,6 +602,8 @@ class InputCapture(private val bridge: NativeBridge) {
         private const val TOOL_TYPE_PALM = 5  // MotionEvent.TOOL_TYPE_PALM
         private const val HOLD_MS = 1200L
         private const val HOLD_SLOP_PX = 48f
+        /** Past Krita's 16 px tap slop on the host, in view pixels (about the same as the host's). */
+        private const val HOLD_DRIFT_PX = 40f
         /** A finger silent this long after the pen arrived counts as frozen (see [cancelFrozenFingers]). */
         private const val FROZEN_FINGER_MS = 120L
     }

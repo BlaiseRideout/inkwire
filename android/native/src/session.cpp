@@ -703,7 +703,7 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
     uint64_t present_us = present_ns ? present_ns / 1000 : now_us();
     win_.frames_presented++;
     {
-        win_.slot_wait_sum += slot_wait_ns / 1000;
+        win_.slot_wait_sum += (slot_wait_ns + compositor_->timing().queue_wait) / 1000;
         win_.data_wait_sum += data_wait_us;
         win_.aux_wait_sum += aux_wait_us;
         win_.acquire_sum += pinfo.acquire / 1000;
