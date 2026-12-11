@@ -76,6 +76,7 @@ class InputCapture(private val bridge: NativeBridge) {
 
     private var penInRange = false
     private var penTouching = false
+    private var loggedPenPalmFlag = false
     private var penTool = Proto.PEN_TOOL_PEN
     private var penKeyButtons = 0  // side switches reported as key events (KEYCODE_STYLUS_BUTTON_*)
     private var lastPenButtonState = -1
@@ -496,7 +497,16 @@ class InputCapture(private val bridge: NativeBridge) {
             val id = c.id
             val lifting = !c.down
             val sample = floatArrayOf(c.x, c.y, c.pressure, c.majorPx)
-            val kind = palm.update(id, tMs, mm(c.majorPx), mm(c.minorPx), c.palm, nearPen)
+            // The MovinkPad's touch firmware marks every contact as a palm (MT_TOOL_PALM)
+            // while the pen is in range: that's how Android turns touch off then. In raw mode
+            // Inkwire does the palm rejection, so that blanket flag is ignored near the pen
+            // and the size and shape check (stricter near the pen) decides.
+            val firmwarePalm = c.palm && !nearPen
+            if (c.palm && nearPen && !loggedPenPalmFlag) {
+                loggedPenPalmFlag = true
+                Log.i(TAG, "touchscreen flags contacts as palms while the pen is near; using our own check")
+            }
+            val kind = palm.update(id, tMs, mm(c.majorPx), mm(c.minorPx), firmwarePalm, nearPen)
             when {
                 kind == PalmClassifier.Kind.PALM -> {
                     if (activeFingers.remove(id)) rows += Row(id, Proto.TOUCH_CANCELLED, sample)
