@@ -152,6 +152,12 @@ pub struct Encoder {
     lossy: Vec<bool>,
     /// Per tile: frames since it last changed.
     age: Vec<u32>,
+    /// Per tile: how many near-match COPYs (see `APPROX_MEAN`) its device
+    /// pixels went through since they were last sent; each can be off by
+    /// up to half a pixel, so this caps how far they drift.
+    drift: Vec<u8>,
+    /// Shift of the last COPY: where the next pan search looks first.
+    last_shift: Option<(i32, i32)>,
     pyro: Option<EncoderCache>,
     pyro_chroma: i32,
     /// The GPU (capture-device) PyroWave path failed once: CPU from now on.
@@ -176,6 +182,17 @@ const COPY_MIN_TILES: usize = 24;
 const COPY_RANGE: i32 = 256;
 /// Length of a probe row segment, pixels.
 const PROBE: usize = 64;
+/// A tile counts as moved when it matches the shifted picture to within
+/// this mean difference per colour channel. Touch pans in apps that
+/// resample the canvas (Krita rotated or zoomed) move it by fractions of a
+/// pixel, so nothing matches exactly. Such tiles are copied, marked lossy
+/// and refined once the pan settles.
+const APPROX_MEAN: u32 = 6;
+/// Near-match COPYs a tile may go through before it must be re-sent.
+const MAX_DRIFT: u8 = 3;
+/// Largest shift the near-match search tries, pixels, each axis (it can't
+/// use the exact search's quick first-bytes test, so it's kept smaller).
+const APPROX_RANGE: i32 = 96;
 /// Lossy tiles must be unchanged for this many frames before refinement.
 const REFINE_AFTER_FRAMES: u32 = 2;
 
@@ -199,6 +216,8 @@ impl Encoder {
             shadow: vec![0; (width * height * 3) as usize],
             lossy: vec![false; n],
             age: vec![0; n],
+            drift: vec![0; n],
+            last_shift: None,
             pyro,
             pyro_chroma: if chroma444 {
                 pyrowave::CHROMA_444
@@ -262,15 +281,21 @@ impl Encoder {
         // previous picture shifted, move that on the device with COPY (and in
         // the shadow), so only what's left differs below.
         let mut copy = None;
+        // Tiles the COPY moved to within APPROX_MEAN: (index, new drift).
+        let mut near: Vec<(usize, u8)> = vec![];
         let tpan = crate::proto::now_us();
         if !full {
             let n = candidate.iter().filter(|c| **c).count();
             let tc = crate::proto::now_us();
             let hit = if n >= COPY_MIN_TILES
                 && let Some(r) = self.tile_bbox(&candidate)
-                && let Some((dx, dy)) = self.find_shift(frame, r)
+                && let Some((dx, dy)) = self
+                    .find_shift(frame, r)
+                    .or_else(|| self.find_shift_near(frame, r))
             {
-                let v = self.verify_shift(frame, r, dx, dy).map(|src| (src, dx, dy));
+                let v = self
+                    .verify_shift(frame, r, dx, dy)
+                    .map(|(src, near)| (src, dx, dy, near));
                 log::debug!(
                     "pan search ({dx},{dy}): {} in {} us",
                     if v.is_some() { "hit" } else { "rejected" },
@@ -280,8 +305,10 @@ impl Encoder {
             } else {
                 None
             };
-            if let Some((src, dx, dy)) = hit {
+            self.last_shift = hit.as_ref().map(|h| (h.1, h.2));
+            if let Some((src, dx, dy, n)) = hit {
                 self.apply_copy(src, dx, dy);
+                near = n;
                 // Everything under the destination must be re-checked against
                 // the new frame (e.g. a static overlay the copy covered).
                 let t = self.tile;
@@ -341,10 +368,25 @@ impl Encoder {
             })
             .collect();
 
+        // Near matches: the device has the copied picture, close enough for
+        // now. The shadow holds the real one (step 2 just wrote it), so
+        // they're lossy: refinement sends them once the pan stops.
+        let mut changed = changed;
+        let mut is_near = vec![false; changed.len()];
+        for &(i, d) in &near {
+            is_near[i] = true;
+            if changed[i] {
+                changed[i] = false;
+                self.lossy[i] = true;
+                self.drift[i] = d;
+                self.age[i] = 0;
+            }
+        }
         for (i, ch) in changed.iter().enumerate() {
             if *ch {
                 self.age[i] = 0;
-            } else {
+                self.drift[i] = 0;
+            } else if !is_near[i] {
                 self.age[i] = self.age[i].saturating_add(1);
             }
         }
@@ -494,6 +536,7 @@ impl Encoder {
                 out.push(u);
                 for c in run.1..run.1 + run.2 {
                     self.lossy[(run.0 * self.cols + c) as usize] = false;
+                    self.drift[(run.0 * self.cols + c) as usize] = 0;
                 }
                 if used >= budget {
                     break 'batches;
@@ -770,10 +813,96 @@ impl Encoder {
         }
     }
 
+    /// Guess a shift whose content matches only to within APPROX_MEAN (a pan
+    /// by a fraction of a pixel, resampled): near the last pan's shift
+    /// first, then within APPROX_RANGE. Probes vote; shifts one pixel apart
+    /// count as agreeing.
+    fn find_shift_near(&self, frame: &Frame, r: Rect) -> Option<(i32, i32)> {
+        if (r.w as usize) < PROBE * 2 || r.h < 8 {
+            return None;
+        }
+        let (w, h) = (self.width as i32, self.height as i32);
+        let stride = self.width as usize * 3;
+        let shadow = &self.shadow;
+        let limit = (PROBE as u32 * 3 * APPROX_MEAN) / 2;
+        let probes: Vec<(u32, u32)> = (1..4u32)
+            .flat_map(|a| (1..4u32).map(move |c| (a, c)))
+            .map(|(a, c)| (r.x + (r.w - PROBE as u32) * c / 4, r.y + r.h * a / 4))
+            .collect();
+        let last = self.last_shift;
+        let found: Vec<Option<((i32, i32), u32)>> = probes
+            .par_iter()
+            .map(|&(px, py)| {
+                let mut seg = [0u8; PROBE * 3];
+                Self::frame_rgb(frame, px, py, PROBE, &mut seg);
+                // Needs some contrast, or it matches anywhere on a plain canvas.
+                let (lo, hi) = seg
+                    .iter()
+                    .fold((255u8, 0u8), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+                if hi - lo < 48 {
+                    return None;
+                }
+                let at = |dx: i32, dy: i32| -> Option<u32> {
+                    let (ox, oy) = (px as i32 - dx, py as i32 - dy);
+                    if ox < 0 || oy < 0 || ox > w - PROBE as i32 || oy >= h {
+                        return None;
+                    }
+                    let o = oy as usize * stride + ox as usize * 3;
+                    sad_within(&seg, &shadow[o..o + PROBE * 3], limit)
+                };
+                let consider = |best: &mut Option<((i32, i32), u32)>, dx: i32, dy: i32| {
+                    if let Some(d) = at(dx, dy)
+                        && best.is_none_or(|b| d < b.1)
+                    {
+                        *best = Some(((dx, dy), d));
+                    }
+                };
+                let mut best = None;
+                if let Some((lx, ly)) = last {
+                    for dy in ly - 3..=ly + 3 {
+                        for dx in lx - 3..=lx + 3 {
+                            consider(&mut best, dx, dy);
+                        }
+                    }
+                    if best.is_some() {
+                        return best;
+                    }
+                }
+                for dy in -APPROX_RANGE..=APPROX_RANGE {
+                    for dx in -APPROX_RANGE..=APPROX_RANGE {
+                        consider(&mut best, dx, dy);
+                    }
+                }
+                best
+            })
+            .collect();
+        let found: Vec<((i32, i32), u32)> = found.into_iter().flatten().collect();
+        let agree = |s: (i32, i32)| {
+            found
+                .iter()
+                .filter(|(f, _)| (f.0 - s.0).abs() <= 1 && (f.1 - s.1).abs() <= 1)
+                .count()
+        };
+        let (s, n) = found
+            .iter()
+            .map(|(s, d)| (*s, agree(*s), *d))
+            .max_by_key(|(_, n, d)| (*n, std::cmp::Reverse(*d)))
+            .map(|(s, n, _)| (s, n))?;
+        (n >= 2 && s != (0, 0)).then_some(s)
+    }
+
     /// Check a shift tile by tile: the destination is the part of `r` the
     /// shifted content still covers. Returns the source rect to copy if at
-    /// least 80% of the tiles that changed match the shifted shadow exactly.
-    fn verify_shift(&self, frame: &Frame, r: Rect, dx: i32, dy: i32) -> Option<Rect> {
+    /// least 80% of the tiles that changed match the shifted shadow, and
+    /// the tiles that only match to within APPROX_MEAN, with their drift
+    /// after this copy.
+    fn verify_shift(
+        &self,
+        frame: &Frame,
+        r: Rect,
+        dx: i32,
+        dy: i32,
+    ) -> Option<(Rect, Vec<(usize, u8)>)> {
         let (rx0, ry0, rx1, ry1) = (
             r.x as i32,
             r.y as i32,
@@ -796,14 +925,24 @@ impl Encoder {
         }
         let span = ((tc1 - tc0) * t) as usize;
         let ncols = (tc1 - tc0) as usize;
-        // Per tile: does it match the shifted picture, and is it unchanged in
-        // place (static UI around a panned canvas, which mustn't count)?
-        let rows: Vec<(Vec<bool>, Vec<bool>)> = (tr0..tr1)
+        let near_limit = (t * t) as u64 * 3 * APPROX_MEAN as u64;
+        // Per tile: does it match the shifted picture (exactly, or to within
+        // APPROX_MEAN), and is it unchanged in place (static UI around a
+        // panned canvas, which mustn't count)?
+        struct Row {
+            moved: Vec<bool>,
+            sad: Vec<u64>,
+            same: Vec<bool>,
+        }
+        let rows: Vec<Row> = (tr0..tr1)
             .into_par_iter()
             .map(|tr| {
                 let mut line = vec![0u8; span * 3];
-                let mut moved = vec![true; ncols];
-                let mut same = vec![true; ncols];
+                let mut row = Row {
+                    moved: vec![true; ncols],
+                    sad: vec![0; ncols],
+                    same: vec![true; ncols],
+                };
                 let tb = t as usize * 3;
                 for y in tr * t..(tr + 1) * t {
                     Self::frame_rgb(frame, (tc0 * t) as u32, y as u32, span, &mut line);
@@ -813,15 +952,25 @@ impl Encoder {
                         &shadow[y as usize * stride + (tc0 * t) as usize * 3..][..line.len()];
                     for k in 0..ncols {
                         let seg = k * tb..(k + 1) * tb;
-                        moved[k] = moved[k] && line[seg.clone()] == old[seg.clone()];
-                        same[k] = same[k] && line[seg.clone()] == here[seg];
+                        if line[seg.clone()] != old[seg.clone()] {
+                            row.moved[k] = false;
+                            if row.sad[k] <= near_limit {
+                                row.sad[k] += line[seg.clone()]
+                                    .iter()
+                                    .zip(&old[seg.clone()])
+                                    .map(|(a, b)| a.abs_diff(*b) as u64)
+                                    .sum::<u64>();
+                            }
+                        }
+                        row.same[k] = row.same[k] && line[seg.clone()] == here[seg];
                     }
                 }
-                (moved, same)
+                row
             })
             .collect();
         let (mut hit, mut changed) = (0usize, 0usize);
         let (mut c0, mut r0, mut c1, mut r1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut near = vec![];
         // A changed tile whose source isn't all moving content (e.g. the
         // strip a pan reveals, whose source is the static UI next to the
         // canvas) can't match; leave it out of the ratio.
@@ -833,7 +982,7 @@ impl Encoder {
                         || sr >= tr1
                         || sc < tc0
                         || sc >= tc1
-                        || rows[(sr - tr0) as usize].1[(sc - tc0) as usize]
+                        || rows[(sr - tr0) as usize].same[(sc - tc0) as usize]
                     {
                         return false;
                     }
@@ -841,17 +990,35 @@ impl Encoder {
             }
             true
         };
-        for (ri, (moved, same)) in rows.iter().enumerate() {
+        // Drift of what a near match would copy into tile (c, r).
+        let source_drift = |c: i32, r: i32| {
+            let (sx0, sy0) = (c * t - dx, r * t - dy);
+            let mut d = 0u8;
+            for sr in sy0.div_euclid(t)..=(sy0 + t - 1).div_euclid(t) {
+                for sc in sx0.div_euclid(t)..=(sx0 + t - 1).div_euclid(t) {
+                    d = d.max(self.drift[(sr * self.cols as i32 + sc) as usize]);
+                }
+            }
+            d
+        };
+        for (ri, row) in rows.iter().enumerate() {
             for k in 0..ncols {
-                if same[k] {
+                if row.same[k] {
                     continue;
                 }
                 let (c, r) = (tc0 + k as i32, tr0 + ri as i32);
-                if !moved[k] && !source_moves(c, r) {
+                if !row.moved[k] && !source_moves(c, r) {
                     continue;
                 }
                 changed += 1;
-                if moved[k] {
+                let close = !row.moved[k] && row.sad[k] <= near_limit && {
+                    let d = source_drift(c, r);
+                    d < MAX_DRIFT && {
+                        near.push(((r * self.cols as i32 + c) as usize, d + 1));
+                        true
+                    }
+                };
+                if row.moved[k] || close {
                     hit += 1;
                     (c0, r0, c1, r1) = (c0.min(c), r0.min(r), c1.max(c + 1), r1.max(r + 1));
                 }
@@ -864,12 +1031,15 @@ impl Encoder {
             return None;
         }
         // Copy only the block the matching tiles span (not the static UI around it).
-        Some(Rect {
-            x: (c0 * t - dx) as u32,
-            y: (r0 * t - dy) as u32,
-            w: ((c1 - c0) * t) as u32,
-            h: ((r1 - r0) * t) as u32,
-        })
+        Some((
+            Rect {
+                x: (c0 * t - dx) as u32,
+                y: (r0 * t - dy) as u32,
+                w: ((c1 - c0) * t) as u32,
+                h: ((r1 - r0) * t) as u32,
+            },
+            near,
+        ))
     }
 
     /// Apply a COPY to the shadow and move the lossy marks with it.
@@ -891,19 +1061,22 @@ impl Encoder {
         let t = self.tile as i32;
         let cols = self.cols as i32;
         let old = self.lossy.clone();
+        let old_drift = self.drift.clone();
         let (dx0, dy0) = (x as i32, y as i32);
         let (dx1, dy1) = (dx0 + src.w as i32, dy0 + src.h as i32);
         for tr in dy0 / t..(dy1 + t - 1) / t {
             for tc in dx0 / t..(dx1 + t - 1) / t {
                 let (sx0, sy0) = ((tc * t).max(dx0) - dx, (tr * t).max(dy0) - dy);
                 let (sx1, sy1) = (((tc + 1) * t).min(dx1) - dx, ((tr + 1) * t).min(dy1) - dy);
-                let mut l = false;
+                let (mut l, mut d) = (false, 0u8);
                 for sr in sy0 / t..(sy1 + t - 1) / t {
                     for sc in sx0 / t..(sx1 + t - 1) / t {
                         l |= old[(sr * cols + sc) as usize];
+                        d = d.max(old_drift[(sr * cols + sc) as usize]);
                     }
                 }
                 self.lossy[(tr * cols + tc) as usize] = l;
+                self.drift[(tr * cols + tc) as usize] = d;
             }
         }
     }
@@ -1003,6 +1176,23 @@ impl Encoder {
             mask,
         })
     }
+}
+
+/// Sum of absolute differences of `a` and `b`, or None once past `limit`
+/// (checked every 8 pixels, so most wrong offsets stop early).
+fn sad_within(a: &[u8], b: &[u8], limit: u32) -> Option<u32> {
+    let mut s = 0u32;
+    for (x, y) in a.chunks(24).zip(b.chunks(24)) {
+        s += x
+            .iter()
+            .zip(y)
+            .map(|(p, q)| p.abs_diff(*q) as u32)
+            .sum::<u32>();
+        if s > limit {
+            return None;
+        }
+    }
+    Some(s)
 }
 
 /// Grow [a, b) to a length that is a multiple of 128 (or `max`), staying inside [0, max).
@@ -1275,6 +1465,81 @@ mod tests {
     }
 
     #[test]
+    fn subpixel_pan_is_copied_then_refined() {
+        // A smooth "canvas" drawn at a fractional offset, as Krita renders a
+        // rotated or zoomed canvas panned by touch: nothing matches exactly.
+        let (w, h) = (1024u32, 768u32);
+        let canvas = Rect {
+            x: 128,
+            y: 64,
+            w: 768,
+            h: 640,
+        };
+        let draw = |ox: f32, oy: f32| {
+            let mut img: Vec<u8> = (0..w * h * 4)
+                .map(|i| noise(i / 4 % w + 5000, i / 4 / w) | 1)
+                .collect();
+            for y in canvas.y..canvas.y + canvas.h {
+                for x in canvas.x..canvas.x + canvas.w {
+                    let (cx, cy) = (x as f32 - ox, y as f32 - oy);
+                    let v = |a: f32, b: f32| {
+                        (128.0 + 110.0 * (a / 11.0).sin() * (b / 13.0).cos()) as u8
+                    };
+                    let o = ((y * w + x) * 4) as usize;
+                    img[o..o + 3].copy_from_slice(&[v(cx, cy), v(cy, cx), v(cx + cy, cx - cy)]);
+                }
+            }
+            img
+        };
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        let mut fb = vec![0u8; (w * h * 3) as usize];
+        let a = draw(0.0, 0.0);
+        let (u, _, _) = enc.encode(&frame(&a, w, h, vec![]), usize::MAX);
+        apply(&mut fb, w, &u);
+        let all = vec![Rect { x: 0, y: 0, w, h }];
+        let b = draw(23.4, -9.6);
+        let (u, _, st) = enc.encode(&frame(&b, w, h, all.clone()), usize::MAX);
+        match &u[0] {
+            Update::Copy { dx, dy, .. } => assert_eq!((*dx, *dy), (23, -10)),
+            _ => panic!("expected a COPY first"),
+        }
+        assert!(st.copied_px > 400 * 400, "copied {}", st.copied_px);
+        let sent: usize = u.iter().map(|u| u.wire_len()).sum();
+        assert!(sent < (canvas.w * canvas.h) as usize, "sent {sent}");
+        assert!(enc.lossy_tiles() > 50, "lossy {}", enc.lossy_tiles());
+        apply(&mut fb, w, &u);
+        // Still: refinement brings the device to the exact picture.
+        for _ in 0..3 {
+            let (u, _, _) = enc.encode(&frame(&b, w, h, vec![]), usize::MAX);
+            apply(&mut fb, w, &u);
+        }
+        assert_eq!(enc.lossy_tiles(), 0);
+        assert_eq!(enc.shadow(), &fb[..]);
+    }
+
+    #[test]
+    fn near_match_copies_stop_after_max_drift() {
+        let mut enc = Encoder::new(256, 256, 64, None, true);
+        enc.drift.iter_mut().for_each(|d| *d = MAX_DRIFT);
+        let f = vec![7u8; 256 * 256 * 4];
+        let fr = frame(&f, 256, 256, vec![]);
+        // Every tile's source has drifted as far as allowed: no near matches.
+        if let Some((_, near)) = enc.verify_shift(
+            &fr,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 256,
+                h: 256,
+            },
+            64,
+            0,
+        ) {
+            assert!(near.is_empty());
+        }
+    }
+
+    #[test]
     fn snap_rules() {
         assert_eq!(snap(64, 128, 2200), (64, 128));
         assert_eq!(snap(2100, 2200, 2200), (2072, 128));
@@ -1411,6 +1676,32 @@ mod bench {
         let r = enc.find_shift(&fb, Rect { x: 0, y: 0, w, h });
         eprintln!(
             "find_shift on unrelated frames: {:?} in {:?}",
+            r,
+            t.elapsed()
+        );
+        let t = std::time::Instant::now();
+        let r = enc.find_shift_near(&fb, Rect { x: 0, y: 0, w, h });
+        eprintln!(
+            "find_shift_near on unrelated frames: {:?} in {:?}",
+            r,
+            t.elapsed()
+        );
+        // Smooth content (video, gradients): wrong offsets stay under the
+        // limit for longer, the worst case for the near search.
+        let smooth = |k: f32| -> Vec<u8> {
+            (0..w * h * 4)
+                .map(|i| {
+                    let (x, y) = ((i / 4 % w) as f32, (i / 4 / w) as f32);
+                    (128.0 + 100.0 * ((x + k) / 40.0).sin() * ((y * k) / 3000.0).cos()) as u8
+                })
+                .collect()
+        };
+        enc.encode(&f(&smooth(1.0)), usize::MAX);
+        let fs = f(&smooth(7.0));
+        let t = std::time::Instant::now();
+        let r = enc.find_shift_near(&fs, Rect { x: 0, y: 0, w, h });
+        eprintln!(
+            "find_shift_near on smooth frames: {:?} in {:?}",
             r,
             t.elapsed()
         );
