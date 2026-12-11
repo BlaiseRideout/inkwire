@@ -520,6 +520,10 @@ pub struct DeviceStats {
     pub latency_max_us: u32,
     pub primary_rx_kbps: u32,
     pub aux_rx_kbps: u32,
+    /// GPU time of this window's PyroWave decodes, and the rect pixels
+    /// (thousands) they decoded; 0 = none or not reported.
+    pub pyrowave_gpu_us: u32,
+    pub pyrowave_kpx: u32,
 }
 
 impl DeviceStats {
@@ -533,7 +537,9 @@ impl DeviceStats {
             .u32(self.latency_mean_us)
             .u32(self.latency_max_us)
             .u32(self.primary_rx_kbps)
-            .u32(self.aux_rx_kbps);
+            .u32(self.aux_rx_kbps)
+            .u32(self.pyrowave_gpu_us)
+            .u32(self.pyrowave_kpx);
         b.0
     }
     pub fn decode(p: &[u8]) -> Result<Self> {
@@ -550,6 +556,8 @@ impl DeviceStats {
             latency_max_us: opt(),
             primary_rx_kbps: opt(),
             aux_rx_kbps: opt(),
+            pyrowave_gpu_us: opt(),
+            pyrowave_kpx: opt(),
         })
     }
 }
@@ -807,7 +815,7 @@ mod tests {
         assert_eq!(Pen::default().encode().len(), 40);
         assert_eq!(Key::default().encode().len(), 13);
         assert_eq!(HostStats::default().encode().len(), HostStats::LEN);
-        assert_eq!(DeviceStats::default().encode().len(), 36);
+        assert_eq!(DeviceStats::default().encode().len(), 44);
         let h = HostStats {
             clock_offset_us: -1234,
             refresh_mhz: 90_000,

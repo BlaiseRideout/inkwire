@@ -34,7 +34,8 @@ pub struct Options {
     pub link_mbps: Option<f64>,
     pub pyrowave: bool,
     pub pyrowave_lib: Option<String>,
-    pub chroma444: bool,
+    /// PyroWave chroma: chosen while running, or fixed.
+    pub chroma: crate::chroma::Mode,
     pub no_input: bool,
     pub max_in_flight: u32,
     /// Recognise gestures (true) or pass raw multitouch through (false).
@@ -237,6 +238,10 @@ struct Shared {
     last_rx_us: AtomicU64,
     /// BYE reason received from the device, if any.
     peer_bye: Mutex<Option<u32>>,
+    /// The device sent HELLO_DEVICE mid-session: the app restarted and its new
+    /// stream came in on the link we still had open (USB accessory mode has no
+    /// hang-up), so it waits for a handshake this session will never send.
+    peer_restarted: AtomicBool,
     clock: Mutex<ClockSync>,
     pong_cv: Condvar,
     acks: Mutex<Vec<FrameAck>>,
@@ -262,6 +267,9 @@ struct Shared {
     input_lat: Mutex<LatAcc>,
     /// Latest STATS from the device.
     dev_stats: Mutex<Option<proto::DeviceStats>>,
+    /// PyroWave decode cost from the latest STATS, not yet given to the
+    /// chroma choice: (GPU µs, thousand pixels).
+    pw_cost: Mutex<Option<(u32, u32)>>,
     /// Acks of frames that had a striped part: (frame_id, updates that
     /// missed the deadline, Wi-Fi part's finish minus USB part's, µs,
     /// whether the tablet reports its late parts with STRIPE_LATE).
@@ -460,11 +468,12 @@ pub fn run(
         *desk = None;
     }
     let device_pyro = dev.codecs & (codec::PYROWAVE_420 | codec::PYROWAVE_444) != 0;
-    let chroma444 = if opts.chroma444 {
-        dev.codecs & codec::PYROWAVE_444 != 0
-    } else {
-        dev.codecs & codec::PYROWAVE_420 == 0
-    };
+    let mut chroma_ctl = crate::chroma::ChromaCtl::new(
+        opts.chroma,
+        dev.codecs & codec::PYROWAVE_420 != 0,
+        dev.codecs & codec::PYROWAVE_444 != 0,
+    );
+    let chroma444 = chroma_ctl.chroma() == pyrowave::CHROMA_444;
     if desk.is_none() {
         *desk = Some(new_desk(opts, &dev, key, device_pyro, chroma444)?);
     }
@@ -474,12 +483,15 @@ pub fn run(
         warn!("could not set the virtual monitor's refresh: {e:#}");
     }
     d.enc.force_full = true;
+    d.enc.set_pyro_chroma(chroma_ctl.chroma());
     if !device_pyro {
         d.enc.disable_pyro();
     }
     let mut codecs = codec::TILE_LZ4 | codec::TILE_RAW;
     if d.enc.has_pyro() {
-        codecs |= if chroma444 {
+        codecs |= if chroma_ctl.switches() {
+            codec::PYROWAVE_420 | codec::PYROWAVE_444
+        } else if chroma444 {
             codec::PYROWAVE_444
         } else {
             codec::PYROWAVE_420
@@ -625,9 +637,21 @@ pub fn run(
     let end = loop {
         if shared.closed.load(Ordering::SeqCst) {
             let end = link_end(&shared);
+            let restarted = shared.peer_restarted.load(Ordering::SeqCst);
+            if restarted {
+                // Ends the tablet's new stream quietly; it reopens the link and
+                // says HELLO again, which the reconnect below answers.
+                let _ = send(
+                    &writer,
+                    msg::BYE,
+                    0,
+                    &proto::encode_bye(proto::bye::REPLACED, "the tablet app restarted"),
+                );
+            }
             // USB dropped while Wi-Fi is up: keep going over Wi-Fi as the
             // same session (no handshake, throughput probe or full frame).
-            if matches!(end, End::LinkLost { .. })
+            if !restarted
+                && matches!(end, End::LinkLost { .. })
                 && let Some(ax) = aux.take_if(|ax| ax.alive())
             {
                 // Don't wait for the old reader: a USB read only notices the
@@ -1047,6 +1071,10 @@ pub fn run(
         }
         let bps = shared.link_bps.load(Ordering::SeqCst);
         budget = budget_at(bps, cur_mhz);
+        let chroma_now = Instant::now();
+        if let Some((us, kpx)) = shared.pw_cost.lock().unwrap().take() {
+            chroma_ctl.device_stats(us, kpx, chroma_now);
+        }
         // Striping: what Wi-Fi can add within a frame interval.
         let wifi_model = aux
             .as_ref()
@@ -1064,6 +1092,13 @@ pub fn run(
                 split: stripe_split.then(|| usb as f64 / (usb + wifi).max(1) as f64),
             });
         }
+        // With striping, `budget` now includes what Wi-Fi adds.
+        d.enc.set_pyro_chroma(chroma_ctl.update(
+            width as u64 * height as u64,
+            1_000_000_000 / cur_mhz.max(1) as u64,
+            budget,
+            chroma_now,
+        ));
         a.ctl.set_status(|s| {
             s.link = format!("{link_name} ({:.0} Mbit/s)", bps as f64 / 1e6);
             s.detail = format!(
@@ -1962,6 +1997,7 @@ fn reader_loop(
                     info!("tablet display now at {:.2} Hz", refresh as f64 / 1000.0);
                 }
                 debug!("device stats: {st:?}");
+                *shared.pw_cost.lock().unwrap() = Some((st.pyrowave_gpu_us, st.pyrowave_kpx));
                 *shared.dev_stats.lock().unwrap() = Some(st);
             }
             msg::BYE => {
@@ -1970,6 +2006,11 @@ fn reader_loop(
                 let text = c.string().unwrap_or_default();
                 info!("tablet said bye ({reason}): {text}");
                 *shared.peer_bye.lock().unwrap() = Some(reason);
+                return Ok(());
+            }
+            msg::HELLO_DEVICE => {
+                info!("the tablet app restarted (new HELLO mid-session); reconnecting");
+                shared.peer_restarted.store(true, Ordering::SeqCst);
                 return Ok(());
             }
             other => debug!("ignoring message 0x{other:04x}"),
