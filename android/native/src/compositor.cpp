@@ -33,6 +33,19 @@ bool Compositor::init(VkContext *ctx, uint32_t width, uint32_t height) {
         fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         if (vkCreateFence(ctx->device, &fci, nullptr, &s.fence) != VK_SUCCESS) return false;
     }
+    // Presents record into their own pool: they may run on another thread
+    // while a slot is being recorded (a pool is single-threaded).
+    if (vkCreateCommandPool(ctx->device, &pci, nullptr, &present_pool_) != VK_SUCCESS) return false;
+    for (auto &pc : present_cmds_) {
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = present_pool_;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(ctx->device, &ai, &pc.cmd) != VK_SUCCESS) return false;
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (vkCreateFence(ctx->device, &fci, nullptr, &pc.fence) != VK_SUCCESS) return false;
+    }
     if (ctx->props.limits.timestampComputeAndGraphics && ctx->props.limits.timestampPeriod > 0) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -43,9 +56,11 @@ bool Compositor::init(VkContext *ctx, uint32_t width, uint32_t height) {
         MV_LOGE("unpack pipeline creation failed");
         return false;
     }
+    std::lock_guard<std::mutex> pl(present_mu_);
     return create_canvas(width, height);
 }
 
+// Caller holds present_mu_.
 bool Compositor::create_canvas(uint32_t w, uint32_t h) {
     canvas_cleared_ = false;
     if (!canvas_.create(*ctx_, w, h, kCanvasFormat,
@@ -58,19 +73,18 @@ bool Compositor::create_canvas(uint32_t w, uint32_t h) {
         if (!s.staging.create(*ctx_, VkDeviceSize(w) * h * 3 + 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true))
             return false;
     }
-    {
-        // Every target image must be fully redrawn from the new canvas.
-        std::lock_guard<std::mutex> pl(present_mu_);
-        history_.clear();
-        image_frame_.clear();
-    }
+    // Every target image must be fully redrawn from the new canvas.
+    history_.clear();
+    image_frame_.clear();
     MV_LOGI("canvas %ux%u", w, h);
     return true;
 }
 
 bool Compositor::resize(uint32_t width, uint32_t height) {
+    // Same order as present(): present_mu_ before queue_mu_.
     std::lock_guard<std::mutex> l1(slot_mu_);
-    std::lock_guard<std::mutex> l2(queue_mu_);
+    std::lock_guard<std::mutex> l2(present_mu_);
+    std::lock_guard<std::mutex> l3(queue_mu_);
     vkDeviceWaitIdle(ctx_->device);
     for (auto &s : slots_) {
         if (s.recording) {
@@ -96,6 +110,12 @@ void Compositor::destroy() {
     }
     if (pool_) vkDestroyCommandPool(ctx_->device, pool_, nullptr);
     pool_ = VK_NULL_HANDLE;
+    for (auto &pc : present_cmds_) {
+        if (pc.fence) vkDestroyFence(ctx_->device, pc.fence, nullptr);
+        pc.fence = VK_NULL_HANDLE;
+    }
+    if (present_pool_) vkDestroyCommandPool(ctx_->device, present_pool_, nullptr);
+    present_pool_ = VK_NULL_HANDLE;
     if (timestamps_) vkDestroyQueryPool(ctx_->device, timestamps_, nullptr);
     timestamps_ = VK_NULL_HANDLE;
     if (unpack_pool_) vkDestroyDescriptorPool(ctx_->device, unpack_pool_, nullptr);
@@ -467,7 +487,7 @@ void Compositor::record_present_blit(VkCommandBuffer cmd, const TargetImage &t) 
                          0, 0, nullptr, 0, nullptr, 1, &ib);
 }
 
-bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns) {
+bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns, PresentInfo *info) {
     if (!s) return false;
     VkCommandBuffer cmd = s->cmd;
     const int idx = int(s - slots_);
@@ -481,58 +501,6 @@ bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns) {
     if (s->has_gpu_work && !s->uploads.empty()) canvas_write_barrier(cmd);  // PyroWave/COPY, then tiles
     record_uploads(*s);
     if (s->has_gpu_work || !s->uploads.empty()) canvas_write_barrier(cmd);  // canvas writes -> present reads
-
-    // Present: copy only what changed since the acquired image last showed the
-    // canvas (its age), or everything when that is unknown.
-    std::lock_guard<std::mutex> pl(present_mu_);
-    const uint64_t frame = ++frame_;
-    history_.push_back({frame, s->full_damage, std::move(s->damage)});
-    s->damage.clear();
-    if (history_.size() > kHistory) history_.erase(history_.begin());
-    TargetImage t;
-    const uint64_t a0 = now_ns();
-    bool have_target = target && target->acquire(t);
-    timing_.target_acquire = now_ns() - a0;
-    if (have_target) {
-        if (t.generation != target_generation_) {
-            target_generation_ = t.generation;
-            image_frame_.clear();
-        }
-        if (image_frame_.size() <= t.index) image_frame_.resize(t.index + 1, 0);
-        const uint64_t last = image_frame_[t.index];
-        bool full = last == 0 || t.extent.width != canvas_.width || t.extent.height != canvas_.height ||
-                    history_.front().frame > last + 1;
-        std::vector<VkRect2D> rects;
-        for (size_t i = 0; !full && i < history_.size(); i++) {
-            const FrameDamage &h = history_[i];
-            if (h.frame <= last) continue;
-            if (h.full) full = true;
-            for (const VkRect2D &r : h.rects) {
-                // Clip to the canvas (callers pass in-bounds rects; be safe).
-                int32_t x0 = std::max(r.offset.x, 0), y0 = std::max(r.offset.y, 0);
-                int32_t x1 = std::min(r.offset.x + int32_t(r.extent.width), int32_t(canvas_.width));
-                int32_t y1 = std::min(r.offset.y + int32_t(r.extent.height), int32_t(canvas_.height));
-                if (x1 > x0 && y1 > y0) rects.push_back({{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}});
-            }
-        }
-        if (!full && rects.size() > kMaxPresentRects) {
-            // Many small rects: one bounding box is cheaper to record and still
-            // usually far smaller than the whole canvas.
-            int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = 0, y1 = 0;
-            for (const VkRect2D &r : rects) {
-                x0 = std::min(x0, r.offset.x);
-                y0 = std::min(y0, r.offset.y);
-                x1 = std::max(x1, r.offset.x + int32_t(r.extent.width));
-                y1 = std::max(y1, r.offset.y + int32_t(r.extent.height));
-            }
-            rects.assign(1, {{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}});
-        }
-        if (full)
-            record_present_blit(cmd, t);
-        else
-            record_present_damage(cmd, t, rects);
-        image_frame_[t.index] = frame;
-    }
     if (timestamps_) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_,
                             uint32_t(idx) * kQueriesPerSlot + 1);
@@ -540,31 +508,133 @@ bool Compositor::submit(Slot *s, PresentTarget *target, uint64_t *present_ns) {
     }
     vkEndCommandBuffer(cmd);
     s->recording = false;
-    const uint64_t p0 = now_ns();
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        vkResetFences(ctx_->device, 1, &s->fence);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        if (vkQueueSubmit(ctx_->queue, 1, &si, s->fence) != VK_SUCCESS) {
+            MV_LOGE("vkQueueSubmit failed");
+            return false;
+        }
+    }
+    // Only now, with the canvas work queued, may a present (any thread) count
+    // this frame as drawn: its copy is queued after it, so it sees the writes.
+    uint64_t frame;
+    {
+        std::lock_guard<std::mutex> pl(present_mu_);
+        frame = ++frame_;
+        history_.push_back({frame, s->full_damage, std::move(s->damage)});
+        s->damage.clear();
+        if (history_.size() > kHistory) history_.erase(history_.begin());
+    }
+    if (info) info->frame = frame;
+    if (!target) {
+        if (present_ns) *present_ns = now_ns();
+        return true;
+    }
+    bool ok = present(target, info);
+    if (present_ns) *present_ns = now_ns();
+    return ok;
+}
 
+uint64_t Compositor::canvas_frame() {
+    std::lock_guard<std::mutex> pl(present_mu_);
+    return frame_;
+}
+
+bool Compositor::present(PresentTarget *target, PresentInfo *info) {
+    if (!target) return false;
+    TargetImage t;
+    const uint64_t a0 = now_ns();
+    const bool have_target = target->acquire(t);
+    if (info) info->acquire = now_ns() - a0;
+    if (!have_target) return false;
+
+    // Draw only what changed since the acquired image last showed the canvas
+    // (its age), or everything when that is unknown. present_mu_ is held until
+    // the copy is queued, so no canvas resize can come in between.
+    std::lock_guard<std::mutex> pl(present_mu_);
+    PresentCmd &pc = present_cmds_[next_present_];
+    next_present_ = (next_present_ + 1) % kPresentCmds;
+    vkWaitForFences(ctx_->device, 1, &pc.fence, VK_TRUE, UINT64_MAX);
+    VkCommandBuffer cmd = pc.cmd;
+    vkResetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
+    const uint64_t frame = frame_;
+    if (t.generation != target_generation_) {
+        target_generation_ = t.generation;
+        image_frame_.clear();
+    }
+    if (image_frame_.size() <= t.index) image_frame_.resize(t.index + 1, 0);
+    const uint64_t last = image_frame_[t.index];
+    bool full = last == 0 || history_.empty() || t.extent.width != canvas_.width ||
+                t.extent.height != canvas_.height || history_.front().frame > last + 1;
+    std::vector<VkRect2D> rects;
+    for (size_t i = 0; !full && i < history_.size(); i++) {
+        const FrameDamage &h = history_[i];
+        if (h.frame <= last) continue;
+        if (h.full) full = true;
+        for (const VkRect2D &r : h.rects) {
+            // Clip to the canvas (callers pass in-bounds rects; be safe).
+            int32_t x0 = std::max(r.offset.x, 0), y0 = std::max(r.offset.y, 0);
+            int32_t x1 = std::min(r.offset.x + int32_t(r.extent.width), int32_t(canvas_.width));
+            int32_t y1 = std::min(r.offset.y + int32_t(r.extent.height), int32_t(canvas_.height));
+            if (x1 > x0 && y1 > y0) rects.push_back({{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}});
+        }
+    }
+    if (!full && rects.size() > kMaxPresentRects) {
+        // Many small rects: one bounding box is cheaper to record and still
+        // usually far smaller than the whole canvas.
+        int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = 0, y1 = 0;
+        for (const VkRect2D &r : rects) {
+            x0 = std::min(x0, r.offset.x);
+            y0 = std::min(y0, r.offset.y);
+            x1 = std::max(x1, r.offset.x + int32_t(r.extent.width));
+            y1 = std::max(y1, r.offset.y + int32_t(r.extent.height));
+        }
+        rects.assign(1, {{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}});
+    }
+    if (full)
+        record_present_blit(cmd, t);
+    else
+        record_present_damage(cmd, t, rects);
+    image_frame_[t.index] = frame;
+    vkEndCommandBuffer(cmd);
+
+    const uint64_t p0 = now_ns();
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
-    if (have_target && t.wait) {
+    if (t.wait) {
         si.waitSemaphoreCount = 1;
         si.pWaitSemaphores = &t.wait;
         si.pWaitDstStageMask = &wait_stage;
     }
-    if (have_target && t.signal) {
+    if (t.signal) {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &t.signal;
     }
-    std::lock_guard<std::mutex> lock(queue_mu_);
-    vkResetFences(ctx_->device, 1, &s->fence);
-    if (vkQueueSubmit(ctx_->queue, 1, &si, s->fence) != VK_SUCCESS) {
-        MV_LOGE("vkQueueSubmit failed");
-        return false;
+    bool ok;
+    {
+        std::lock_guard<std::mutex> lock(queue_mu_);
+        vkResetFences(ctx_->device, 1, &pc.fence);
+        if (vkQueueSubmit(ctx_->queue, 1, &si, pc.fence) != VK_SUCCESS) {
+            MV_LOGE("vkQueueSubmit (present) failed");
+            return false;
+        }
+        ok = target->present(ctx_->queue, t);
     }
-    bool ok = true;
-    if (have_target) ok = target->present(ctx_->queue, t);
-    if (present_ns) *present_ns = now_ns();
-    timing_.present = now_ns() - p0;
+    const uint64_t done = now_ns();
+    if (info) {
+        info->frame = frame;
+        info->call = done - p0;
+        info->at = done;
+    }
     return ok;
 }
 

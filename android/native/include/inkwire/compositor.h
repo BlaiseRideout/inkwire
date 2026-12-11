@@ -78,10 +78,23 @@ public:
     bool resize(uint32_t width, uint32_t height);
 
     Slot *acquire_slot();
-    // Records uploads, then (if target) draws the canvas into a target image and
-    // presents. target may be null to only update the canvas. Returns false if
-    // the present target is out of date.
-    bool submit(Slot *slot, PresentTarget *target, uint64_t *present_ns = nullptr);
+    // What a present did (all optional outputs), nanoseconds.
+    struct PresentInfo {
+        uint64_t frame = 0;    // canvas frame shown (submit: the frame it made)
+        uint64_t acquire = 0;  // waiting for a target image
+        uint64_t call = 0;     // queueing the copy + the present call
+        uint64_t at = 0;       // now_ns() when the present call returned
+    };
+    // Records uploads and queues them, then (if target) presents the canvas as
+    // present() does. target may be null to only update the canvas. Returns
+    // false if the present target is out of date.
+    bool submit(Slot *slot, PresentTarget *target, uint64_t *present_ns = nullptr, PresentInfo *info = nullptr);
+    // Copies the canvas, as of the latest submit, into a target image and
+    // presents it. May run on another thread than submit (one presenting thread
+    // per target); waiting for the image blocks only the caller.
+    bool present(PresentTarget *target, PresentInfo *info = nullptr);
+    // Number of the latest submitted canvas frame.
+    uint64_t canvas_frame();
     // Presents the canvas again with no new content (refresh/redraw after resize).
     bool redraw(PresentTarget *target) { return submit(acquire_slot(), target); }
 
@@ -103,8 +116,6 @@ public:
     // acquire_slot/submit on the session thread; read there too.
     struct Timing {
         uint64_t slot_wait = 0;       // acquire_slot waiting for a free slot (GPU busy)
-        uint64_t target_acquire = 0;  // waiting for a swapchain image
-        uint64_t present = 0;         // submit + queue present call
         uint64_t gpu = 0;             // GPU time of the latest finished frame (0 = unknown)
         uint64_t gpu_pyrowave = 0;    // of which PyroWave decode + conversion (0 = none)
     };
@@ -135,7 +146,8 @@ private:
     VkPipeline unpack_pipeline_ = VK_NULL_HANDLE;
     VkDescriptorPool unpack_pool_ = VK_NULL_HANDLE;
     // Damage history for presenting only what changed since a swapchain image
-    // last showed the canvas. Guarded by present_mu_.
+    // last showed the canvas. Guarded by present_mu_ (lock order: slot_mu_,
+    // present_mu_, queue_mu_).
     struct FrameDamage {
         uint64_t frame;
         bool full;
@@ -150,6 +162,15 @@ private:
     Image scratch_;  // COPY bounce image (source and destination may overlap)
     bool scratch_ready_ = false;
     VkCommandPool pool_ = VK_NULL_HANDLE;
+    // Present copies: own pool and command buffers, used under present_mu_.
+    struct PresentCmd {
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+    };
+    static constexpr int kPresentCmds = 3;
+    VkCommandPool present_pool_ = VK_NULL_HANDLE;
+    PresentCmd present_cmds_[kPresentCmds];
+    int next_present_ = 0;
     Slot slots_[kSlots];
     int next_slot_ = 0;
     uint64_t serial_ = 0;

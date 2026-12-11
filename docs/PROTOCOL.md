@@ -465,7 +465,9 @@ PyroWave sequence header). The device decodes to RGB and writes the masked tiles
 
 ### 5.6 `FRAME_ACK` (D→H)
 
-Sent for every frame, right after it is presented. Header `flags` bit 0:
+Sent for every frame, right after it is presented, or, on a device that
+presents on a separate thread, as soon as its updates are applied and queued
+(the next present shows them). Header `flags` bit 0:
 the device reports what it does with this frame's late striped updates
 (`STRIPE_LATE`, §8.3); set only when `aux_missing > 0`.
 
@@ -475,7 +477,7 @@ the device reports what it does with this frame's late striped updates
 | 4 | u32 | `aux_missing` — striped updates (§8.3) that hadn't arrived by the deadline |
 | 8 | u64 | `received_us` — device clock, when `FRAME_END` was read |
 | 16 | u64 | `decoded_us` — when all updates were applied |
-| 24 | u64 | `presented_us` — when the buffer was handed to the display (`eglSwapBuffers`/`vkQueuePresent` return; or Choreographer frame time) |
+| 24 | u64 | `presented_us` — when the buffer was handed to the display (`eglSwapBuffers`/`vkQueuePresent` return; or Choreographer frame time); with a separate presenting thread, when the frame was queued for it |
 | 32 | u64 | `aux_done_us` — when the frame's last striped update arrived; 0 if it had none or some missed the deadline |
 
 ### 5.7 Flow control
