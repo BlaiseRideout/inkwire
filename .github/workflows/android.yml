@@ -51,10 +51,16 @@ jobs:
           SDKM=$(ls -d $ANDROID_HOME/cmdline-tools/*/bin | sort -V | tail -1)/sdkmanager
           yes | $SDKM --licenses > /dev/null || true
           $SDKM --install "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
-      - name: Build debug APK
+      - name: Build debug and fast APKs
         working-directory: android
-        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebug assembleFast
       - uses: actions/upload-artifact@v4
         with:
           name: inkwire-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
+      # Optimised like a release, signed with the debug key: use this one to
+      # judge speed on a tablet.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inkwire-fast-apk
+          path: android/app/build/outputs/apk/fast/*.apk
