@@ -37,6 +37,11 @@ git -C android/third_party/granite submodule update --init third_party/volk thir
 cd android && ./gradlew assembleDebug
 ```
 
+To judge speed on a tablet, build `./gradlew assembleFast` instead (CI uploads it as
+`inkwire-fast-apk`). It is optimised like a release and not debuggable, so ART compiles the
+Kotlin fully. It's signed with the same public debug key, so it installs over a debug build.
+Debug builds also compile the native code optimised (`RelWithDebInfo`).
+
 Native tests on Linux (software Vulkan via lavapipe):
 
 ```sh

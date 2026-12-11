@@ -42,10 +42,24 @@ android {
     buildTypes {
         debug {
             signingConfig = signingConfigs.getByName("debug")
+            // AGP builds a debug variant's native code at -O0, which made tile
+            // decoding and the Vulkan/PyroWave recording several times slower.
+            // Optimise it (keeping symbols for crash stacks).
+            externalNativeBuild { cmake { arguments += "-DCMAKE_BUILD_TYPE=RelWithDebInfo" } }
         }
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+        // For testing speed on a real tablet: optimised like a release (not
+        // debuggable, so ART compiles the Kotlin fully), signed with the public
+        // debug key so it installs over a debug build. Not for distribution.
+        create("fast") {
+            initWith(getByName("release"))
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+            externalNativeBuild { cmake { arguments += "-DCMAKE_BUILD_TYPE=Release" } }
         }
     }
 
