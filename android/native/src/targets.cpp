@@ -96,6 +96,7 @@ bool SwapchainTarget::build() {
 }
 
 bool SwapchainTarget::recreate() {
+    if (!ctx_ || !surface_) return false;
     vkDeviceWaitIdle(ctx_->device);
     return build();
 }
@@ -113,6 +114,7 @@ void SwapchainTarget::destroy() {
 }
 
 bool SwapchainTarget::acquire(TargetImage &out) {
+    if (!ctx_) return false;  // destroyed
     // Recreate on the render thread after a resize/rotation reported out-of-date.
     if (out_of_date_ && !recreate()) return false;
     if (!swapchain_) return false;

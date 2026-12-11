@@ -100,7 +100,9 @@ JNIEnv *env_for(JavaVM *vm, bool *attached) {
 }
 
 void destroy_surface_locked(App *a) {
-    if (a->session) a->session->set_target(nullptr);  // waits for an in-flight present
+    // Every live session, not only the current one: each waits for its in-flight present.
+    for (Session *s : a->sessions) s->set_target(nullptr);
+    if (a->session) a->session->set_target(nullptr);
     if (a->swap) {
         a->swap->destroy();
         a->swap.reset();
@@ -316,6 +318,11 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeR
         a->sessions.erase(&session);
         was_current = a->session == &session;
         if (was_current) a->session = nullptr;
+        // Its presenting thread runs until the session is destroyed (end of this
+        // function), and the surface may go away before that: once it's no longer
+        // a->session, destroy_surface_locked wouldn't detach it, and a present
+        // then used a destroyed swapchain (crash when the host ended the session).
+        session.set_target(nullptr);
     }
     // A stream that was replaced (or never took over) ends quietly.
     int kind = was_current ? session.end_kind() : END_REPLACED;
