@@ -498,19 +498,48 @@ mod hypr {
         );
         let inside =
             |x: f64, y: f64, w: f64, h: f64| cx >= x && cy >= y && cx < x + w && cy < y + h;
+        // Logical monitor sizes, to spot layers that cover a whole monitor.
+        let mut mon_size = std::collections::HashMap::new();
+        for m in get("j/monitors")
+            .and_then(|v| v.as_array().cloned())
+            .into_iter()
+            .flatten()
+        {
+            let scale = m["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+            let (w, h) = (
+                m["width"].as_f64().unwrap_or(0.0),
+                m["height"].as_f64().unwrap_or(0.0),
+            );
+            let (w, h) = match m["transform"].as_i64().unwrap_or(0) % 2 {
+                1 => (h, w),
+                _ => (w, h),
+            };
+            if let Some(name) = m["name"].as_str() {
+                mon_size.insert(name.to_string(), (w / scale, h / scale));
+            }
+        }
         if let Some(layers) = get("j/layers").and_then(|v| v.as_object().cloned()) {
-            for mon in layers.values() {
+            for (mon_name, mon) in &layers {
                 let Some(levels) = mon["levels"].as_object() else {
                     continue;
                 };
+                let full = mon_size.get(mon_name).copied();
                 for (level, list) in levels {
-                    if level == "0" {
-                        continue; // background (wallpaper)
+                    // Only the top and overlay levels sit above windows; background
+                    // and bottom layers are under whatever window is there.
+                    if level != "2" && level != "3" {
+                        continue;
                     }
                     for l in list.as_array().into_iter().flatten() {
                         let f = |k: &str| l[k].as_f64().unwrap_or(0.0);
+                        // A layer as big as the monitor is almost always a click-through
+                        // overlay (screen corners, dimming, notification areas): over
+                        // it the pen is really on the window below.
+                        if full.is_some_and(|(mw, mh)| f("w") >= mw - 1.0 && f("h") >= mh - 1.0) {
+                            continue;
+                        }
                         if inside(f("x"), f("y"), f("w"), f("h")) {
-                            log::debug!("barrel tap on layer {}: right click", l["namespace"]);
+                            log::info!("barrel tap on {}: right click", l["namespace"]);
                             return true;
                         }
                     }
