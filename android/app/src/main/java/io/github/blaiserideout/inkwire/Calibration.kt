@@ -38,10 +38,26 @@ object Calibration {
     class Hold(
         val target: Int, val pass: Int, val tx: Double, val ty: Double,
         val android: Meas?, val raw: Meas?, val spreadMm: Double,
+        /** Display rotation when touched (Surface.ROTATION_*); -1 = the session's. */
+        val rotation: Int = -1,
+        /** Touched with the tablet turned round on the table (screen not rotated). */
+        val turned: Boolean = false,
     )
 
     /** One sample of a tilt sweep: nib held still on (tx, ty) while the pen leans around. */
-    class SweepPoint(val group: Int, val tx: Double, val ty: Double, val android: Meas?, val raw: Meas?)
+    class SweepPoint(
+        val group: Int, val tx: Double, val ty: Double, val android: Meas?, val raw: Meas?,
+        val rotation: Int = -1,
+    )
+
+    /**
+     * Touches made with the screen turned round (the tablet flipped to cancel out your aim
+     * bias) are turned back into the session's frame, so every target refers to one place
+     * on the glass.
+     */
+    private fun flipped(g: Geometry, rotation: Int) = rotation >= 0 && (rotation - g.rotation).mod(4) == 2
+
+    private fun flip(g: Geometry, m: Meas?) = m?.let { Meas(g.width - it.x, g.height - it.y, -it.sx, -it.sy) }
 
     /** View size and density. */
     class Geometry(val width: Int, val height: Int, val pxPerMmX: Double, val pxPerMmY: Double, val rotation: Int) {
@@ -336,6 +352,9 @@ object Calibration {
 
     /** 2 x 2 tilt matrix (mm per unit feature) and what's left after it, from the sweeps. */
     class TiltFit(val k: DoubleArray, val rmsBefore: Double, val rmsAfter: Double, val n: Int, val maxFeature: Double) {
+        /** The tilt term explains a real share of the wander (not just fitting noise). */
+        val significant: Boolean get() = rmsAfter < 0.8 * rmsBefore && rmsBefore - rmsAfter > 0.05
+
         /** Average and largest offset (mm) the matrix gives at tilt angle [deg]. */
         fun offsetAt(deg: Double): Pair<Double, Double> {
             val s = sin(Math.toRadians(deg))
@@ -403,6 +422,32 @@ object Calibration {
         "swapped, both mirrored" to { u, v -> 1 - v to 1 - u },
     )
 
+    /**
+     * With passes made both ways round (tablet turned on the table, screen not rotated), your
+     * aim and parallax point the opposite way on the glass in each, while the tablet's error
+     * stays put. Half the mean difference at the same targets is your bias: take it out.
+     */
+    private fun removeAimBias(g: Geometry, holds: List<Hold>): Pair<List<Hold>, String?> {
+        val byPlace = holds.filter { it.android != null }.groupBy { it.target }
+        val diffs = byPlace.values.mapNotNull { hs ->
+            val up = hs.filter { !it.turned }; val tu = hs.filter { it.turned }
+            if (up.isEmpty() || tu.isEmpty()) return@mapNotNull null
+            val ux = up.map { it.android!!.x - it.tx }.average(); val uy = up.map { it.android!!.y - it.ty }.average()
+            val vx = tu.map { it.android!!.x - it.tx }.average(); val vy = tu.map { it.android!!.y - it.ty }.average()
+            (ux - vx) / 2 to (uy - vy) / 2
+        }
+        if (diffs.size < 5) return holds to null
+        val bx = diffs.map { it.first }.average(); val by = diffs.map { it.second }.average()
+        fun fix(m: Meas?, sign: Double) = m?.let { Meas(it.x - sign * bx, it.y - sign * by, it.sx, it.sy) }
+        val note = "Your aim and parallax (from ${diffs.size} targets touched both ways round): " +
+            "${fmt(bx / g.pxPerMmX)} mm right, ${fmt(by / g.pxPerMmY)} mm down, tablet upright; removed below, so the figures are the tablet's."
+        val out = holds.map { h ->
+            val sign = if (h.turned) -1.0 else 1.0
+            Hold(h.target, h.pass, h.tx, h.ty, fix(h.android, sign), fix(h.raw, sign), h.spreadMm, h.rotation, h.turned)
+        }
+        return out to note
+    }
+
     private fun fmt(v: Double, d: Int = 2) = String.format(Locale.US, "%.${d}f", v)
 
     /**
@@ -413,6 +458,24 @@ object Calibration {
         g: Geometry, tool: Int, holds: List<Hold>, sweeps: List<SweepPoint>, extra: List<String>,
         missed: List<Pair<Double, Double>> = emptyList(),
     ): Result {
+        val turned = holds.count { flipped(g, it.rotation) }
+        var aimNote: String? = null
+        @Suppress("NAME_SHADOWING")
+        val holds = holds.map { h ->
+            val f = flipped(g, h.rotation)
+            val tx = if (f) g.width - h.tx else h.tx
+            val ty = if (f) g.height - h.ty else h.ty
+            // Identify targets by where they are on the glass, so a target touched upright and
+            // its mirror touched turned round are told apart (and the same spot is matched).
+            val place = Math.round(tx / g.pxPerMmX * 2).toInt() * 10000 + Math.round(ty / g.pxPerMmY * 2).toInt()
+            Hold(place, h.pass, tx, ty, if (f) flip(g, h.android) else h.android, if (f) flip(g, h.raw) else h.raw,
+                h.spreadMm, g.rotation, h.turned)
+        }.let { removeAimBias(g, it) }.let { aimNote = it.second; it.first }
+        @Suppress("NAME_SHADOWING")
+        val sweeps = sweeps.map { s ->
+            if (!flipped(g, s.rotation)) s
+            else SweepPoint(s.group, g.width - s.tx, g.height - s.ty, flip(g, s.android), flip(g, s.raw), g.rotation)
+        }
         val out = StringBuilder()
         val maps = ArrayList<DisplacementMap>()
         val arrows = ArrayList<Arrow>()
@@ -426,6 +489,9 @@ object Calibration {
         val passes = holds.maxOfOrNull { it.pass + 1 } ?: 0
         line("${holds.map { it.target }.distinct().size} targets, $passes pass(es), ${holds.size} touches; " +
             "${sweeps.map { it.group }.distinct().size} tilt sweep contact(s), ${sweeps.size} sweep samples")
+        aimNote?.let { line(it) }
+        if (turned > 0) line("$turned of ${holds.size} touches were made with the screen turned round; all positions are " +
+            "given as the screen sat at the start, so your aim bias averages out.")
         if (missed.isNotEmpty()) {
             line("Skipped as not registering (${missed.size}), at mm from the top left:")
             for ((x, y) in missed) line("  ${fmt(x / g.pxPerMmX, 1)}, ${fmt(y / g.pxPerMmY, 1)}")
@@ -460,7 +526,8 @@ object Calibration {
 
         for ((title, key, data) in streams) {
             line("=== $title ===")
-            if (data.isEmpty()) {
+            val hasSweeps = tool == PEN && sweeps.any { (if (key == "raw") it.raw else it.android) != null }
+            if (data.isEmpty() && !hasSweeps) {
                 line(if (key == "raw") "  Not measured: turn on Shizuku to read the touchscreen and pen nodes directly."
                      else "  No data.")
                 line()
@@ -477,13 +544,32 @@ object Calibration {
                     val m = (if (key == "raw") s.raw?.let(::rawMeas) else s.android) ?: return@mapNotNull null
                     s to m
                 }
+                // Does the lean change while the nib stays down? If each contact holds one lean
+                // (lifted between directions, or a stream that only updates tilt on touch-down),
+                // per-contact centring would remove the very signal: anchor on the cross instead.
+                val byContact = sw.indices.groupBy { sw[it].first.group }.values.filter { it.size >= 5 }
+                val withinVar = byContact.map { idx ->
+                    val mx = idx.sumOf { sw[it].second.sx } / idx.size; val my = idx.sumOf { sw[it].second.sy } / idx.size
+                    idx.sumOf { (sw[it].second.sx - mx).let { d -> d * d } + (sw[it].second.sy - my).let { d -> d * d } } / idx.size
+                }.sorted()
+                val leanMoves = withinVar.isNotEmpty() && withinVar[withinVar.size / 2] > 0.005
+                val anchor = HashMap<Long, Int>()
+                val groups = IntArray(sw.size) {
+                    if (leanMoves) sw[it].first.group
+                    else anchor.getOrPut(Math.round(sw[it].first.tx) * 100000 + Math.round(sw[it].first.ty)) { anchor.size }
+                }
                 tilt = fitTilt(
-                    IntArray(sw.size) { sw[it].first.group },
+                    groups,
                     DoubleArray(sw.size) { sw[it].second.x / mmX }, DoubleArray(sw.size) { sw[it].second.y / mmY },
                     DoubleArray(sw.size) { sw[it].second.sx }, DoubleArray(sw.size) { sw[it].second.sy },
                 )
                 tiltFits[key] = tilt
                 line("  Tilt (nib held still, pen leaned around):")
+                if (!leanMoves && byContact.isNotEmpty()) {
+                    line("    The reported tilt stayed fixed within each contact (median change " +
+                        "${fmt(Math.toDegrees(Math.asin(min(1.0, sqrt(withinVar[withinVar.size / 2])))), 1)}°): either the pen " +
+                        "was lifted between directions or this stream only updates tilt at touch-down. Fitted against the cross.")
+                }
                 if (tilt == null) {
                     line("    Not enough sweep samples.")
                 } else if (tilt.maxFeature < 0.15) {
@@ -495,10 +581,12 @@ object Calibration {
                     line("    Position shift with lean: ${fmt(a30)} mm at 30° (up to ${fmt(m30)}), ${fmt(a60)} mm at 60° (up to ${fmt(m60)}).")
                     line("    Matrix (mm per sin(tilt)): [${fmt(tilt.k[0])} ${fmt(tilt.k[1])}; ${fmt(tilt.k[2])} ${fmt(tilt.k[3])}]")
                     line("    Wander while leaning: ${fmt(tilt.rmsBefore)} mm RMS, ${fmt(tilt.rmsAfter)} mm after removing the tilt term " +
-                        "(${tilt.n} samples; what's left is nib slip and noise).")
+                        "(${tilt.n} samples; what's left is nib slip, aim and noise).")
+                    if (!tilt.significant) line("    That's too small a gain to be a real tilt offset: not removed (the firmware likely compensates tilt).")
                 }
             }
-            val k = tilt?.takeIf { it.maxFeature >= 0.15 }?.k ?: DoubleArray(4)
+            val k = tilt?.takeIf { it.maxFeature >= 0.15 && it.significant }?.k ?: DoubleArray(4)
+            if (data.isEmpty()) { line(); continue }  // tilt test only
 
             val pts = data.map { (h, m) ->
                 Pt(h.tx / mmX, h.ty / mmY, m.x / mmX, m.y / mmY, m.sx, m.sy, h.target, h.pass)
@@ -541,7 +629,7 @@ object Calibration {
                 hypot(errX(it[0], true) - errX(it[1], true), errY(it[0], true) - errY(it[1], true))
             }
             if (rep.isNotEmpty()) {
-                line("  Repeatability (same target, two passes): ${fmt(rep.average())} mm mean difference, " +
+                line("  Repeatability (same spot touched twice): ${fmt(rep.average())} mm mean difference, " +
                     "${fmt(rep.max())} max (includes your aim).")
             }
 
@@ -595,6 +683,8 @@ object Calibration {
                 val before = sqrt(cx.indices.sumOf { cx[it] * cx[it] + cy[it] * cy[it] } / cx.size)
                 line("  Displacement map: ${fmt(before)} mm RMS before; ${fmt(cvRms)} mm RMS on targets left out of the fit " +
                     "(smoothing ${if (lam.isInfinite()) "affine only" else fmt(lam, 1)}).")
+                val helps = cvRms.isNaN() || cvRms < 0.85 * before
+                if (!helps) line("  The error is mostly not systematic (aim, parallax, noise): a map wouldn't fix it, so none is offered.")
                 val cols = 56; val rows = max(2, Math.round(56.0 * g.height / g.width).toInt())
                 val dx = FloatArray(cols * rows); val dy = FloatArray(cols * rows)
                 for (r in 0 until rows) for (c in 0 until cols) {
@@ -604,7 +694,7 @@ object Calibration {
                     dx[r * cols + c] = (ex * mmX).toFloat(); dy[r * cols + c] = (ey * mmY).toFloat()
                 }
                 val tiltPx = floatArrayOf((k[0] * mmX).toFloat(), (k[1] * mmX).toFloat(), (k[2] * mmY).toFloat(), (k[3] * mmY).toFloat())
-                maps += DisplacementMap("$toolName-$key", g.width, g.height, g.rotation, cols, rows, dx, dy, tiltPx)
+                if (helps) maps += DisplacementMap("$toolName-$key", g.width, g.height, g.rotation, cols, rows, dx, dy, tiltPx)
             }
             line()
         }

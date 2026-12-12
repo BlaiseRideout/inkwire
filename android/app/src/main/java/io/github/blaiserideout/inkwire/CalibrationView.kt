@@ -43,6 +43,8 @@ class CalibrationView(
     interface Host {
         /** View size and density. */
         fun geometry(): Calibration.Geometry
+        /** Current display rotation (the tablet may be turned round mid-run). */
+        fun rotation(): Int
         /** Start or stop the raw streams for a calibration session. */
         fun setRawStreams(on: Boolean)
         /** Raw stream state in words ("" = running). */
@@ -103,6 +105,10 @@ class CalibrationView(
     private val intro: LinearLayout
     private val rawLine: TextView
     private val twoPasses: CheckBox
+    private val turnBetween: CheckBox
+    /** Between the passes: waiting for the tablet to be turned round on the table. */
+    private var awaitingTurn = false
+    private var turnPasses = false
     private val results: LinearLayout
     private val reportText: TextView
     private val reportScroll: ScrollView
@@ -124,7 +130,7 @@ class CalibrationView(
                 "the tablet thinks you touched: that would make you aim for it.\n\n" +
                 "Pen: hold it as you draw and look straight down at each cross (parallax counts as error). " +
                 "After the grid comes the tilt test: put the nib on the cross, keep it planted, and lean the pen " +
-                "all the way round until the ring fills.\n\n" +
+                "all the way round in one slow circle without lifting, until the ring fills.\n\n" +
                 "Finger: aim the middle of your fingertip. Finger results include your aim.\n\n" +
                 "Back cancels at any time.", 16f, 0xFFDDDDDD.toInt(),
         ))
@@ -136,8 +142,16 @@ class CalibrationView(
             isChecked = true
         }
         intro.addView(twoPasses)
+        turnBetween = CheckBox(context).apply {
+            text = "Turn the tablet round (flat on the table) for the second pass: separates your aim and " +
+                "parallax from the tablet's own error"
+            setTextColor(Color.WHITE)
+            isChecked = true
+        }
+        intro.addView(turnBetween)
         intro.addView(button("Pen: full (edges and corners in detail)") { begin(Calibration.PEN, true) })
         intro.addView(button("Pen: quick (35 targets)") { begin(Calibration.PEN, false) })
+        intro.addView(button("Pen: tilt test only") { begin(Calibration.PEN, false, tiltOnly = true) })
         intro.addView(button("Finger: full") { begin(Calibration.FINGER, true) })
         intro.addView(button("Finger: quick") { begin(Calibration.FINGER, false) })
         intro.addView(button("Close") { host.close() })
@@ -209,13 +223,15 @@ class CalibrationView(
             else "Raw streams: $s\n(Only Android's stream will be measured.)"
     }
 
-    private fun begin(t: Int, full: Boolean) {
+    private fun begin(t: Int, full: Boolean, tiltOnly: Boolean = false) {
         tool = t
         geo = host.geometry()
         targets = Calibration.targets(geo, full)
         val rnd = java.util.Random()
         val passes = if (twoPasses.isChecked) 2 else 1
-        order = (0 until passes).flatMap { p -> targets.indices.shuffled(rnd).map { p to it } }
+        turnPasses = passes == 2 && turnBetween.isChecked && !tiltOnly
+        awaitingTurn = false
+        order = if (tiltOnly) emptyList() else (0 until passes).flatMap { p -> targets.indices.shuffled(rnd).map { p to it } }
         step = 0
         holds.clear(); sweeps.clear(); skipped.clear()
         sweepTargets = Calibration.sweepTargets(geo)
@@ -225,7 +241,7 @@ class CalibrationView(
         useButton.text = "Use these corrections"
         hint = ""
         (intro.parent as View).visibility = View.GONE
-        phase = Phase.GRID
+        phase = if (tiltOnly) Phase.SWEEP else Phase.GRID
         invalidate()
     }
 
@@ -285,10 +301,10 @@ class CalibrationView(
 
     private fun samplesCsv(h: List<Hold>, s: List<SweepPoint>): String = buildString {
         append("# view ${geo.width}x${geo.height} px, ${geo.pxPerMmX} x ${geo.pxPerMmY} px/mm, rotation ${geo.rotation}\n")
-        append("kind,target,pass,group,target_x,target_y,android_x,android_y,android_sx,android_sy,raw_x,raw_y,raw_sx,raw_sy,spread_mm\n")
+        append("kind,target,pass,group,target_x,target_y,android_x,android_y,android_sx,android_sy,raw_x,raw_y,raw_sx,raw_sy,spread_mm,rotation,turned\n")
         fun m(v: Meas?) = if (v == null) ",,," else "${v.x},${v.y},${v.sx},${v.sy}"
-        for (x in h) append("hold,${x.target},${x.pass},,${x.tx},${x.ty},${m(x.android)},${m(x.raw)},${x.spreadMm}\n")
-        for (x in s) append("sweep,,,${x.group},${x.tx},${x.ty},${m(x.android)},${m(x.raw)},\n")
+        for (x in h) append("hold,${x.target},${x.pass},,${x.tx},${x.ty},${m(x.android)},${m(x.raw)},${x.spreadMm},${x.rotation},${if (x.turned) 1 else 0}\n")
+        for (x in s) append("sweep,,,${x.group},${x.tx},${x.ty},${m(x.android)},${m(x.raw)},,${x.rotation},\n")
     }
 
     // ------------------------------------------------------------------ raw input (main thread)
@@ -345,6 +361,10 @@ class CalibrationView(
     override fun onTouchEvent(ev: MotionEvent): Boolean {
         if (phase != Phase.GRID && phase != Phase.SWEEP) return super.onTouchEvent(ev)
         val action = ev.actionMasked
+        if (awaitingTurn) {
+            if (action == MotionEvent.ACTION_UP) { awaitingTurn = false; invalidate() }
+            return true
+        }
         if (pointerId < 0) {
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
                 val i = ev.actionIndex
@@ -409,10 +429,9 @@ class CalibrationView(
         when (phase) {
             Phase.GRID -> if (step < order.size) {
                 skipped += order[step]
-                step++
                 hint = ""
                 flash = 0
-                if (step >= order.size) finishGrid()
+                advance()
             }
             Phase.SWEEP -> {
                 sweepIndex++
@@ -470,12 +489,17 @@ class CalibrationView(
         val spread = median(win.map { hypot((it.x - mx) / geo.pxPerMmX, (it.y - my) / geo.pxPerMmY) })
         val android = Meas(mx, my, median(win.map { it.sx }), median(win.map { it.sy }))
         val raw = rawMedian(if (tool == Calibration.PEN) rawPen else rawTouch, t0, t1)
-        holds += Hold(ti, pass, tx, ty, android, raw, spread)
+        holds += Hold(ti, pass, tx, ty, android, raw, spread, host.rotation(), turned = turnPasses && pass == 1)
         hint = ""
         flash = 1
+        advance()
+        invalidate()
+    }
+
+    private fun advance() {
         step++
         if (step >= order.size) finishGrid()
-        invalidate()
+        else if (turnPasses && order[step].first == 1 && order[step - 1].first == 0) awaitingTurn = true
     }
 
     private fun trackSweep() {
@@ -513,7 +537,7 @@ class CalibrationView(
                 while (j + 1 < raw.size && raw[j + 1].tUs <= s.tUs) j++
                 val c = listOfNotNull(raw.getOrNull(j), raw.getOrNull(j + 1)).minByOrNull { kotlin.math.abs(it.tUs - s.tUs) }
                 val r = c?.takeIf { kotlin.math.abs(it.tUs - s.tUs) <= 6_000 }
-                sweeps += SweepPoint(sweepGroup, tx, ty, Meas(s.x, s.y, s.sx, s.sy), r?.let { Meas(it.x, it.y, it.sx, it.sy) })
+                sweeps += SweepPoint(sweepGroup, tx, ty, Meas(s.x, s.y, s.sx, s.sy), r?.let { Meas(it.x, it.y, it.sx, it.sy) }, host.rotation())
             }
             sweepGroup++
             sweepTimeUs += use.last().tUs - use.first().tUs
@@ -579,6 +603,12 @@ class CalibrationView(
 
     private fun drawGrid(c: Canvas) {
         if (step >= order.size) return
+        if (awaitingTurn) {
+            skipRect.setEmpty()
+            centered(c, "First pass done. Turn the tablet round 180° on the table", height / 2f - 30f)
+            centered(c, "(the screen stays as it is), sit as before, then tap anywhere to go on", height / 2f + 20f)
+            return
+        }
         val (pass, ti) = order[step]
         val (x, y) = targets[ti]
         val color = when {
@@ -613,7 +643,7 @@ class CalibrationView(
         val live = if (pointerId >= 0 && contact.size > 1) contact.last().tUs - contact.first().tUs else 0L
         statusLines(c, y, listOfNotNull(
             "Tilt test ${sweepIndex + 1} / ${sweepTargets.size}: nib on the cross, keep it planted,",
-            "lean the pen all the way round until the ring is green " +
+            "circle the top of the pen round without lifting until the ring is green " +
                 "(${"%.0f".format(min(3.0, (sweepTimeUs + live) / 1e6))} / 3 s)",
             hint.ifEmpty { null },
         ))
