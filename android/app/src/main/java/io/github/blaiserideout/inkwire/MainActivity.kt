@@ -116,7 +116,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setOnClickListener { if (ui == Ui.MENU) setUi(Ui.CONNECTED) }
         }
         root.addView(menuScrim, FrameLayout.LayoutParams(-1, -1))
-        root.addView(buildOverlay(), FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        // The settings list is taller than a landscape screen: let it scroll.
+        root.addView(android.widget.ScrollView(this).apply {
+            isFillViewport = false
+            addView(buildOverlay())
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         statsText = TextView(this).apply {
             typeface = android.graphics.Typeface.MONOSPACE
             textSize = 12f
