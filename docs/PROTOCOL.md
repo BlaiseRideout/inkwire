@@ -157,6 +157,7 @@ Every message is an 8-byte header followed by `length` payload bytes.
 | 0x0021 | `PEN` | D→H |
 | 0x0022 | `KEY` | D→H |
 | 0x0023 | `DEVICE_EVENT` | D→H |
+| 0x0024 | `MOUSE` | D→H |
 | 0x0030 | `AUX_OFFER` | H→D (primary) |
 | 0x0031 | `AUX_HELLO` | D→H (aux) |
 | 0x0032 | `REFINE` | H→D (aux) |
@@ -281,7 +282,8 @@ size, 2 = unsupported codec, 3 = other).
 | 4 | `PEN_HOVER` |
 | 5 | `PEN_ERASER` — distinct eraser tool (Android `TOOL_TYPE_ERASER`) |
 | 6 | `PEN_BUTTONS` — barrel button(s) |
-| 7 | `KEYBOARD` |
+| 7 | `KEYBOARD` — external keyboard (`KEY`); devices may set it with none connected yet |
+| 8 | `MOUSE` — external mouse or touchpad (`MOUSE`); likewise |
 
 ### 4.6 `SET_REFRESH` (H→D)
 
@@ -592,7 +594,7 @@ All coordinates are **stream pixel coordinates** as `f32` (subpixel
 precision), already mapped through any letterboxing, origin top-left. Points
 outside the stream are clamped by the host.
 
-**Sequence numbers.** The header `flags` of every `TOUCH`, `PEN` and `KEY`
+**Sequence numbers.** The header `flags` of every `TOUCH`, `PEN`, `KEY` and `MOUSE`
 is an input sequence number: a u16, one counter per session (for the
 primary and its aux stream together), +1 per input message, wrapping. With
 an aux stream the device writes each input message to **both** streams
@@ -675,17 +677,67 @@ The pen leaving range is a `PEN` message with `tool = 0` and `buttons = 0`.
 
 ### 7.3 `KEY`
 
+A key on a keyboard connected to the tablet (Bluetooth or USB). The host
+injects it on its own virtual keyboard ("Inkwire Keyboard"), separate from
+the pen, touch and pointer devices, and not mapped to an output.
+
 | Off | Type | Field |
 |---|---|---|
 | 0 | u64 | `time_us` |
-| 8 | u32 | `code` — **Linux evdev keycode** (`KEY_*`); the device maps Android keycodes |
+| 8 | u32 | `code` — **Linux evdev keycode** (`KEY_*`; Android passes the kernel's code through as the scan code) |
 | 12 | u8 | `pressed` 1/0 |
+
+Only presses and releases are sent, never auto-repeats: the desktop repeats
+held keys itself. Devices send keys only from external keyboards; the tablet's
+own buttons (volume, power) stay with the tablet.
 
 ### 7.4 `DEVICE_EVENT`
 
 `u32 kind`: 1 = app went to background (host stops sending frames until 2),
 2 = app in foreground (host sends a `FULL` frame), 3 = display rotated (host
 should re-negotiate; reserved for later).
+
+### 7.5 `MOUSE`
+
+A mouse or touchpad connected to the tablet, as **relative** motion. The host
+injects it on its own virtual mouse ("Inkwire Mouse", REL_X/REL_Y, not mapped
+to an output), so it moves the desktop cursor anywhere, like any mouse; the
+desktop applies its own acceleration.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u64 | `time_us` |
+| 8 | u8 | `buttons` — bit0 left, bit1 right, bit2 middle, bit3 back (side), bit4 forward (extra); the full state |
+| 9 | u8[3] | reserved |
+| 12 | f32 | `dx` — mouse counts since the last `MOUSE` |
+| 16 | f32 | `dy` |
+| 20 | f32 | `wheel_v` — wheel notches, fractions allowed (hi-res wheels); positive = up |
+| 24 | f32 | `wheel_h` — positive = right |
+
+The host keeps the fractional remainders of `dx`, `dy` and the wheels, and
+sends hi-res wheel events (1/120 notch) plus whole notches.
+
+**Where devices get these.** Android gives a relative mouse only under
+pointer capture (`View.requestPointerCapture`, which also hides Android's
+cursor), so the device captures the pointer while a session is showing, an
+external mouse is connected and the window has focus. Android keeps some
+keys for itself (Home, Recents, and often Super and Alt+Tab, which matter on
+a tiling desktop). A device that can read `/dev/input` (Shizuku, shell user)
+may instead **grab** (`EVIOCGRAB`) external keyboards and mice and translate
+their evdev events directly: then every key reaches the host and none reach
+Android.
+
+**Nothing stays held.** The device sends releases for every key and mouse
+button the host has down when forwarding stops (menu opened, focus lost,
+pointer capture lost, a grabbed device disconnected). The host also tracks
+what it has down and releases it all when the session ends or the link is
+lost, so a modifier can't stay stuck on the desktop.
+
+**Gestures and the menu.** Keyboard and mouse never take part in the
+device's own controls (four-finger hold for the menu, hold to end): those
+stay on touch. While the menu is open the device stops forwarding and
+releases its grab and pointer capture, so the keyboard and mouse work on the
+tablet again.
 
 ## 8. Auxiliary link (optional, Wi-Fi)
 
@@ -847,3 +899,8 @@ the stall ends.
 Raw never fits, which is why the host sends damage only, lossless where it
 fits and PyroWave where it doesn't. At ~35 MB/s and 90 Hz the per-frame
 budget is ~390 KB (~1 bit per pixel for a full MovinkPad frame).
+
+Keyboard and mouse cost next to nothing: a `KEY` is 21 bytes with its
+header and a `MOUSE` 36, so even a 1000 Hz gaming mouse is ~36 KB/s
+(~0.3 Mbit/s, about 0.1% of USB 2.0), and typing is a few hundred bytes a
+second.

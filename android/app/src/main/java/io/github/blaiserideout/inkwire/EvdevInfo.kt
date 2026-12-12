@@ -7,7 +7,13 @@ package io.github.blaiserideout.inkwire
 object EvdevInfo {
     const val EV_SYN = 0
     const val EV_KEY = 1
+    const val EV_REL = 2
     const val EV_ABS = 3
+    const val REL_X = 0x00
+    const val REL_Y = 0x01
+    const val KEY_A = 30
+    const val BUS_USB = 0x03
+    const val BUS_BLUETOOTH = 0x05
     const val ABS_X = 0x00
     const val ABS_Y = 0x01
     const val ABS_PRESSURE = 0x18
@@ -37,7 +43,18 @@ object EvdevInfo {
         val keys: Set<Int>,
         val abs: Map<Int, Abs>,
         val direct: Boolean,
+        val rels: Set<Int> = emptySet(),
+        /** BUS_* from the `bus:` line, -1 if absent. */
+        val bus: Int = -1,
     ) {
+        /**
+         * A keyboard or mouse (keyboard keys, or relative X/Y), not the tablet's pen or
+         * touchscreen and not a game controller. Which bus it is on is checked separately.
+         */
+        val isKeyboardOrMouse: Boolean
+            get() = !isPen && !isTouchscreen && keys.none { it in 0x120..0x13f } &&
+                (KEY_A in keys || (REL_X in rels && REL_Y in rels))
+
         /** A multitouch touchscreen (slots, positions) that isn't the pen digitizer. */
         val isTouchscreen: Boolean
             get() = ABS_MT_SLOT in abs && ABS_MT_POSITION_X in abs && ABS_MT_POSITION_Y in abs &&
@@ -106,6 +123,7 @@ object EvdevInfo {
     }
 
     private val addDevice = Regex("""^add device \d+:\s*(\S+)""")
+    private val busLine = Regex("""^\s*bus:\s*([0-9a-fA-F]{4})\s*$""")
     private val name = Regex("""^\s*name:\s*"(.*)"""")
     private val section = Regex("""^\s*([A-Z]+)\s*\(([0-9a-fA-F]{4})\):\s*(.*)$""")
     private val absLine = Regex(
@@ -121,10 +139,12 @@ object EvdevInfo {
         var keys = HashSet<Int>()
         var abs = HashMap<Int, Abs>()
         var direct = false
+        var rels = HashSet<Int>()
+        var bus = -1
         var sectionType = -1  // event type of the current "events:" section
         var inProps = false
         fun flush() {
-            path?.let { out += Device(it, devName, keys, abs, direct) }
+            path?.let { out += Device(it, devName, keys, abs, direct, rels, bus) }
         }
         for (line in text.lineSequence()) {
             val add = addDevice.find(line)
@@ -132,11 +152,16 @@ object EvdevInfo {
                 flush()
                 path = add.groupValues[1]
                 devName = ""
-                keys = HashSet(); abs = HashMap(); direct = false
+                keys = HashSet(); abs = HashMap(); direct = false; rels = HashSet(); bus = -1
                 sectionType = -1; inProps = false
                 continue
             }
             if (path == null) continue
+            val b = busLine.find(line)
+            if (b != null) {
+                if (sectionType == -1 && !inProps) bus = b.groupValues[1].toInt(16)
+                continue
+            }
             val n = name.find(line)
             if (n != null) {
                 devName = n.groupValues[1]
@@ -158,6 +183,7 @@ object EvdevInfo {
             } else line
             when (sectionType) {
                 EV_KEY -> code.findAll(rest).forEach { keys += it.groupValues[1].toInt(16) }
+                EV_REL -> code.findAll(rest).forEach { rels += it.groupValues[1].toInt(16) }
                 EV_ABS -> absLine.find(rest)?.let {
                     abs[it.groupValues[1].toInt(16)] = Abs(
                         it.groupValues[2].toInt(), it.groupValues[3].toInt(),

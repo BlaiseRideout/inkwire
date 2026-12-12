@@ -172,7 +172,7 @@ void Session::redraw() {
     if (target_) compositor_->redraw(target_);
 }
 
-static bool is_input(uint16_t type) { return type == INKW_TOUCH || type == INKW_PEN || type == INKW_KEY; }
+static bool is_input(uint16_t type) { return type == INKW_TOUCH || type == INKW_PEN || type == INKW_KEY || type == INKW_MOUSE; }
 
 bool Session::send(uint16_t type, const void *payload, uint32_t len) {
     if (!is_input(type)) {

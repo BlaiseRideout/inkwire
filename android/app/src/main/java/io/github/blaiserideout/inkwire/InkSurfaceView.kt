@@ -34,6 +34,21 @@ class InkSurfaceView(context: Context) : SurfaceView(context) {
         // Pen button press/release while hovering arrives here.
         if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS || event.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE)
             return input?.onMotionEvent(event) ?: false
+        // An external mouse's wheel and moves while pointer capture is off.
+        if (event.pointerCount > 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+            return input?.onMotionEvent(event) ?: false
         return super.onGenericMotionEvent(event)
+    }
+
+    /** An external mouse while the app holds pointer capture: relative motion. */
+    override fun onCapturedPointerEvent(event: MotionEvent): Boolean =
+        input?.onCapturedPointerEvent(event) ?: false
+
+    /** Pointer capture ended (focus lost, or Android took it back): release the buttons. */
+    var onPointerCaptureLost: (() -> Unit)? = null
+
+    override fun onPointerCaptureChange(hasCapture: Boolean) {
+        super.onPointerCaptureChange(hasCapture)
+        if (!hasCapture) onPointerCaptureLost?.invoke()
     }
 }

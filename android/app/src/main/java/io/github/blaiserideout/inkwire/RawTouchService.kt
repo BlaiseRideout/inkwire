@@ -1,5 +1,6 @@
 package io.github.blaiserideout.inkwire
 
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -26,6 +27,7 @@ class RawTouchService : IRawTouchService.Stub() {
     override fun destroy() {
         stop()
         stopPen()
+        stopGrab()
         System.exit(0)
     }
 
@@ -297,6 +299,153 @@ class RawTouchService : IRawTouchService.Stub() {
         } catch (e: Exception) {
             running = false  // the app went away
         }
+    }
+
+    // ---------------- keyboard and mouse grab ----------------
+
+    private class Grabbed(val id: Int, val path: String, val name: String, val pfd: ParcelFileDescriptor) {
+        var thread: Thread? = null
+    }
+
+    private val grabbed = HashMap<String, Grabbed>()
+    /** Nodes looked at and passed over (not external, not a keyboard or mouse, or failed). */
+    private val skipped = HashSet<String>()
+    @Volatile private var grabbing = false
+    private var grabListener: IRawTouchListener? = null
+    private var scanner: Thread? = null
+    private var nextGrabId = 1
+
+    @Synchronized
+    override fun startGrab(listener: IRawTouchListener): String {
+        stopGrab()
+        val err = EvdevGrab.load()
+        if (err.isNotEmpty()) return err
+        grabListener = listener
+        grabbing = true
+        skipped.clear()
+        // Keyboards and mice come and go (Bluetooth sleeps): look for new nodes every second.
+        scanner = Thread({
+            while (grabbing) {
+                try { scanGrab() } catch (e: Exception) { Log.w(TAG, "scanning for keyboards", e) }
+                try { Thread.sleep(1000) } catch (_: InterruptedException) { break }
+            }
+        }, "inkwire-grab-scan").apply { start() }
+        return ""
+    }
+
+    @Synchronized
+    override fun stopGrab() {
+        grabbing = false
+        scanner?.interrupt()
+        scanner = null
+        val all = grabbed.values.toList()
+        grabbed.clear()
+        // Closing the node ends the grab: Android gets the device back.
+        for (g in all) try { g.pfd.close() } catch (_: Exception) {}
+        for (g in all) g.thread?.join(500)
+        grabListener = null
+    }
+
+    @Synchronized
+    private fun scanGrab() {
+        if (!grabbing) return
+        val l = grabListener ?: return
+        val nodes = java.io.File("/dev/input").list()?.filter { it.startsWith("event") }?.map { "/dev/input/$it" } ?: return
+        skipped.retainAll(nodes.toSet())
+        for (path in nodes) {
+            if (path in grabbed || path in skipped) continue
+            skipped += path  // until it goes away; a grab that ends later re-adds it below
+            val dev = try {
+                val p = ProcessBuilder("getevent", "-p", path).redirectErrorStream(true).start()
+                val out = p.inputStream.bufferedReader().readText()
+                p.waitFor()
+                EvdevInfo.parse(out).firstOrNull()
+            } catch (_: Exception) { null } ?: continue
+            val bus = if (dev.bus >= 0) dev.bus else try {
+                java.io.File("/sys/class/input/${path.substringAfterLast('/')}/device/id/bustype").readText().trim().toInt(16)
+            } catch (_: Exception) { -1 }
+            // Only what the user plugged in or paired: the tablet's own keys stay Android's.
+            if (bus != EvdevInfo.BUS_USB && bus != EvdevInfo.BUS_BLUETOOTH) continue
+            if (!dev.isKeyboardOrMouse) continue
+            val pfd = try {
+                ParcelFileDescriptor.open(java.io.File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+            } catch (e: Exception) {
+                Log.w(TAG, "can't open $path: ${e.message}")
+                continue
+            }
+            val err = EvdevGrab.grab(pfd.fd)
+            if (err != 0) {
+                Log.w(TAG, "can't grab $path (${dev.name}): errno $err")
+                pfd.close()
+                continue
+            }
+            skipped -= path
+            val g = Grabbed(nextGrabId++, path, dev.name, pfd)
+            grabbed[path] = g
+            Log.i(TAG, "grabbed $path (${dev.name})")
+            try { l.onGrabDevice(g.id, g.name, true) } catch (_: Exception) {}
+            g.thread = Thread({ grabLoop(g, l) }, "inkwire-grab-${g.id}").apply {
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+        }
+    }
+
+    private fun grabLoop(g: Grabbed, l: IRawTouchListener) {
+        val is64 = android.os.Process.is64Bit()
+        val size = if (is64) 24 else 16
+        val buf = ByteArray(size * 64)
+        val bb = ByteBuffer.wrap(buf).order(ByteOrder.nativeOrder())
+        val report = ArrayList<Int>(48)
+        var dropped = false
+        var filled = 0
+        val input = FileInputStream(g.pfd.fileDescriptor)
+        try {
+            while (grabbing) {
+                val n = input.read(buf, filled, buf.size - filled)
+                if (n <= 0) break
+                filled += n
+                var off = 0
+                while (filled - off >= size) {
+                    val sec = if (is64) bb.getLong(off) else bb.getInt(off).toLong()
+                    val usec = if (is64) bb.getLong(off + 8) else bb.getInt(off + 4).toLong()
+                    val p = off + (if (is64) 16 else 8)
+                    val type = bb.getShort(p).toInt() and 0xffff
+                    val code = bb.getShort(p + 2).toInt() and 0xffff
+                    val value = bb.getInt(p + 4)
+                    off += size
+                    if (type == EvdevInfo.EV_SYN) {
+                        when (code) {
+                            EvdevInfo.SYN_DROPPED -> { dropped = true; report.clear() }
+                            EvdevInfo.SYN_REPORT -> {
+                                // After a drop the next report is incomplete: skip it.
+                                if (!dropped && report.isNotEmpty()) {
+                                    val realMinusMonoUs = System.currentTimeMillis() * 1000 - System.nanoTime() / 1000
+                                    l.onEvdev(g.id, sec * 1_000_000 + usec - realMinusMonoUs, report.toIntArray())
+                                }
+                                dropped = false
+                                report.clear()
+                            }
+                        }
+                    } else if (!dropped && (type == EvdevInfo.EV_KEY || type == EvdevInfo.EV_REL)) {
+                        report += type; report += code; report += value
+                    }
+                }
+                System.arraycopy(buf, off, buf, 0, filled - off)
+                filled -= off
+            }
+        } catch (e: android.os.RemoteException) {
+            // The app went away: let everything go back to Android.
+            Thread { stopGrab() }.start()
+            return
+        } catch (e: Exception) {
+            if (grabbing) Log.i(TAG, "${g.path} (${g.name}) went away: ${e.message}")
+        }
+        synchronized(this) {
+            if (grabbed[g.path] === g) grabbed.remove(g.path)
+        }
+        try { g.pfd.close() } catch (_: Exception) {}
+        try { l.onGrabDevice(g.id, g.name, false) } catch (_: Exception) {}
     }
 
     companion object { private const val TAG = "inkwire-raw" }

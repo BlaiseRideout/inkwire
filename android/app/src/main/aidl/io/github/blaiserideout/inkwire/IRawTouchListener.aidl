@@ -17,4 +17,10 @@ oneway interface IRawTouchListener {
 
     // Reading failed or the device went away.
     void onError(String message);
+
+    // startGrab: a keyboard or mouse node was grabbed (attached) or let go.
+    void onGrabDevice(int id, String name, boolean attached);
+
+    // One SYN_REPORT of grabbed node `id`: (type, code, value) triples.
+    void onEvdev(int id, long timeUs, in int[] events);
 }

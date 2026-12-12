@@ -76,4 +76,42 @@ add device 3: /dev/input/event2
         assertEquals(a, EvdevInfo.PenAxes.unpack(a.pack()))
         assertFalse(devs.single { it.name == "wacom_touch" }.isPen)
     }
+
+    @Test fun findsBluetoothKeyboardAndMouse() {
+        val text = """
+add device 1: /dev/input/event9
+  bus:      0005
+  vendor    046d
+  name:     "Keyboard K380"
+  events:
+    KEY (0001): 0001  0002  001e  001f  007d
+    MSC (0004): 0004
+    LED (0011): 0000  0001
+  input props:
+    <none>
+add device 2: /dev/input/event10
+  bus:      0005
+  name:     "MX Master 3"
+  events:
+    KEY (0001): 0110  0111  0112  0113  0114
+    REL (0002): 0000  0001  0006  0008  000b  000c
+  input props:
+    <none>
+add device 3: /dev/input/event11
+  bus:      0005
+  name:     "Xbox Wireless Controller"
+  events:
+    KEY (0001): 001e  0130  0131
+    ABS (0003): 0000  : value 0, min 0, max 65535, fuzz 0, flat 0, resolution 0
+  input props:
+    <none>
+""".trimIndent()
+        val devs = EvdevInfo.parse(text)
+        assertEquals(listOf(5, 5, 5), devs.map { it.bus })
+        assertEquals(listOf(true, true, false), devs.map { it.isKeyboardOrMouse })
+        assertTrue(EvdevInfo.REL_X in devs[1].rels)
+        // The tablet's own buttons and digitizers are never taken.
+        assertFalse(EvdevInfo.parse(sample).any { it.isKeyboardOrMouse })
+        assertEquals(0x18, EvdevInfo.parse(sample)[0].bus)
+    }
 }
