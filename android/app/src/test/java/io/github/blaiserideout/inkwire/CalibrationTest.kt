@@ -135,4 +135,20 @@ class CalibrationTest {
         assertTrue(r.text, r.text.contains("Position shift with lean: 0.5"))
         assertTrue(r.maps.isEmpty())
     }
+
+    @Test fun touchesWithTheScreenTurnedRoundAreTurnedBack() {
+        val (holds0, sweeps) = simulate(Random(10), false)
+        val upright = Calibration.analyze(g, Calibration.PEN, holds0, sweeps, emptyList())
+        // The second pass made with the tablet turned round: the screen rotates with it, so
+        // the same physical touch shows up mirrored in view coordinates.
+        fun turn(m: Meas) = Meas(g.width - m.x, g.height - m.y, -m.sx, -m.sy)
+        val holds = holds0.map { h ->
+            if (h.pass == 0) Hold(h.target, h.pass, h.tx, h.ty, h.android, h.raw, h.spreadMm, 0)
+            else Hold(h.target, h.pass, g.width - h.tx, g.height - h.ty, turn(h.android!!), null, h.spreadMm, 2)
+        }
+        val r = Calibration.analyze(g, Calibration.PEN, holds, sweeps, emptyList())
+        assertTrue(r.text, r.text.contains("${holds.size / 2} of ${holds.size} touches were made with the screen turned round"))
+        fun interior(t: String) = t.lines().first { it.contains("Interior vs") }
+        assertEquals(interior(upright.text), interior(r.text))
+    }
 }

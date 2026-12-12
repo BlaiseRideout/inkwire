@@ -38,10 +38,24 @@ object Calibration {
     class Hold(
         val target: Int, val pass: Int, val tx: Double, val ty: Double,
         val android: Meas?, val raw: Meas?, val spreadMm: Double,
+        /** Display rotation when touched (Surface.ROTATION_*); -1 = the session's. */
+        val rotation: Int = -1,
     )
 
     /** One sample of a tilt sweep: nib held still on (tx, ty) while the pen leans around. */
-    class SweepPoint(val group: Int, val tx: Double, val ty: Double, val android: Meas?, val raw: Meas?)
+    class SweepPoint(
+        val group: Int, val tx: Double, val ty: Double, val android: Meas?, val raw: Meas?,
+        val rotation: Int = -1,
+    )
+
+    /**
+     * Touches made with the screen turned round (the tablet flipped to cancel out your aim
+     * bias) are turned back into the session's frame, so every target refers to one place
+     * on the glass.
+     */
+    private fun flipped(g: Geometry, rotation: Int) = rotation >= 0 && (rotation - g.rotation).mod(4) == 2
+
+    private fun flip(g: Geometry, m: Meas?) = m?.let { Meas(g.width - it.x, g.height - it.y, -it.sx, -it.sy) }
 
     /** View size and density. */
     class Geometry(val width: Int, val height: Int, val pxPerMmX: Double, val pxPerMmY: Double, val rotation: Int) {
@@ -416,6 +430,23 @@ object Calibration {
         g: Geometry, tool: Int, holds: List<Hold>, sweeps: List<SweepPoint>, extra: List<String>,
         missed: List<Pair<Double, Double>> = emptyList(),
     ): Result {
+        val turned = holds.count { flipped(g, it.rotation) }
+        @Suppress("NAME_SHADOWING")
+        val holds = holds.map { h ->
+            val f = flipped(g, h.rotation)
+            val tx = if (f) g.width - h.tx else h.tx
+            val ty = if (f) g.height - h.ty else h.ty
+            // Identify targets by where they are on the glass, so a target touched upright and
+            // its mirror touched turned round are told apart (and the same spot is matched).
+            val place = Math.round(tx / g.pxPerMmX * 2).toInt() * 10000 + Math.round(ty / g.pxPerMmY * 2).toInt()
+            Hold(place, h.pass, tx, ty, if (f) flip(g, h.android) else h.android, if (f) flip(g, h.raw) else h.raw,
+                h.spreadMm, g.rotation)
+        }
+        @Suppress("NAME_SHADOWING")
+        val sweeps = sweeps.map { s ->
+            if (!flipped(g, s.rotation)) s
+            else SweepPoint(s.group, g.width - s.tx, g.height - s.ty, flip(g, s.android), flip(g, s.raw), g.rotation)
+        }
         val out = StringBuilder()
         val maps = ArrayList<DisplacementMap>()
         val arrows = ArrayList<Arrow>()
@@ -429,6 +460,8 @@ object Calibration {
         val passes = holds.maxOfOrNull { it.pass + 1 } ?: 0
         line("${holds.map { it.target }.distinct().size} targets, $passes pass(es), ${holds.size} touches; " +
             "${sweeps.map { it.group }.distinct().size} tilt sweep contact(s), ${sweeps.size} sweep samples")
+        if (turned > 0) line("$turned of ${holds.size} touches were made with the screen turned round; all positions are " +
+            "given as the screen sat at the start, so your aim bias averages out.")
         if (missed.isNotEmpty()) {
             line("Skipped as not registering (${missed.size}), at mm from the top left:")
             for ((x, y) in missed) line("  ${fmt(x / g.pxPerMmX, 1)}, ${fmt(y / g.pxPerMmY, 1)}")
@@ -566,7 +599,7 @@ object Calibration {
                 hypot(errX(it[0], true) - errX(it[1], true), errY(it[0], true) - errY(it[1], true))
             }
             if (rep.isNotEmpty()) {
-                line("  Repeatability (same target, two passes): ${fmt(rep.average())} mm mean difference, " +
+                line("  Repeatability (same spot touched twice): ${fmt(rep.average())} mm mean difference, " +
                     "${fmt(rep.max())} max (includes your aim).")
             }
 

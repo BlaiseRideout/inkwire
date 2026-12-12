@@ -288,6 +288,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             )
         }
 
+        override fun rotation(): Int = currentDisplay().rotation
+
         override fun setRawStreams(on: Boolean) {
             if (on) {
                 rawPenStatus = "starting…"

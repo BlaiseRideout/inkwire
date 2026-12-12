@@ -43,6 +43,8 @@ class CalibrationView(
     interface Host {
         /** View size and density. */
         fun geometry(): Calibration.Geometry
+        /** Current display rotation (the tablet may be turned round mid-run). */
+        fun rotation(): Int
         /** Start or stop the raw streams for a calibration session. */
         fun setRawStreams(on: Boolean)
         /** Raw stream state in words ("" = running). */
@@ -286,10 +288,10 @@ class CalibrationView(
 
     private fun samplesCsv(h: List<Hold>, s: List<SweepPoint>): String = buildString {
         append("# view ${geo.width}x${geo.height} px, ${geo.pxPerMmX} x ${geo.pxPerMmY} px/mm, rotation ${geo.rotation}\n")
-        append("kind,target,pass,group,target_x,target_y,android_x,android_y,android_sx,android_sy,raw_x,raw_y,raw_sx,raw_sy,spread_mm\n")
+        append("kind,target,pass,group,target_x,target_y,android_x,android_y,android_sx,android_sy,raw_x,raw_y,raw_sx,raw_sy,spread_mm,rotation\n")
         fun m(v: Meas?) = if (v == null) ",,," else "${v.x},${v.y},${v.sx},${v.sy}"
-        for (x in h) append("hold,${x.target},${x.pass},,${x.tx},${x.ty},${m(x.android)},${m(x.raw)},${x.spreadMm}\n")
-        for (x in s) append("sweep,,,${x.group},${x.tx},${x.ty},${m(x.android)},${m(x.raw)},\n")
+        for (x in h) append("hold,${x.target},${x.pass},,${x.tx},${x.ty},${m(x.android)},${m(x.raw)},${x.spreadMm},${x.rotation}\n")
+        for (x in s) append("sweep,,,${x.group},${x.tx},${x.ty},${m(x.android)},${m(x.raw)},,${x.rotation}\n")
     }
 
     // ------------------------------------------------------------------ raw input (main thread)
@@ -471,7 +473,7 @@ class CalibrationView(
         val spread = median(win.map { hypot((it.x - mx) / geo.pxPerMmX, (it.y - my) / geo.pxPerMmY) })
         val android = Meas(mx, my, median(win.map { it.sx }), median(win.map { it.sy }))
         val raw = rawMedian(if (tool == Calibration.PEN) rawPen else rawTouch, t0, t1)
-        holds += Hold(ti, pass, tx, ty, android, raw, spread)
+        holds += Hold(ti, pass, tx, ty, android, raw, spread, host.rotation())
         hint = ""
         flash = 1
         step++
@@ -514,7 +516,7 @@ class CalibrationView(
                 while (j + 1 < raw.size && raw[j + 1].tUs <= s.tUs) j++
                 val c = listOfNotNull(raw.getOrNull(j), raw.getOrNull(j + 1)).minByOrNull { kotlin.math.abs(it.tUs - s.tUs) }
                 val r = c?.takeIf { kotlin.math.abs(it.tUs - s.tUs) <= 6_000 }
-                sweeps += SweepPoint(sweepGroup, tx, ty, Meas(s.x, s.y, s.sx, s.sy), r?.let { Meas(it.x, it.y, it.sx, it.sy) })
+                sweeps += SweepPoint(sweepGroup, tx, ty, Meas(s.x, s.y, s.sx, s.sy), r?.let { Meas(it.x, it.y, it.sx, it.sy) }, host.rotation())
             }
             sweepGroup++
             sweepTimeUs += use.last().tUs - use.first().tUs
