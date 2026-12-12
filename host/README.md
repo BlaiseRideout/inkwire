@@ -99,7 +99,9 @@ pointer devices are mapped to it automatically.
 
 Under Hyprland, tapping with the pen's (lower) barrel button held is a right
 click on the tray, bars, launchers and other shell surfaces, which don't
-take tablet input. In app windows the button keeps its own meaning (Clip
+take tablet input (layers above windows that don't cover the whole monitor;
+full-screen overlays such as screen corners are click-through and ignored).
+The host logs "barrel tap on …: right click" each time. In app windows the button keeps its own meaning (Clip
 Studio Paint's hold-to-erase, for example). To get right clicks in some apps
 as well, list their window classes, e.g. `barrel_right_click_apps = nautilus,
 firefox`; `barrel_right_click = off` turns it off.
