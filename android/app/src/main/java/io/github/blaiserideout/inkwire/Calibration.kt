@@ -336,6 +336,9 @@ object Calibration {
 
     /** 2 x 2 tilt matrix (mm per unit feature) and what's left after it, from the sweeps. */
     class TiltFit(val k: DoubleArray, val rmsBefore: Double, val rmsAfter: Double, val n: Int, val maxFeature: Double) {
+        /** The tilt term explains a real share of the wander (not just fitting noise). */
+        val significant: Boolean get() = rmsAfter < 0.8 * rmsBefore && rmsBefore - rmsAfter > 0.05
+
         /** Average and largest offset (mm) the matrix gives at tilt angle [deg]. */
         fun offsetAt(deg: Double): Pair<Double, Double> {
             val s = sin(Math.toRadians(deg))
@@ -477,13 +480,32 @@ object Calibration {
                     val m = (if (key == "raw") s.raw?.let(::rawMeas) else s.android) ?: return@mapNotNull null
                     s to m
                 }
+                // Does the lean change while the nib stays down? If each contact holds one lean
+                // (lifted between directions, or a stream that only updates tilt on touch-down),
+                // per-contact centring would remove the very signal: anchor on the cross instead.
+                val byContact = sw.indices.groupBy { sw[it].first.group }.values.filter { it.size >= 5 }
+                val withinVar = byContact.map { idx ->
+                    val mx = idx.sumOf { sw[it].second.sx } / idx.size; val my = idx.sumOf { sw[it].second.sy } / idx.size
+                    idx.sumOf { (sw[it].second.sx - mx).let { d -> d * d } + (sw[it].second.sy - my).let { d -> d * d } } / idx.size
+                }.sorted()
+                val leanMoves = withinVar.isNotEmpty() && withinVar[withinVar.size / 2] > 0.005
+                val anchor = HashMap<Long, Int>()
+                val groups = IntArray(sw.size) {
+                    if (leanMoves) sw[it].first.group
+                    else anchor.getOrPut(Math.round(sw[it].first.tx) * 100000 + Math.round(sw[it].first.ty)) { anchor.size }
+                }
                 tilt = fitTilt(
-                    IntArray(sw.size) { sw[it].first.group },
+                    groups,
                     DoubleArray(sw.size) { sw[it].second.x / mmX }, DoubleArray(sw.size) { sw[it].second.y / mmY },
                     DoubleArray(sw.size) { sw[it].second.sx }, DoubleArray(sw.size) { sw[it].second.sy },
                 )
                 tiltFits[key] = tilt
                 line("  Tilt (nib held still, pen leaned around):")
+                if (!leanMoves && byContact.isNotEmpty()) {
+                    line("    The reported tilt stayed fixed within each contact (median change " +
+                        "${fmt(Math.toDegrees(Math.asin(min(1.0, sqrt(withinVar[withinVar.size / 2])))), 1)}°): either the pen " +
+                        "was lifted between directions or this stream only updates tilt at touch-down. Fitted against the cross.")
+                }
                 if (tilt == null) {
                     line("    Not enough sweep samples.")
                 } else if (tilt.maxFeature < 0.15) {
@@ -495,10 +517,11 @@ object Calibration {
                     line("    Position shift with lean: ${fmt(a30)} mm at 30° (up to ${fmt(m30)}), ${fmt(a60)} mm at 60° (up to ${fmt(m60)}).")
                     line("    Matrix (mm per sin(tilt)): [${fmt(tilt.k[0])} ${fmt(tilt.k[1])}; ${fmt(tilt.k[2])} ${fmt(tilt.k[3])}]")
                     line("    Wander while leaning: ${fmt(tilt.rmsBefore)} mm RMS, ${fmt(tilt.rmsAfter)} mm after removing the tilt term " +
-                        "(${tilt.n} samples; what's left is nib slip and noise).")
+                        "(${tilt.n} samples; what's left is nib slip, aim and noise).")
+                    if (!tilt.significant) line("    That's too small a gain to be a real tilt offset: not removed (the firmware likely compensates tilt).")
                 }
             }
-            val k = tilt?.takeIf { it.maxFeature >= 0.15 }?.k ?: DoubleArray(4)
+            val k = tilt?.takeIf { it.maxFeature >= 0.15 && it.significant }?.k ?: DoubleArray(4)
 
             val pts = data.map { (h, m) ->
                 Pt(h.tx / mmX, h.ty / mmY, m.x / mmX, m.y / mmY, m.sx, m.sy, h.target, h.pass)
@@ -595,6 +618,8 @@ object Calibration {
                 val before = sqrt(cx.indices.sumOf { cx[it] * cx[it] + cy[it] * cy[it] } / cx.size)
                 line("  Displacement map: ${fmt(before)} mm RMS before; ${fmt(cvRms)} mm RMS on targets left out of the fit " +
                     "(smoothing ${if (lam.isInfinite()) "affine only" else fmt(lam, 1)}).")
+                val helps = cvRms.isNaN() || cvRms < 0.85 * before
+                if (!helps) line("  The error is mostly not systematic (aim, parallax, noise): a map wouldn't fix it, so none is offered.")
                 val cols = 56; val rows = max(2, Math.round(56.0 * g.height / g.width).toInt())
                 val dx = FloatArray(cols * rows); val dy = FloatArray(cols * rows)
                 for (r in 0 until rows) for (c in 0 until cols) {
@@ -604,7 +629,7 @@ object Calibration {
                     dx[r * cols + c] = (ex * mmX).toFloat(); dy[r * cols + c] = (ey * mmY).toFloat()
                 }
                 val tiltPx = floatArrayOf((k[0] * mmX).toFloat(), (k[1] * mmX).toFloat(), (k[2] * mmY).toFloat(), (k[3] * mmY).toFloat())
-                maps += DisplacementMap("$toolName-$key", g.width, g.height, g.rotation, cols, rows, dx, dy, tiltPx)
+                if (helps) maps += DisplacementMap("$toolName-$key", g.width, g.height, g.rotation, cols, rows, dx, dy, tiltPx)
             }
             line()
         }

@@ -124,7 +124,7 @@ class CalibrationView(
                 "the tablet thinks you touched: that would make you aim for it.\n\n" +
                 "Pen: hold it as you draw and look straight down at each cross (parallax counts as error). " +
                 "After the grid comes the tilt test: put the nib on the cross, keep it planted, and lean the pen " +
-                "all the way round until the ring fills.\n\n" +
+                "all the way round in one slow circle without lifting, until the ring fills.\n\n" +
                 "Finger: aim the middle of your fingertip. Finger results include your aim.\n\n" +
                 "Back cancels at any time.", 16f, 0xFFDDDDDD.toInt(),
         ))
@@ -613,7 +613,7 @@ class CalibrationView(
         val live = if (pointerId >= 0 && contact.size > 1) contact.last().tUs - contact.first().tUs else 0L
         statusLines(c, y, listOfNotNull(
             "Tilt test ${sweepIndex + 1} / ${sweepTargets.size}: nib on the cross, keep it planted,",
-            "lean the pen all the way round until the ring is green " +
+            "circle the top of the pen round without lifting until the ring is green " +
                 "(${"%.0f".format(min(3.0, (sweepTimeUs + live) / 1e6))} / 3 s)",
             hint.ifEmpty { null },
         ))
