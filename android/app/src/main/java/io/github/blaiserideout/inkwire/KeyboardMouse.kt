@@ -179,8 +179,7 @@ class KeyboardMouse(private val send: (type: Int, buf: ByteBuffer, len: Int) -> 
         padId = -1
     }
 
-    private fun eventUs(ev: KeyEvent): Long =
-        if (Build.VERSION.SDK_INT >= 34) ev.eventTimeNanos / 1000 else ev.eventTime * 1000
+    private fun eventUs(ev: KeyEvent): Long = ev.eventTime * 1000
     private fun eventUs(ev: MotionEvent): Long =
         if (Build.VERSION.SDK_INT >= 34) ev.eventTimeNanos / 1000 else ev.eventTime * 1000
     private fun historicalUs(ev: MotionEvent, h: Int): Long =
