@@ -411,6 +411,7 @@ object Calibration {
      */
     fun analyze(
         g: Geometry, tool: Int, holds: List<Hold>, sweeps: List<SweepPoint>, extra: List<String>,
+        missed: List<Pair<Double, Double>> = emptyList(),
     ): Result {
         val out = StringBuilder()
         val maps = ArrayList<DisplacementMap>()
@@ -425,6 +426,11 @@ object Calibration {
         val passes = holds.maxOfOrNull { it.pass + 1 } ?: 0
         line("${holds.map { it.target }.distinct().size} targets, $passes pass(es), ${holds.size} touches; " +
             "${sweeps.map { it.group }.distinct().size} tilt sweep contact(s), ${sweeps.size} sweep samples")
+        if (missed.isNotEmpty()) {
+            line("Skipped as not registering (${missed.size}), at mm from the top left:")
+            for ((x, y) in missed) line("  ${fmt(x / g.pxPerMmX, 1)}, ${fmt(y / g.pxPerMmY, 1)}")
+            line("  A spot that never registers is a dead zone: worth raising with Wacom if it repeats.")
+        }
         line()
 
         // Raw stream: positions as mapped linearly from the device ranges. If the digitizer's

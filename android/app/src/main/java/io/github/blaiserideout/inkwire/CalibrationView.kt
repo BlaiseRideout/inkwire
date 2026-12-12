@@ -85,10 +85,15 @@ class CalibrationView(
     private val contact = ArrayList<Sample>()
     private var flash = 0  // 1 = accepted, -1 = rejected
     private var hint = ""
+    /** Targets given up on with Skip: (pass, target index). A dead spot is a finding too. */
+    private val skipped = ArrayList<Pair<Int, Int>>()
+    /** The Skip button, where it was last drawn. */
+    private val skipRect = RectF()
 
     // Raw samples (view px; tilt feature in view axes), last few seconds.
     private val rawTouch = ArrayDeque<Sample>()
     private val rawPen = ArrayDeque<Sample>()
+    private var rawPenDownUs = 0L
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -212,7 +217,7 @@ class CalibrationView(
         val passes = if (twoPasses.isChecked) 2 else 1
         order = (0 until passes).flatMap { p -> targets.indices.shuffled(rnd).map { p to it } }
         step = 0
-        holds.clear(); sweeps.clear()
+        holds.clear(); sweeps.clear(); skipped.clear()
         sweepTargets = Calibration.sweepTargets(geo)
         sweepIndex = 0; sweepGroup = 0
         resetSweepTarget()
@@ -253,9 +258,10 @@ class CalibrationView(
         invalidate()
         val g = geo; val t = tool
         val h = ArrayList(holds); val s = ArrayList(sweeps)
+        val miss = skipped.map { targets[it.second] }
         Thread {
             val extra = try { host.deviceReport() } catch (e: Exception) { listOf("device report failed: ${e.message}") }
-            val r = Calibration.analyze(g, t, h, s, extra)
+            val r = Calibration.analyze(g, t, h, s, extra, miss)
             val where = try { host.saveFiles(t, r.text, samplesCsv(h, s)) } catch (e: Exception) { "not saved: ${e.message}" }
             main.post {
                 result = Calibration.Result(r.text + "\nSaved to $where\n", r.maps, r.arrows)
@@ -297,7 +303,15 @@ class CalibrationView(
     /** Raw pen sample, in view pixels with its tilt feature in view axes. */
     fun onRawPen(tUs: Long, x: Double, y: Double, sx: Double, sy: Double, touching: Boolean) {
         if (tool != Calibration.PEN || (phase != Phase.GRID && phase != Phase.SWEEP)) return
-        if (touching) push(rawPen, Sample(tUs, x, y, sx, sy))
+        if (!touching) return
+        if (rawPen.isEmpty() || tUs - rawPen.last().tUs > 50_000) rawPenDownUs = tUs
+        push(rawPen, Sample(tUs, x, y, sx, sy))
+        // The kernel sees the pen down but Android hasn't delivered a touch: say so, since
+        // that's a different fault from a digitizer that doesn't see the pen at all.
+        if (pointerId < 0 && tUs - rawPenDownUs > 250_000) {
+            val msg = "The pen's own node reports contact here (Shizuku), but Android doesn't pass it on"
+            if (hint != msg) { hint = msg; invalidate() }
+        }
     }
 
     private fun push(q: ArrayDeque<Sample>, s: Sample) {
@@ -334,7 +348,16 @@ class CalibrationView(
         if (pointerId < 0) {
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
                 val i = ev.actionIndex
-                if (!matches(ev, i)) return true
+                if (skipRect.contains(ev.getX(i), ev.getY(i))) {
+                    skip()
+                    return true
+                }
+                if (!matches(ev, i)) {
+                    hint = "That touch came in as a " + toolName(ev.getToolType(i)) +
+                        "; this run measures the " + (if (tool == Calibration.PEN) "pen" else "finger")
+                    invalidate()
+                    return true
+                }
                 // Fingers: one at a time, or the touch can't be told apart in the raw stream.
                 if (tool == Calibration.FINGER && ev.pointerCount > 1) return true
                 pointerId = ev.getPointerId(i)
@@ -370,6 +393,46 @@ class CalibrationView(
         }
         invalidate()
         return true
+    }
+
+    private fun toolName(t: Int) = when (t) {
+        MotionEvent.TOOL_TYPE_FINGER -> "finger"
+        MotionEvent.TOOL_TYPE_STYLUS -> "pen"
+        MotionEvent.TOOL_TYPE_ERASER -> "eraser"
+        MotionEvent.TOOL_TYPE_MOUSE -> "mouse"
+        5 -> "palm"
+        else -> "unknown tool"
+    }
+
+    /** Gives up on the current target (it never registers) and notes it for the report. */
+    private fun skip() {
+        when (phase) {
+            Phase.GRID -> if (step < order.size) {
+                skipped += order[step]
+                step++
+                hint = ""
+                flash = 0
+                if (step >= order.size) finishGrid()
+            }
+            Phase.SWEEP -> {
+                sweepIndex++
+                resetSweepTarget()
+                hint = ""
+                if (sweepIndex >= sweepTargets.size) analyze()
+            }
+            else -> {}
+        }
+        invalidate()
+    }
+
+    /**
+     * Keeps Android's edge back gesture off the current target: a touch near the left or
+     * right edge could otherwise go to the system instead of the app.
+     */
+    private fun excludeGestures(x: Float, y: Float) {
+        val r = mm(12.0).toInt()
+        val xi = x.toInt(); val yi = y.toInt()
+        systemGestureExclusionRects = listOf(android.graphics.Rect(xi - r, yi - r, xi + r, yi + r))
     }
 
     private fun median(v: List<Double>): Double = v.sorted().let { if (it.isEmpty()) Double.NaN else it[it.size / 2] }
@@ -473,7 +536,10 @@ class CalibrationView(
         when (phase) {
             Phase.GRID -> drawGrid(canvas)
             Phase.SWEEP -> drawSweep(canvas)
-            Phase.ANALYZING -> centered(canvas, "Working out the results…", height / 2f)
+            Phase.ANALYZING -> {
+                skipRect.setEmpty()
+                centered(canvas, "Working out the results…", height / 2f)
+            }
             Phase.RESULTS -> drawResults(canvas)
             Phase.INTRO -> {}
         }
@@ -500,6 +566,15 @@ class CalibrationView(
         // Keep the words away from the target.
         var y = if (ty > height / 2f) height * 0.3f else height * 0.7f
         for (l in lines) { centered(c, l, y); y += 42f }
+        // Skip, for a target that never registers (a dead spot is worth knowing about).
+        val label = "Skip: doesn't register"
+        val w = text.measureText(label) + 48f
+        skipRect.set((width - w) / 2f, y, (width + w) / 2f, y + 64f)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 2f
+        paint.color = 0xFF888888.toInt()
+        c.drawRect(skipRect, paint)
+        c.drawText(label, skipRect.left + 24f, skipRect.top + 43f, text)
     }
 
     private fun drawGrid(c: Canvas) {
@@ -512,6 +587,7 @@ class CalibrationView(
             else -> Color.WHITE
         }
         drawCross(c, x.toFloat(), y.toFloat(), color)
+        excludeGestures(x.toFloat(), y.toFloat())
         val passes = order.maxOf { it.first } + 1
         statusLines(c, y.toFloat(), listOfNotNull(
             "${step + 1} / ${order.size}" + (if (passes > 1) "  (pass ${pass + 1} of $passes)" else ""),
@@ -523,6 +599,7 @@ class CalibrationView(
         if (sweepIndex >= sweepTargets.size) return
         val (xd, yd) = sweepTargets[sweepIndex]
         val x = xd.toFloat(); val y = yd.toFloat()
+        excludeGestures(x, y)
         drawCross(c, x, y, if (pointerId >= 0) 0xFFFFD54F.toInt() else Color.WHITE)
         val r = mm(12.0)
         paint.style = Paint.Style.STROKE
