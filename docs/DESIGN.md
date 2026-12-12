@@ -70,7 +70,7 @@ left out until Wi-Fi jitter on the real tablet has been measured.
 | `capture.rs` | Capture that output into shared memory with damage | `wayland-client`; `ext-image-copy-capture-v1`, falling back to `wlr-screencopy-v1` |
 | `encoder.rs` | Tile diff, LZ4 tiles, PyroWave rects, refinement | `lz4_flex`, `rayon` |
 | `pyrowave.rs` | Runtime-loaded binding to `libpyrowave-shared` (CPU-buffer encode) | PyroWave C API |
-| `input.rs` | Virtual pen (pressure, tilt, hover distance, eraser, 3 barrel buttons), multitouch, absolute pointer, keyboard | `evdev` (uinput) |
+| `input.rs` | Virtual pen (pressure, tilt, hover distance, eraser, 3 barrel buttons), multitouch, absolute pointer, gesture keys, and the tablet's Bluetooth/USB keyboard and relative mouse as their own devices | `evdev` (uinput) |
 | `gestures.rs` | 2-finger tap undo, 3-finger tap redo, pinch zoom (Ctrl+wheel), 1-finger drag pan (middle-drag or Space+drag), tap click; palm cancel and pen proximity suppress touch | — |
 | `session.rs` | Handshake, throughput probe, flow control, clock sync, reader thread | — |
 | `aoa.rs` | USB accessory (AOA) link: switch, bulk stream | `nusb` (pure Rust) |

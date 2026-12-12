@@ -21,4 +21,12 @@ interface IRawTouchService {
 
     // `dumpsys input`: how Android maps each input device (calibration report).
     String dumpInput() = 5;
+
+    // Grabs (EVIOCGRAB) every Bluetooth or USB keyboard and mouse, now and as they
+    // connect, and streams their events to listener; Android gets none of them.
+    // Returns "" on success, else what went wrong.
+    String startGrab(IRawTouchListener listener) = 6;
+
+    // Lets every grabbed node go back to Android.
+    void stopGrab() = 7;
 }

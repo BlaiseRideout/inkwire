@@ -7,6 +7,7 @@ import android.content.Intent
 import android.database.ContentObserver
 import android.graphics.Color
 import android.hardware.display.DisplayManager
+import android.hardware.input.InputManager
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
@@ -15,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -60,6 +62,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var statsText: TextView
     private lateinit var rawTouch: RawTouch
     private lateinit var rawStatus: TextView
+    private lateinit var grabStatus: TextView
     private val rawAxes = HashMap<Int, EvdevInfo.TouchAxes>()
     private var rawPenAxes: EvdevInfo.PenAxes? = null
     private var rawPenStatus = "starting…"
@@ -105,6 +108,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         bridge.setLowLatency(prefs.getBoolean(KEY_LOW_LATENCY, true))
 
         surfaceView = InkSurfaceView(this).also { it.input = input }
+        surfaceView.onPointerCaptureLost = { input.keyboardMouse.releaseAll() }
         surfaceView.holder.addCallback(this)
         root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
@@ -144,7 +148,54 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         listen()
         showHosts(discovery.current, pickedHost())
         rawTouch.setEnabled(prefs.getBoolean(KEY_RAW_TOUCH, false))
+        (getSystemService(Context.INPUT_SERVICE) as InputManager).registerInputDeviceListener(inputDeviceListener, handler)
         loadCorrections()
+    }
+
+    // ---------------- keyboard and mouse ----------------
+
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = updateKeyboardMouse()
+        override fun onInputDeviceRemoved(deviceId: Int) = updateKeyboardMouse()
+        override fun onInputDeviceChanged(deviceId: Int) = updateKeyboardMouse()
+    }
+
+    private fun showGrabStatus(msg: String) {
+        grabStatus.text = msg
+        grabStatus.visibility = if (msg.isEmpty() || !prefs.getBoolean(KEY_GRAB_KEYS, false)) View.GONE else View.VISIBLE
+    }
+
+    /** A Bluetooth or USB mouse or touchpad is connected. */
+    private fun mouseConnected(): Boolean = InputDevice.getDeviceIds().any { id ->
+        val d = InputDevice.getDevice(id) ?: return@any false
+        !d.isVirtual && d.isExternal &&
+            (d.supportsSource(InputDevice.SOURCE_MOUSE) || d.supportsSource(InputDevice.SOURCE_TOUCHPAD))
+    }
+
+    /**
+     * An external keyboard and mouse go to the computer while a session is showing and
+     * forwarding: the mouse through pointer capture (relative motion, Android's cursor
+     * hidden), and with the grab setting on, every key and mouse event straight from the
+     * device nodes. The menu, calibration and other apps get them back.
+     */
+    private fun updateKeyboardMouse() {
+        val active = input.forwarding && hasWindowFocus()
+        if (!active) input.keyboardMouse.releaseAll()
+        rawTouch.setGrab(active && prefs.getBoolean(KEY_GRAB_KEYS, false), { id, name, attached ->
+            if (!attached) input.keyboardMouse.onEvdevGone(id)
+            showGrabStatus(if (attached) "Passing through $name" else "Let go of $name")
+        }, { id, t, events ->
+            if (input.forwarding) input.keyboardMouse.onEvdev(id, t, events)
+        }, ::showGrabStatus)
+        val capture = active && mouseConnected()
+        if (capture) {
+            if (!surfaceView.hasPointerCapture()) {
+                surfaceView.requestFocus()
+                surfaceView.requestPointerCapture()
+            }
+        } else if (surfaceView.hasPointerCapture()) {
+            surfaceView.releasePointerCapture()
+        }
     }
 
     // ---------------- raw touch (Shizuku) ----------------
@@ -290,6 +341,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val view = CalibrationView(this, calibrationHost)
         calibration = view
         input.forwarding = false
+        updateKeyboardMouse()
         root.addView(view, FrameLayout.LayoutParams(-1, -1))
         view.showIntro()
     }
@@ -448,6 +500,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             visibility = View.GONE
         }
         settings.addView(rawStatus)
+        settings.addView(toggle("Pass every key of a Bluetooth or USB keyboard and mouse to the computer, " +
+            "Super, Home and Alt+Tab included (needs Shizuku; the tablet gets them back in the menu)", KEY_GRAB_KEYS, false) {
+            updateKeyboardMouse()
+        })
+        grabStatus = TextView(this).apply {
+            setTextColor(0xFF999999.toInt())
+            setPadding(48, 0, 0, 8)
+            visibility = View.GONE
+        }
+        settings.addView(grabStatus)
         settings.addView(button("Calibrate touch and pen…").apply {
             textSize = 16f
             setOnClickListener { openCalibration() }
@@ -515,6 +577,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         handler.removeCallbacks(graceExpired)
         // Input reaches the computer only while drawing; opening the menu lifts what's down.
         input.forwarding = state == Ui.CONNECTED && calibration == null
+        updateKeyboardMouse()
         // Idle screens show no picture: an ended or lost session's last frame would look
         // live. Reconnecting and the menu keep it, dimmed. (Hiding the surface releases
         // the swapchain; it comes back when the next session shows a picture.)
@@ -648,6 +711,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         contentResolver.unregisterContentObserver(refreshSettingObserver)
+        (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(inputDeviceListener)
         rawTouch.destroy()
         connections.shutdown()
         bridge.destroy()
@@ -682,6 +746,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideSystemBars()
+        // Losing focus (a notification shade, another app) lets go of everything held.
+        updateKeyboardMouse()
     }
 
     private fun sendDeviceEvent(kind: Int) {
@@ -849,6 +915,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_HOST = "host_id"
         private const val KEY_PALM = "palm_size_check"
         private const val KEY_RAW_TOUCH = "raw_touch"
+        private const val KEY_GRAB_KEYS = "grab_keyboard_mouse"
         private const val KEY_CORRECT = "apply_calibration"
         private const val KEY_LOW_LATENCY = "low_latency"
         private const val KEY_QUALITY = "prefer_quality"

@@ -16,7 +16,7 @@ import kotlin.math.sin
 import kotlin.math.tan
 
 /**
- * Turns Android MotionEvents into PEN / TOUCH / KEY messages (PROTOCOL.md §7).
+ * Turns Android MotionEvents into PEN / TOUCH / KEY / MOUSE messages (PROTOCOL.md §7).
  *
  * - Every historical (batched) sample is sent as its own message with its own timestamp.
  * - Pen and fingers are separate message types. Fingers go out as raw multitouch and the
@@ -38,6 +38,8 @@ class InputCapture(private val bridge: NativeBridge) {
     /** Pixels per millimetre on the panel, for the palm size check. */
     @Volatile var pxPerMm = 0f
     val palm = PalmClassifier()
+    /** An external keyboard and mouse (Bluetooth or USB), passed through as their own devices. */
+    val keyboardMouse = KeyboardMouse { type, b, len -> bridge.send(type, b, len) }
     /** Four fingers held still for 1.2 s: opens the session menu (hard to hit while drawing). */
     var onFourFingerHold: (() -> Unit)? = null
     /**
@@ -141,6 +143,9 @@ class InputCapture(private val bridge: NativeBridge) {
 
     fun onMotionEvent(ev: MotionEvent): Boolean {
         if (!forwarding) return true  // swallowed: the menu or an idle screen is up
+        if (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
+            return keyboardMouse.onMouseEvent(ev, captured = false)
+        }
         var penIndex = -1
         var hasFinger = false
         for (i in 0 until ev.pointerCount) {
@@ -267,18 +272,20 @@ class InputCapture(private val bridge: NativeBridge) {
                 lastPen[0], lastPen[1], 0f, lastPen[2], lastPen[3], lastPen[4])
             return true
         }
-        // Hardware keyboard: Android passes the Linux evdev code through as the scan code.
-        if (ev.source and InputDevice.SOURCE_KEYBOARD != 0 && ev.scanCode > 0 && ev.repeatCount == 0 &&
-            (ev.action == KeyEvent.ACTION_DOWN || ev.action == KeyEvent.ACTION_UP)
-        ) {
-            buf.clear()
-            buf.putLong(ev.eventTime * 1000)
-            buf.putInt(ev.scanCode)
-            buf.put(if (ev.action == KeyEvent.ACTION_DOWN) 1 else 0)
-            bridge.send(Proto.MSG_KEY, buf, buf.position())
-            return true
-        }
-        return false
+        // A Bluetooth or USB keyboard: to the computer while forwarding, else to the menu.
+        if (!forwarding) return false
+        return keyboardMouse.onKeyEvent(ev)
+    }
+
+    /** Pointer capture is on: a relative mouse or a touchpad (see [KeyboardMouse]). */
+    fun onCapturedPointerEvent(ev: MotionEvent): Boolean {
+        // Pen and fingers are never captured, but if a device reports them here, keep them.
+        if (ev.pointerCount > 0 && ev.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE &&
+            ev.source and InputDevice.SOURCE_TOUCHPAD != InputDevice.SOURCE_TOUCHPAD &&
+            ev.source and InputDevice.SOURCE_MOUSE_RELATIVE != InputDevice.SOURCE_MOUSE_RELATIVE
+        ) return onMotionEvent(ev)
+        if (!forwarding) return true
+        return keyboardMouse.onMouseEvent(ev, captured = true)
     }
 
     // ---------------- touch ----------------
@@ -454,6 +461,7 @@ class InputCapture(private val bridge: NativeBridge) {
 
     /** Lifts everything the computer has down (fingers cancelled, pen out of range). */
     fun releaseAll() {
+        keyboardMouse.releaseAll()
         cancelFingers(nowUs())
         resetTouchState()
         handler.removeCallbacks(penOutOfRange)

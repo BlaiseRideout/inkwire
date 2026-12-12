@@ -46,6 +46,7 @@ enum inkw_msg_type {
     INKW_PEN = 0x0021,
     INKW_KEY = 0x0022,
     INKW_DEVICE_EVENT = 0x0023,
+    INKW_MOUSE = 0x0024,
     INKW_AUX_OFFER = 0x0030,
     INKW_AUX_HELLO = 0x0031,
     INKW_REFINE = 0x0032,
@@ -71,6 +72,7 @@ enum inkw_input_caps {
     INKW_INPUT_PEN_ERASER = 1u << 5,
     INKW_INPUT_PEN_BUTTONS = 1u << 6,
     INKW_INPUT_KEYBOARD = 1u << 7,
+    INKW_INPUT_MOUSE = 1u << 8,
 };
 
 enum inkw_tile_encoding { INKW_ENC_RAW = 0, INKW_ENC_LZ4 = 1, INKW_ENC_ZSTD = 2 };
@@ -312,6 +314,26 @@ struct inkw_key {
     uint64_t time_us;
     uint32_t code;
     uint8_t pressed;
+};
+
+enum inkw_mouse_buttons {
+    INKW_MOUSE_LEFT = 1u << 0,
+    INKW_MOUSE_RIGHT = 1u << 1,
+    INKW_MOUSE_MIDDLE = 1u << 2,
+    INKW_MOUSE_BACK = 1u << 3,
+    INKW_MOUSE_FORWARD = 1u << 4,
+};
+
+/* Relative motion in mouse counts; wheels in notches (fractions allowed),
+ * positive = up / right. */
+struct inkw_mouse {
+    uint64_t time_us;
+    uint8_t buttons;
+    uint8_t reserved[3];
+    float dx;
+    float dy;
+    float wheel_v;
+    float wheel_h;
 };
 
 struct inkw_device_event_msg {

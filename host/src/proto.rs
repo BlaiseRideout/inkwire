@@ -34,6 +34,7 @@ pub mod msg {
     pub const PEN: u16 = 0x0021;
     pub const KEY: u16 = 0x0022;
     pub const DEVICE_EVENT: u16 = 0x0023;
+    pub const MOUSE: u16 = 0x0024;
     pub const AUX_OFFER: u16 = 0x0030;
     pub const AUX_HELLO: u16 = 0x0031;
     pub const REFINE: u16 = 0x0032;
@@ -42,11 +43,11 @@ pub mod msg {
     pub const STRIPE_LATE: u16 = 0x0035;
 }
 
-/// Input messages (`TOUCH`, `PEN`, `KEY`) carry a sequence number in the
+/// Input messages (`TOUCH`, `PEN`, `KEY`, `MOUSE`) carry a sequence number in the
 /// header's `flags`, so the same message arriving over both links is
 /// injected once (PROTOCOL.md §7, §8).
 pub fn is_input(ty: u16) -> bool {
-    matches!(ty, msg::TOUCH | msg::PEN | msg::KEY)
+    matches!(ty, msg::TOUCH | msg::PEN | msg::KEY | msg::MOUSE)
 }
 
 /// `a` comes after `b` in a wrapping u16 sequence.
@@ -78,6 +79,7 @@ pub mod input_caps {
     pub const PEN_ERASER: u32 = 1 << 5;
     pub const PEN_BUTTONS: u32 = 1 << 6;
     pub const KEYBOARD: u32 = 1 << 7;
+    pub const MOUSE: u32 = 1 << 8;
 }
 
 pub mod pen {
@@ -719,6 +721,57 @@ impl Key {
     }
 }
 
+pub mod mouse {
+    pub const LEFT: u8 = 1 << 0;
+    pub const RIGHT: u8 = 1 << 1;
+    pub const MIDDLE: u8 = 1 << 2;
+    pub const BACK: u8 = 1 << 3;
+    pub const FORWARD: u8 = 1 << 4;
+}
+
+/// `MOUSE` (§7.5): an external mouse on the tablet, relative.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Mouse {
+    pub time_us: u64,
+    pub buttons: u8,
+    /// Mouse counts.
+    pub dx: f32,
+    pub dy: f32,
+    /// Wheel notches, fractions allowed; positive = up / right.
+    pub wheel_v: f32,
+    pub wheel_h: f32,
+}
+
+impl Mouse {
+    pub fn decode(p: &[u8]) -> Result<Self> {
+        let mut c = Cur::new(p);
+        let time_us = c.u64()?;
+        let buttons = c.u8()?;
+        c.u8()?;
+        c.u16()?;
+        Ok(Mouse {
+            time_us,
+            buttons,
+            dx: c.f32()?,
+            dy: c.f32()?,
+            wheel_v: c.f32()?,
+            wheel_h: c.f32()?,
+        })
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = Buf::default();
+        b.u64(self.time_us)
+            .u8(self.buttons)
+            .u8(0)
+            .u16(0)
+            .f32(self.dx)
+            .f32(self.dy)
+            .f32(self.wheel_v)
+            .f32(self.wheel_h);
+        b.0
+    }
+}
+
 /// TILE / REFINE rectangle header (16 bytes), followed by data.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TileHeader {
@@ -814,6 +867,16 @@ mod tests {
         assert_eq!(FrameAck::decode(&a.encode()[..32]).unwrap().aux_done_us, 0);
         assert_eq!(Pen::default().encode().len(), 40);
         assert_eq!(Key::default().encode().len(), 13);
+        let m = Mouse {
+            time_us: 5,
+            buttons: mouse::LEFT | mouse::BACK,
+            dx: -1.5,
+            dy: 2.0,
+            wheel_v: 1.0,
+            wheel_h: -0.25,
+        };
+        assert_eq!(m.encode().len(), 28);
+        assert_eq!(Mouse::decode(&m.encode()).unwrap(), m);
         assert_eq!(HostStats::default().encode().len(), HostStats::LEN);
         assert_eq!(DeviceStats::default().encode().len(), 44);
         let h = HostStats {

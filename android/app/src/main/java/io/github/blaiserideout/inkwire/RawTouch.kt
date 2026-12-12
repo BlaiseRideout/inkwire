@@ -32,6 +32,11 @@ class RawTouch(
     private var onPenDevice: ((EvdevInfo.PenAxes) -> Unit)? = null
     private var onPen: ((timeUs: Long, sample: IntArray) -> Unit)? = null
     private var onPenState: ((String) -> Unit)? = null
+    /** Keyboard and mouse grab: see [setGrab]. */
+    private var grabWanted = false
+    private var onGrabDevice: ((id: Int, name: String, attached: Boolean) -> Unit)? = null
+    private var onGrabEvents: ((id: Int, timeUs: Long, events: IntArray) -> Unit)? = null
+    private var onGrabState: ((String) -> Unit)? = null
     private var service: IRawTouchService? = null
     private var bound = false
 
@@ -66,6 +71,13 @@ class RawTouch(
                 if (penWanted) onPenState?.invoke(message)
             }
         }
+        override fun onGrabDevice(id: Int, name: String, attached: Boolean) {
+            Log.i(TAG, "keyboard/mouse ${if (attached) "grabbed" else "let go"}: $name")
+            main.post { if (grabWanted || !attached) this@RawTouch.onGrabDevice?.invoke(id, name, attached) }
+        }
+        override fun onEvdev(id: Int, timeUs: Long, events: IntArray) {
+            main.post { if (grabWanted) onGrabEvents?.invoke(id, timeUs, events) }
+        }
     }
 
     private val connection = object : ServiceConnection {
@@ -74,6 +86,7 @@ class RawTouch(
             val s = IRawTouchService.Stub.asInterface(binder)
             service = s
             if (penWanted) startPenOn(s)
+            if (grabWanted) startGrabOn(s)
             if (!wanted) return
             val err = try { s.start(listener) } catch (e: Exception) { e.message ?: "service failed" }
             if (err.isEmpty()) onState(true, "Reading the touchscreen directly") else onState(false, err)
@@ -82,22 +95,52 @@ class RawTouch(
             service = null
             if (wanted) onState(false, "Shizuku service stopped")
             if (penWanted) onPenState?.invoke("Shizuku service stopped")
+            if (grabWanted) onGrabState?.invoke("Shizuku service stopped")
         }
     }
 
     private val permissionResult = Shizuku.OnRequestPermissionResultListener { code, result ->
-        if (code == PERMISSION_REQUEST && (wanted || penWanted)) {
+        if (code == PERMISSION_REQUEST && (wanted || penWanted || grabWanted)) {
             if (result == PackageManager.PERMISSION_GRANTED) bind()
             else report(false, "Shizuku permission denied")
         }
     }
     private val binderReceived = Shizuku.OnBinderReceivedListener {
-        main.post { if ((wanted || penWanted) && !bound) start() }
+        main.post { if ((wanted || penWanted || grabWanted) && !bound) start() }
     }
 
     private fun report(running: Boolean, message: String) {
         if (wanted) onState(running, message)
         if (penWanted) onPenState?.invoke(message)
+        if (grabWanted) onGrabState?.invoke(message)
+    }
+
+    private fun startGrabOn(s: IRawTouchService) {
+        val err = try { s.startGrab(listener) } catch (e: Exception) { e.message ?: "service failed" }
+        onGrabState?.invoke(err)
+    }
+
+    /**
+     * Grabs every Bluetooth or USB keyboard and mouse (now and as they connect) so their
+     * events reach only Inkwire, or lets them go with on = false. Independent of
+     * [setEnabled]. [onStateMsg] gets "" once running, else what's wrong. Main thread.
+     */
+    fun setGrab(
+        on: Boolean,
+        onDevice: ((id: Int, name: String, attached: Boolean) -> Unit)? = null,
+        onEvents: ((id: Int, timeUs: Long, events: IntArray) -> Unit)? = null,
+        onStateMsg: ((String) -> Unit)? = null,
+    ) {
+        if (on) { onGrabDevice = onDevice; onGrabEvents = onEvents; onGrabState = onStateMsg }
+        if (on == grabWanted) return
+        grabWanted = on
+        if (on) {
+            val s = service
+            if (s != null) startGrabOn(s) else start()
+        } else {
+            try { service?.stopGrab() } catch (_: Exception) {}
+            if (!wanted && !penWanted) stop()
+        }
     }
 
     private fun startPenOn(s: IRawTouchService) {
@@ -123,7 +166,7 @@ class RawTouch(
             if (s != null) startPenOn(s) else start()
         } else {
             try { service?.stopPen() } catch (_: Exception) {}
-            if (!wanted) stop()
+            if (!wanted && !grabWanted) stop()
         }
     }
 
@@ -140,7 +183,7 @@ class RawTouch(
         if (on == wanted) return
         wanted = on
         if (on) start()
-        else if (penWanted) {
+        else if (penWanted || grabWanted) {
             try { service?.stop() } catch (_: Exception) {}
             onState(false, "")
         } else stop()
@@ -150,7 +193,7 @@ class RawTouch(
 
     private fun start() {
         if (!Shizuku.pingBinder()) {
-            report(false, "Shizuku isn't running: install and start it to read the touchscreen directly")
+            report(false, "Shizuku isn't running: install and start it first")
             return
         }
         if (Shizuku.isPreV11()) {
@@ -182,6 +225,7 @@ class RawTouch(
     private fun stop() {
         try { service?.stop() } catch (_: Exception) {}
         try { service?.stopPen() } catch (_: Exception) {}
+        try { service?.stopGrab() } catch (_: Exception) {}
         if (bound) {
             try { Shizuku.unbindUserService(args, connection, true) } catch (_: Exception) {}
             bound = false
@@ -193,6 +237,7 @@ class RawTouch(
     fun destroy() {
         wanted = false
         penWanted = false
+        grabWanted = false
         stop()
         Shizuku.removeRequestPermissionResultListener(permissionResult)
         Shizuku.removeBinderReceivedListener(binderReceived)
@@ -201,6 +246,6 @@ class RawTouch(
     companion object {
         private const val TAG = "inkwire"
         private const val PERMISSION_REQUEST = 4711
-        private const val SERVICE_VERSION = 2
+        private const val SERVICE_VERSION = 3
     }
 }

@@ -97,8 +97,9 @@ object DeviceProbe {
                 // EMR pens report hover; the distance axis is optional.
                 caps = caps or Proto.INPUT_PEN_HOVER
             }
-            if (dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC) caps = caps or Proto.INPUT_KEYBOARD
         }
+        // A Bluetooth or USB keyboard and mouse can connect at any time during a session.
+        caps = caps or Proto.INPUT_KEYBOARD or Proto.INPUT_MOUSE
         val pm = activity.packageManager
         val maxTouch = when {
             pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN_MULTITOUCH_JAZZHAND) -> 10

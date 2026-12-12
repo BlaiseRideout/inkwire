@@ -7,7 +7,7 @@ use crate::compositor::{self, OutputSpec, VirtualOutput};
 use crate::encoder::{Encoder, Update};
 use crate::input::{self, Geometry, Injector};
 use crate::proto::{
-    self, Buf, Configure, FrameAck, HelloDevice, Key, Pen, TileHeader, Touch, codec, msg,
+    self, Buf, Configure, FrameAck, HelloDevice, Key, Mouse, Pen, TileHeader, Touch, codec, msg,
 };
 use crate::pyrowave;
 use crate::transport::Link;
@@ -1953,7 +1953,9 @@ fn reader_loop(
                     *shared.display_modes.lock().unwrap() = Some(modes);
                 }
             }
-            msg::PEN | msg::TOUCH | msg::KEY => sink.handle(shared, m.ty, m.flags, &m.payload)?,
+            msg::PEN | msg::TOUCH | msg::KEY | msg::MOUSE => {
+                sink.handle(shared, m.ty, m.flags, &m.payload)?
+            }
             msg::PONG => {
                 let mut c = proto::Cur::new(&m.payload);
                 let seq = c.u32()?;
@@ -2353,6 +2355,14 @@ impl InputSink {
                     && let Err(e) = i.key(k.code, k.pressed)
                 {
                     warn!("key inject: {e:#}");
+                }
+            }
+            msg::MOUSE => {
+                let m = Mouse::decode(payload)?;
+                if let Some(i) = self.inj.lock().unwrap().as_mut()
+                    && let Err(e) = i.mouse(&m)
+                {
+                    warn!("mouse inject: {e:#}");
                 }
             }
             _ => {}

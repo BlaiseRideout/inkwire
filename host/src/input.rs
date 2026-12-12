@@ -1,14 +1,19 @@
 //! Input injection: a virtual pen tablet and a virtual multitouch screen via
 //! uinput (evdev crate). libinput picks them up like real tablets, and Sway
 //! maps them to the tablet's output with `map_to_output`.
+//!
+//! A keyboard and mouse connected to the tablet (Bluetooth or USB) get their
+//! own devices, "Inkwire Keyboard" and "Inkwire Mouse": a plain keyboard and a
+//! relative mouse, not mapped to any output, so the mouse moves the cursor
+//! across the whole desktop like any other mouse.
 
-use crate::proto::{self, Pen, Touch};
+use crate::proto::{self, Mouse, Pen, Touch};
 use anyhow::{Context, Result};
 use evdev::{
     AbsInfo, AbsoluteAxisCode as Abs, AttributeSet, BusType, EventType, InputEvent, InputId,
     KeyCode, PropType, RelativeAxisCode as Rel, UinputAbsSetup, uinput::VirtualDevice,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub const VENDOR: u16 = 0x1209; // pid.codes open-source vendor id
 pub const PRODUCT_PEN: u16 = 0x494b;
@@ -19,6 +24,24 @@ pub const TOUCH_NAME: &str = "Inkwire Touch";
 pub const KEYS_NAME: &str = "Inkwire Keys";
 pub const PRODUCT_POINTER: u16 = 0x494e;
 pub const POINTER_NAME: &str = "Inkwire Pointer";
+pub const PRODUCT_KEYBOARD: u16 = 0x494f;
+pub const KEYBOARD_NAME: &str = "Inkwire Keyboard";
+pub const PRODUCT_MOUSE: u16 = 0x4950;
+pub const MOUSE_NAME: &str = "Inkwire Mouse";
+
+/// Key codes the keyboard device can send: the `KEY_*` range below the
+/// buttons, and the extended keys after them (`KEY_OK` .. `KEY_KBD_LCD_MENU5`).
+fn keyboard_code(code: u32) -> bool {
+    (1..=0xff).contains(&code) || (0x160..=0x2bf).contains(&code)
+}
+
+const MOUSE_BUTTONS: [(u8, KeyCode); 5] = [
+    (proto::mouse::LEFT, KeyCode::BTN_LEFT),
+    (proto::mouse::RIGHT, KeyCode::BTN_RIGHT),
+    (proto::mouse::MIDDLE, KeyCode::BTN_MIDDLE),
+    (proto::mouse::BACK, KeyCode::BTN_SIDE),
+    (proto::mouse::FORWARD, KeyCode::BTN_EXTRA),
+];
 
 /// How a one-finger drag pans the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +84,17 @@ impl Geometry {
     }
 }
 
+/// Whole units of `v` plus what was left over last time; keeps the new remainder.
+fn split(v: f32, rem: &mut f32) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let total = v + *rem;
+    let whole = total.trunc();
+    *rem = total - whole;
+    whole as i32
+}
+
 fn abs(code: Abs, min: i32, max: i32, res: i32) -> UinputAbsSetup {
     UinputAbsSetup::new(code, AbsInfo::new(0, min, max, 0, 0, res))
 }
@@ -80,6 +114,16 @@ pub struct Injector {
     touch: VirtualDevice,
     keys: VirtualDevice,
     pointer: VirtualDevice,
+    keyboard: VirtualDevice,
+    mouse: VirtualDevice,
+    /// Keys held on [Self::keyboard], released if the session ends first.
+    held_keys: BTreeSet<u16>,
+    mouse_buttons: u8,
+    /// Sub-count motion and sub-notch (1/120) wheel left over, so slow
+    /// fractional motion still adds up.
+    mouse_rem: (f32, f32),
+    mouse_wheel_rem: (f32, f32),
+    mouse_wheel_notch_rem: (i32, i32),
     pub pan_mode: PanMode,
     panning: bool,
     wheel_rem: i32,
@@ -194,11 +238,55 @@ impl Injector {
             .with_absolute_axis(&abs(Abs::ABS_Y, 0, ymax, ry))?
             .build()?;
 
+        let mut kb_keys = AttributeSet::<KeyCode>::new();
+        for code in (1..=0x2bfu16).filter(|c| keyboard_code(*c as u32)) {
+            kb_keys.insert(KeyCode(code));
+        }
+        let keyboard = VirtualDevice::builder()?
+            .name(KEYBOARD_NAME)
+            .input_id(InputId::new(
+                BusType::BUS_VIRTUAL,
+                VENDOR,
+                PRODUCT_KEYBOARD,
+                1,
+            ))
+            .with_keys(&kb_keys)?
+            .build()?;
+
+        let mut mouse_keys = AttributeSet::<KeyCode>::new();
+        for (_, k) in MOUSE_BUTTONS {
+            mouse_keys.insert(k);
+        }
+        let mut mouse_rel = AttributeSet::<Rel>::new();
+        for r in [
+            Rel::REL_X,
+            Rel::REL_Y,
+            Rel::REL_WHEEL,
+            Rel::REL_HWHEEL,
+            Rel::REL_WHEEL_HI_RES,
+            Rel::REL_HWHEEL_HI_RES,
+        ] {
+            mouse_rel.insert(r);
+        }
+        let mouse = VirtualDevice::builder()?
+            .name(MOUSE_NAME)
+            .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_MOUSE, 1))
+            .with_keys(&mouse_keys)?
+            .with_relative_axes(&mouse_rel)?
+            .build()?;
+
         Ok(Injector {
             pen,
             touch,
             keys,
             pointer,
+            keyboard,
+            mouse,
+            held_keys: BTreeSet::new(),
+            mouse_buttons: 0,
+            mouse_rem: (0.0, 0.0),
+            mouse_wheel_rem: (0.0, 0.0),
+            mouse_wheel_notch_rem: (0, 0),
             pan_mode: PanMode::Middle,
             panning: false,
             wheel_rem: 0,
@@ -384,11 +472,96 @@ impl Injector {
         Ok(())
     }
 
+    /// A key on the tablet's external keyboard (`KEY`, §7.3).
     pub fn key(&mut self, code: u32, pressed: bool) -> Result<()> {
-        if (1..=248).contains(&code) {
-            self.keys.emit(&[ev_key(KeyCode(code as u16), pressed)])?;
+        if !keyboard_code(code) {
+            return Ok(());
+        }
+        let k = code as u16;
+        // A repeated press or a release of a key that isn't down changes nothing.
+        if pressed == self.held_keys.contains(&k) {
+            return Ok(());
+        }
+        self.keyboard.emit(&[ev_key(KeyCode(k), pressed)])?;
+        if pressed {
+            self.held_keys.insert(k);
+        } else {
+            self.held_keys.remove(&k);
         }
         Ok(())
+    }
+
+    /// The tablet's external mouse (`MOUSE`, §7.5): relative motion, buttons, wheels.
+    pub fn mouse(&mut self, m: &Mouse) -> Result<()> {
+        let mut evs = Vec::with_capacity(10);
+        let dx = split(m.dx, &mut self.mouse_rem.0);
+        let dy = split(m.dy, &mut self.mouse_rem.1);
+        if dx != 0 {
+            evs.push(ev(EventType::RELATIVE, Rel::REL_X.0, dx));
+        }
+        if dy != 0 {
+            evs.push(ev(EventType::RELATIVE, Rel::REL_Y.0, dy));
+        }
+        for (v, rem, notch_rem, hi, lo) in [
+            (
+                m.wheel_v,
+                &mut self.mouse_wheel_rem.0,
+                &mut self.mouse_wheel_notch_rem.0,
+                Rel::REL_WHEEL_HI_RES,
+                Rel::REL_WHEEL,
+            ),
+            (
+                m.wheel_h,
+                &mut self.mouse_wheel_rem.1,
+                &mut self.mouse_wheel_notch_rem.1,
+                Rel::REL_HWHEEL_HI_RES,
+                Rel::REL_HWHEEL,
+            ),
+        ] {
+            if !v.is_finite() || v == 0.0 {
+                continue;
+            }
+            let hi_res = split(v * 120.0, rem);
+            if hi_res == 0 {
+                continue;
+            }
+            evs.push(ev(EventType::RELATIVE, hi.0, hi_res));
+            // Whole notches too, for apps that ignore hi-res scrolling.
+            *notch_rem += hi_res;
+            let notches = *notch_rem / 120; // toward zero: a reversal doesn't skip a notch
+            *notch_rem -= notches * 120;
+            if notches != 0 {
+                evs.push(ev(EventType::RELATIVE, lo.0, notches));
+            }
+        }
+        for (bit, k) in MOUSE_BUTTONS {
+            if (m.buttons ^ self.mouse_buttons) & bit != 0 {
+                evs.push(ev_key(k, m.buttons & bit != 0));
+            }
+        }
+        self.mouse_buttons = m.buttons & MOUSE_BUTTONS.iter().fold(0, |a, (b, _)| a | b);
+        if !evs.is_empty() {
+            self.mouse.emit(&evs)?;
+        }
+        Ok(())
+    }
+
+    /// Release every key and mouse button the tablet's keyboard and mouse
+    /// have down, so nothing (a modifier above all) stays stuck on the desktop.
+    pub fn release_keyboard_mouse(&mut self) {
+        let keys: Vec<u16> = std::mem::take(&mut self.held_keys).into_iter().collect();
+        if !keys.is_empty() {
+            let evs: Vec<_> = keys
+                .iter()
+                .rev()
+                .map(|k| ev_key(KeyCode(*k), false))
+                .collect();
+            let _ = self.keyboard.emit(&evs);
+        }
+        let _ = self.mouse(&Mouse::default());
+        self.mouse_rem = (0.0, 0.0);
+        self.mouse_wheel_rem = (0.0, 0.0);
+        self.mouse_wheel_notch_rem = (0, 0);
     }
 }
 
@@ -433,6 +606,7 @@ impl Injector {
             let _ = self.touch(&t);
         }
         let _ = self.gesture(&crate::gestures::Action::PanEnd);
+        self.release_keyboard_mouse();
     }
 
     fn move_to(&mut self, x: f32, y: f32) -> Result<()> {
@@ -517,4 +691,29 @@ impl Injector {
 /// Sway input identifier ("vendor:product:name" with spaces as underscores).
 pub fn sway_identifier(product: u16, name: &str) -> String {
     format!("{}:{}:{}", VENDOR, product, name.replace(' ', "_"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_motion_adds_up() {
+        let mut rem = 0.0;
+        let total: i32 = (0..10).map(|_| split(0.25, &mut rem)).sum();
+        assert_eq!(total, 2);
+        assert!((rem - 0.5).abs() < 1e-6);
+        let mut rem = 0.0;
+        assert_eq!(split(-1.5, &mut rem), -1);
+        assert_eq!(split(-0.5, &mut rem), -1);
+        assert_eq!(split(f32::NAN, &mut rem), 0);
+    }
+
+    #[test]
+    fn keyboard_codes_skip_buttons() {
+        assert!(keyboard_code(KeyCode::KEY_LEFTMETA.code() as u32));
+        assert!(keyboard_code(KeyCode::KEY_F24.code() as u32));
+        assert!(!keyboard_code(KeyCode::BTN_LEFT.code() as u32));
+        assert!(!keyboard_code(0));
+    }
 }
