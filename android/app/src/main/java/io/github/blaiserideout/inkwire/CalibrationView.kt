@@ -466,10 +466,22 @@ class CalibrationView(
         if (phase == Phase.SWEEP) { finishSweepContact(samples); return }
         if (phase != Phase.GRID || step >= order.size) return
         val settle = if (tool == Calibration.PEN) 120_000L else 100_000L
-        val t0 = samples.first().tUs + settle
         val t1 = samples.last().tUs - 40_000
+        // Use where the contact came to rest before lifting, not where it landed: you may
+        // slide the nib onto the cross first. Walk back from the lift while the position stays
+        // within a small radius of the final one (at most 300 ms).
+        val still = if (tool == Calibration.PEN) 0.25 else 0.8  // mm
+        val end = samples.lastOrNull { it.tUs <= t1 }
+        var t0 = samples.first().tUs + settle
+        if (end != null) {
+            val rest = samples.filter { it.tUs in (t1 - 300_000)..t1 }.reversed()
+            val moved = rest.firstOrNull {
+                hypot((it.x - end.x) / geo.pxPerMmX, (it.y - end.y) / geo.pxPerMmY) > still
+            }
+            t0 = maxOf(t0, moved?.tUs?.plus(1) ?: (t1 - 300_000))
+        }
         val win = samples.filter { it.tUs in t0..t1 }
-        if (t1 - t0 < 80_000 || win.size < 3) {
+        if (t1 - t0 < 60_000 || win.size < 3) {
             hint = "Hold still a moment longer"
             flash = -1
             invalidate()
