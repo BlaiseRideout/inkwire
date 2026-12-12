@@ -9,6 +9,12 @@ oneway interface IRawTouchListener {
     // that lifted in this report.
     void onFrame(int index, long timeUs, in int[] contacts);
 
+    // The pen digitizer (startPen): its ranges (see EvdevInfo.PenAxes.pack).
+    void onPenDevice(String name, in int[] axes);
+
+    // One SYN_REPORT of the pen digitizer: RawPenFrame.INTS ints.
+    void onPen(long timeUs, in int[] sample);
+
     // Reading failed or the device went away.
     void onError(String message);
 }

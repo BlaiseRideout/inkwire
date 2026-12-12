@@ -61,6 +61,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var rawTouch: RawTouch
     private lateinit var rawStatus: TextView
     private val rawAxes = HashMap<Int, EvdevInfo.TouchAxes>()
+    private var rawPenAxes: EvdevInfo.PenAxes? = null
+    private var rawPenStatus = "starting…"
+    private var calibration: CalibrationView? = null
+    private lateinit var correctToggle: CheckBox
+    private lateinit var root: FrameLayout
     private var applyingHostPreset = false
     private lateinit var bridge: NativeBridge
     private lateinit var input: InputCapture
@@ -101,7 +106,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         surfaceView = InkSurfaceView(this).also { it.input = input }
         surfaceView.holder.addCallback(this)
-        val root = FrameLayout(this)
+        root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
         root.addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
         // Only a touch that starts on it counts: the fingers of the hold that opened the
@@ -135,15 +140,63 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         listen()
         showHosts(discovery.current, pickedHost())
         rawTouch.setEnabled(prefs.getBoolean(KEY_RAW_TOUCH, false))
+        loadCorrections()
     }
 
     // ---------------- raw touch (Shizuku) ----------------
 
     private fun onRawState(running: Boolean, message: String) {
-        input.rawMode = running
-        input.palm.enabled = prefs.getBoolean(KEY_PALM, true) || running
+        // Calibration may run the raw stream without raw touch mode being on.
+        val mode = running && prefs.getBoolean(KEY_RAW_TOUCH, false)
+        input.rawMode = mode
+        input.palm.enabled = prefs.getBoolean(KEY_PALM, true) || mode
         rawStatus.text = message
-        rawStatus.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
+        rawStatus.visibility = if (message.isEmpty() || !prefs.getBoolean(KEY_RAW_TOUCH, false)) View.GONE else View.VISIBLE
+        calibration?.refreshRawLine()
+    }
+
+    /**
+     * A position in the input device's own axes (0..1 across its range, panel's natural
+     * orientation) to view pixels. Also turns a direction vector (vx, vy) the same way.
+     */
+    private fun naturalToView(u: Float, v: Float): FloatArray {
+        val d = currentDisplay()
+        val size = android.graphics.Point()
+        @Suppress("DEPRECATION") d.getRealSize(size)
+        val rot = d.rotation
+        val natW = if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) size.y else size.x
+        val natH = if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) size.x else size.y
+        val nx = u * natW; val ny = v * natH
+        val (x, y) = when (rot) {
+            Surface.ROTATION_90 -> ny to natW - nx
+            Surface.ROTATION_180 -> natW - nx to natH - ny
+            Surface.ROTATION_270 -> natH - ny to nx
+            else -> nx to ny
+        }
+        val loc = IntArray(2)
+        surfaceView.getLocationOnScreen(loc)
+        return floatArrayOf(x - loc[0], y - loc[1])
+    }
+
+    private fun rotateVector(vx: Double, vy: Double): Pair<Double, Double> = when (currentDisplay().rotation) {
+        Surface.ROTATION_90 -> vy to -vx
+        Surface.ROTATION_180 -> -vx to -vy
+        Surface.ROTATION_270 -> -vy to vx
+        else -> vx to vy
+    }
+
+    /** A raw pen digitizer sample (calibration only). */
+    private fun onRawPen(timeUs: Long, v: IntArray) {
+        val a = rawPenAxes ?: return
+        val cal = calibration ?: return
+        val u = (v[RawPenFrame.X] - a.x.min).toFloat() / (a.x.max - a.x.min).coerceAtLeast(1)
+        val w = (v[RawPenFrame.Y] - a.y.min).toFloat() / (a.y.max - a.y.min).coerceAtLeast(1)
+        val p = naturalToView(u, w)
+        val (fx, fy) = if (a.hasTilt) Calibration.rawTiltFeature(
+            a.tiltRad(a.tiltX, v[RawPenFrame.TILT_X]), a.tiltRad(a.tiltY, v[RawPenFrame.TILT_Y]),
+        ) else 0.0 to 0.0
+        val (sx, sy) = rotateVector(fx, fy)
+        cal.onRawPen(timeUs, p[0].toDouble(), p[1].toDouble(), sx, sy, v[RawPenFrame.TOUCHING] != 0)
     }
 
     /** Touchscreen contacts in device units -> view pixels, then to [InputCapture]. */
@@ -155,28 +208,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val rot = d.rotation
         // The touchscreen reports in the panel's natural orientation.
         val natW = if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) size.y else size.x
-        val natH = if (rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270) size.x else size.y
         val sx = natW.toFloat() / (a.x.max - a.x.min).coerceAtLeast(1)
-        val sy = natH.toFloat() / (a.y.max - a.y.min).coerceAtLeast(1)
-        val loc = IntArray(2)
-        surfaceView.getLocationOnScreen(loc)
         val k = RawTouchFrame.INTS_PER_CONTACT
         val out = ArrayList<InputCapture.RawContact>(c.size / k)
         var i = 0
         while (i + k <= c.size) {
-            val nx = (c[i + RawTouchFrame.X] - a.x.min) * sx
-            val ny = (c[i + RawTouchFrame.Y] - a.y.min) * sy
-            val (x, y) = when (rot) {
-                Surface.ROTATION_90 -> ny to natW - nx
-                Surface.ROTATION_180 -> natW - nx to natH - ny
-                Surface.ROTATION_270 -> natH - ny to nx
-                else -> nx to ny
-            }
+            val p = naturalToView(
+                (c[i + RawTouchFrame.X] - a.x.min).toFloat() / (a.x.max - a.x.min).coerceAtLeast(1),
+                (c[i + RawTouchFrame.Y] - a.y.min).toFloat() / (a.y.max - a.y.min).coerceAtLeast(1),
+            )
             val pr = a.pressure.max - a.pressure.min
             out += InputCapture.RawContact(
                 id = (index shl 12) or (c[i + RawTouchFrame.ID] and 0xfff),
                 down = c[i + RawTouchFrame.DOWN] != 0,
-                x = x - loc[0], y = y - loc[1],
+                x = p[0], y = p[1],
                 pressure = if (pr > 0) (c[i + RawTouchFrame.PRESSURE] - a.pressure.min).toFloat() / pr else 1f,
                 // Touch size is in the same units as position (Linux multitouch protocol).
                 majorPx = c[i + RawTouchFrame.MAJOR] * sx,
@@ -185,7 +230,139 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             )
             i += k
         }
+        calibration?.onRawTouch(timeUs, out)
         input.onRawContacts(timeUs, out)
+    }
+
+    // ---------------- calibration ----------------
+
+    private fun calibrationDir() = java.io.File(filesDir, "calibration").apply { mkdirs() }
+
+    /** Loads the saved correction maps into [input] (or clears them when turned off). */
+    private fun loadCorrections() {
+        val on = prefs.getBoolean(KEY_CORRECT, true)
+        fun load(kind: String): Calibration.DisplacementMap? {
+            if (!on) return null
+            val f = java.io.File(calibrationDir(), "$kind.map")
+            return if (f.exists()) Calibration.DisplacementMap.parse(f.readText()) else null
+        }
+        input.penCorrection = load("pen-android")
+        input.touchCorrection = load("finger-android")
+        input.rawTouchCorrection = load("finger-raw")
+        input.displayRotation = currentDisplay().rotation
+        val have = listOfNotNull(
+            "pen".takeIf { java.io.File(calibrationDir(), "pen-android.map").exists() },
+            "touch".takeIf { java.io.File(calibrationDir(), "finger-android.map").exists() },
+            "raw touch".takeIf { java.io.File(calibrationDir(), "finger-raw.map").exists() },
+        )
+        if (::correctToggle.isInitialized) {
+            correctToggle.text = "Correct positions with the saved calibration (" +
+                (if (have.isEmpty()) "none saved yet" else have.joinToString(", ")) + ")"
+        }
+    }
+
+    private fun openCalibration() {
+        if (calibration != null) return
+        val view = CalibrationView(this, calibrationHost)
+        calibration = view
+        input.forwarding = false
+        root.addView(view, FrameLayout.LayoutParams(-1, -1))
+        view.showIntro()
+    }
+
+    private fun closeCalibration() {
+        val view = calibration ?: return
+        calibrationHost.setRawStreams(false)
+        root.removeView(view)
+        calibration = null
+        setUi(ui)
+    }
+
+    private val calibrationHost = object : CalibrationView.Host {
+        override fun geometry(): Calibration.Geometry {
+            val v = calibration
+            val dm = resources.displayMetrics
+            return Calibration.Geometry(
+                v?.width ?: surfaceView.width, v?.height ?: surfaceView.height,
+                dm.xdpi / 25.4, dm.ydpi / 25.4, currentDisplay().rotation,
+            )
+        }
+
+        override fun setRawStreams(on: Boolean) {
+            if (on) {
+                rawPenStatus = "starting…"
+                rawTouch.setEnabled(true)
+                rawTouch.setPenListener({ rawPenAxes = it }, ::onRawPen, { msg ->
+                    rawPenStatus = msg
+                    calibration?.refreshRawLine()
+                })
+            } else {
+                rawTouch.setPenListener(null, null, null)
+                rawTouch.setEnabled(prefs.getBoolean(KEY_RAW_TOUCH, false))
+            }
+        }
+
+        override fun rawStatus(): String {
+            val msg = rawStatus.text.toString()
+            val touch = when {
+                rawTouch.running && (msg.isEmpty() || msg.startsWith("Reading")) -> ""
+                msg.isEmpty() -> "starting…"
+                else -> msg
+            }
+            return listOfNotNull(
+                touch.ifEmpty { null }?.let { "touchscreen: $it" },
+                rawPenStatus.ifEmpty { null }?.let { "pen: $it" },
+            ).joinToString("; ")
+        }
+
+        override fun deviceReport(): List<String> {
+            val lines = ArrayList<String>()
+            lines += "Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}"
+            rawPenAxes?.let { lines += "Pen node ranges: $it" }
+            for ((i, a) in rawAxes) lines += "Touch node $i ranges: $a"
+            val dump = rawTouch.dumpInput()
+            if (dump == null) {
+                lines += "(Android's input mapping not read: needs Shizuku.)"
+            } else {
+                java.io.File(calibrationDir(), "dumpsys-input.txt").writeText(dump)
+                lines += "Android's input mapping (from dumpsys input):"
+                val keep = Regex("(?i)^\\s*(Device \\d+:|.*(Calibration|XScale|YScale|XPrecision|YPrecision|" +
+                    "ConfigurationFile|touch\\.|RawPointerAxes|SurfaceOrientation|Orientation:|TiltX|TiltY))")
+                dump.lineSequence().filter { keep.containsMatchIn(it) }.take(120).forEach { lines += "  " + it.trim() }
+            }
+            return lines
+        }
+
+        override fun saveFiles(tool: Int, report: String, samples: String): String {
+            val dir = getExternalFilesDir("calibration") ?: calibrationDir()
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+            val name = if (tool == Calibration.PEN) "pen" else "finger"
+            java.io.File(dir, "$stamp-$name-report.txt").writeText(report)
+            java.io.File(dir, "$stamp-$name-samples.csv").writeText(samples)
+            java.io.File(calibrationDir(), "dumpsys-input.txt").takeIf { it.exists() }
+                ?.copyTo(java.io.File(dir, "$stamp-dumpsys-input.txt"), overwrite = true)
+            return "${dir.absolutePath}/$stamp-$name-*"
+        }
+
+        override fun useMaps(maps: List<Calibration.DisplacementMap>) {
+            for (m in maps) {
+                // The raw pen stream isn't what Inkwire sends, so its map has no use.
+                if (m.kind == "pen-raw") continue
+                java.io.File(calibrationDir(), "${m.kind}.map").writeText(m.serialize())
+            }
+            if (!correctToggle.isChecked) correctToggle.isChecked = true else loadCorrections()
+        }
+
+        override fun shareReport(text: String) {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "Inkwire calibration report")
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            try { startActivity(Intent.createChooser(send, "Share report")) } catch (_: Exception) {}
+        }
+
+        override fun close() = closeCalibration()
     }
 
     // ---------------- overlay ----------------
@@ -245,6 +422,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             visibility = View.GONE
         }
         settings.addView(rawStatus)
+        settings.addView(button("Calibrate touch and pen…").apply {
+            textSize = 16f
+            setOnClickListener { openCalibration() }
+        })
+        correctToggle = toggle("Correct pen and touch positions with the saved calibration", KEY_CORRECT, true) {
+            loadCorrections()
+        }
+        settings.addView(correctToggle)
         settings.addView(toggle("Lowest latency presentation", KEY_LOW_LATENCY, true) { bridge.setLowLatency(it) })
         settings.addView(toggle("Show debug stats", KEY_STATS, false) { showStats(it) })
         overlay.addView(settings)
@@ -303,7 +488,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         ui = state
         handler.removeCallbacks(graceExpired)
         // Input reaches the computer only while drawing; opening the menu lifts what's down.
-        input.forwarding = state == Ui.CONNECTED
+        input.forwarding = state == Ui.CONNECTED && calibration == null
         // Idle screens show no picture: an ended or lost session's last frame would look
         // live. Reconnecting and the menu keep it, dimmed. (Hiding the surface releases
         // the swapchain; it comes back when the next session shows a picture.)
@@ -460,6 +645,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     @Deprecated("Back opens the session menu instead of leaving while connected")
     override fun onBackPressed() {
+        calibration?.let { if (it.back()) return }
         when (ui) {
             Ui.CONNECTED -> setUi(Ui.MENU)
             Ui.MENU -> setUi(Ui.CONNECTED)
@@ -505,6 +691,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         input.viewWidth = width
         input.viewHeight = height
+        input.displayRotation = currentDisplay().rotation
         applyFrameRate()
         bridge.setSurface(holder.surface)
     }
@@ -636,6 +823,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_HOST = "host_id"
         private const val KEY_PALM = "palm_size_check"
         private const val KEY_RAW_TOUCH = "raw_touch"
+        private const val KEY_CORRECT = "apply_calibration"
         private const val KEY_LOW_LATENCY = "low_latency"
         private const val KEY_QUALITY = "prefer_quality"
         private const val KEY_STATS = "show_stats"

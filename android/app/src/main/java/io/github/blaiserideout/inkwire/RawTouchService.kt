@@ -19,24 +19,136 @@ class RawTouchService : IRawTouchService.Stub() {
     private val readers = ArrayList<Thread>()
     private val streams = ArrayList<FileInputStream>()
     @Volatile private var running = false
+    private var penReader: Thread? = null
+    private var penStream: FileInputStream? = null
+    @Volatile private var penRunning = false
 
     override fun destroy() {
         stop()
+        stopPen()
         System.exit(0)
     }
 
-    @Synchronized
-    override fun start(listener: IRawTouchListener): String {
-        stop()
+    private fun devices(): Pair<List<EvdevInfo.Device>, String> {
         val text = try {
             val p = ProcessBuilder("getevent", "-p").redirectErrorStream(true).start()
             val out = p.inputStream.bufferedReader().readText()
             p.waitFor()
             out
         } catch (e: Exception) {
-            return "can't run getevent: ${e.message}"
+            return emptyList<EvdevInfo.Device>() to "can't run getevent: ${e.message}"
         }
-        val touch = EvdevInfo.parse(text).filter { it.isTouchscreen }
+        return EvdevInfo.parse(text) to ""
+    }
+
+    override fun dumpInput(): String = try {
+        val p = ProcessBuilder("dumpsys", "input").redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        p.waitFor()
+        out
+    } catch (e: Exception) {
+        "can't run dumpsys input: ${e.message}"
+    }
+
+    @Synchronized
+    override fun startPen(listener: IRawTouchListener): String {
+        stopPen()
+        val (all, err) = devices()
+        if (err.isNotEmpty()) return err
+        val dev = all.firstOrNull { it.isPen } ?: return "no pen digitizer found in /dev/input"
+        val input = try { FileInputStream(dev.path) } catch (e: Exception) { return "can't open ${dev.path}: ${e.message}" }
+        penStream = input
+        penRunning = true
+        Log.i(TAG, "reading pen ${dev.path} (${dev.name})")
+        listener.onPenDevice(dev.name, dev.penAxes().pack())
+        penReader = Thread({ penLoop(dev, input, listener) }, "inkwire-raw-pen").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+        return ""
+    }
+
+    @Synchronized
+    override fun stopPen() {
+        penRunning = false
+        try { penStream?.close() } catch (_: Exception) {}
+        penStream = null
+        penReader?.join(500)
+        penReader = null
+    }
+
+    private fun penLoop(dev: EvdevInfo.Device, input: FileInputStream, l: IRawTouchListener) {
+        val is64 = android.os.Process.is64Bit()
+        val size = if (is64) 24 else 16
+        val buf = ByteArray(size * 64)
+        val bb = ByteBuffer.wrap(buf).order(ByteOrder.nativeOrder())
+        val v = IntArray(RawPenFrame.INTS)
+        var dropped = false
+        var filled = 0
+        try {
+            while (penRunning) {
+                val n = input.read(buf, filled, buf.size - filled)
+                if (n <= 0) break
+                filled += n
+                var off = 0
+                while (filled - off >= size) {
+                    val sec = if (is64) bb.getLong(off) else bb.getInt(off).toLong()
+                    val usec = if (is64) bb.getLong(off + 8) else bb.getInt(off + 4).toLong()
+                    val p = off + (if (is64) 16 else 8)
+                    val type = bb.getShort(p).toInt() and 0xffff
+                    val code = bb.getShort(p + 2).toInt() and 0xffff
+                    val value = bb.getInt(p + 4)
+                    off += size
+                    when (type) {
+                        EvdevInfo.EV_SYN -> when (code) {
+                            EvdevInfo.SYN_DROPPED -> dropped = true
+                            EvdevInfo.SYN_REPORT -> {
+                                if (!dropped) {
+                                    val realMinusMonoUs = System.currentTimeMillis() * 1000 - System.nanoTime() / 1000
+                                    try {
+                                        l.onPen(sec * 1_000_000 + usec - realMinusMonoUs, v.copyOf())
+                                    } catch (e: Exception) {
+                                        penRunning = false
+                                    }
+                                }
+                                dropped = false
+                            }
+                        }
+                        EvdevInfo.EV_KEY -> when (code) {
+                            EvdevInfo.BTN_TOUCH -> v[RawPenFrame.TOUCHING] = if (value != 0) 1 else 0
+                            EvdevInfo.BTN_TOOL_PEN -> {
+                                v[RawPenFrame.IN_RANGE] = if (value != 0) 1 else 0
+                                if (value != 0) v[RawPenFrame.ERASER] = 0
+                            }
+                            EvdevInfo.BTN_TOOL_RUBBER -> {
+                                v[RawPenFrame.IN_RANGE] = if (value != 0) 1 else 0
+                                v[RawPenFrame.ERASER] = if (value != 0) 1 else 0
+                            }
+                        }
+                        EvdevInfo.EV_ABS -> when (code) {
+                            EvdevInfo.ABS_X -> v[RawPenFrame.X] = value
+                            EvdevInfo.ABS_Y -> v[RawPenFrame.Y] = value
+                            EvdevInfo.ABS_PRESSURE -> v[RawPenFrame.PRESSURE] = value
+                            EvdevInfo.ABS_TILT_X -> v[RawPenFrame.TILT_X] = value
+                            EvdevInfo.ABS_TILT_Y -> v[RawPenFrame.TILT_Y] = value
+                        }
+                    }
+                }
+                System.arraycopy(buf, off, buf, 0, filled - off)
+                filled -= off
+            }
+        } catch (e: Exception) {
+            if (penRunning) Log.w(TAG, "reading ${dev.path}", e)
+        }
+        if (penRunning) try { l.onError("stopped reading ${dev.path}") } catch (_: Exception) {}
+    }
+
+    @Synchronized
+    override fun start(listener: IRawTouchListener): String {
+        stop()
+        val (all, err) = devices()
+        if (err.isNotEmpty()) return err
+        val touch = all.filter { it.isTouchscreen }
         if (touch.isEmpty()) return "no touchscreen found in /dev/input"
         running = true
         for ((i, dev) in touch.withIndex()) {

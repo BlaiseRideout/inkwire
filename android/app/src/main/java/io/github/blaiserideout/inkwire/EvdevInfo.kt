@@ -8,6 +8,13 @@ object EvdevInfo {
     const val EV_SYN = 0
     const val EV_KEY = 1
     const val EV_ABS = 3
+    const val ABS_X = 0x00
+    const val ABS_Y = 0x01
+    const val ABS_PRESSURE = 0x18
+    const val ABS_TILT_X = 0x1a
+    const val ABS_TILT_Y = 0x1b
+    const val BTN_TOOL_RUBBER = 0x141
+    const val BTN_TOUCH = 0x14a
     const val SYN_REPORT = 0
     const val SYN_DROPPED = 3
     const val ABS_MT_SLOT = 0x2f
@@ -36,6 +43,17 @@ object EvdevInfo {
             get() = ABS_MT_SLOT in abs && ABS_MT_POSITION_X in abs && ABS_MT_POSITION_Y in abs &&
                 BTN_TOOL_PEN !in keys && BTN_STYLUS !in keys && (direct || ABS_MT_TRACKING_ID in abs)
 
+        /** The pen digitizer: absolute X/Y with a pen tool. */
+        val isPen: Boolean
+            get() = ABS_X in abs && ABS_Y in abs && (BTN_TOOL_PEN in keys || BTN_STYLUS in keys) &&
+                ABS_MT_SLOT !in abs
+
+        /** Pen ranges sent to the app: see [PenAxes]. */
+        fun penAxes(): PenAxes {
+            fun a(code: Int) = abs[code] ?: Abs(0, 0, 0)
+            return PenAxes(a(ABS_X), a(ABS_Y), a(ABS_PRESSURE), a(ABS_TILT_X), a(ABS_TILT_Y))
+        }
+
         /** Ranges sent to the app: see [TouchAxes]. */
         fun axes(): TouchAxes {
             fun a(code: Int) = abs[code] ?: Abs(0, 0, 0)
@@ -58,6 +76,30 @@ object EvdevInfo {
                 return TouchAxes(
                     Abs(a[0], a[1], a[2]), Abs(a[3], a[4], a[5]), Abs(a[6], a[7], a[8]),
                     Abs(a[9], a[10], 0), a[11],
+                )
+            }
+        }
+    }
+
+    /** The pen digitizer's ranges in device units. Tilt resolution is units per radian (0 = degrees). */
+    data class PenAxes(val x: Abs, val y: Abs, val pressure: Abs, val tiltX: Abs, val tiltY: Abs) {
+        fun pack(): IntArray = intArrayOf(
+            x.min, x.max, x.resolution, y.min, y.max, y.resolution, pressure.min, pressure.max,
+            tiltX.min, tiltX.max, tiltX.resolution, tiltY.min, tiltY.max, tiltY.resolution,
+        )
+
+        /** A tilt axis value in radians (Linux: resolution in units per radian; none = degrees). */
+        fun tiltRad(axis: Abs, value: Int): Double =
+            if (axis.resolution > 0) value.toDouble() / axis.resolution else Math.toRadians(value.toDouble())
+
+        val hasTilt: Boolean get() = tiltX.max > tiltX.min && tiltY.max > tiltY.min
+
+        companion object {
+            fun unpack(a: IntArray): PenAxes? {
+                if (a.size < 14) return null
+                return PenAxes(
+                    Abs(a[0], a[1], a[2]), Abs(a[3], a[4], a[5]), Abs(a[6], a[7], 0),
+                    Abs(a[8], a[9], a[10]), Abs(a[11], a[12], a[13]),
                 )
             }
         }
@@ -127,6 +169,19 @@ object EvdevInfo {
         flush()
         return out
     }
+}
+
+/** Layout of [IRawTouchListener.onPen]'s sample array. */
+object RawPenFrame {
+    const val INTS = 8
+    const val X = 0
+    const val Y = 1
+    const val PRESSURE = 2
+    const val TOUCHING = 3
+    const val IN_RANGE = 4
+    const val TILT_X = 5
+    const val TILT_Y = 6
+    const val ERASER = 7
 }
 
 /** Layout of [IRawTouchListener.onFrame]'s contact array. */
