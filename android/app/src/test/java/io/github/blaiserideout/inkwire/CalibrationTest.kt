@@ -151,4 +151,23 @@ class CalibrationTest {
         fun interior(t: String) = t.lines().first { it.contains("Interior vs") }
         assertEquals(interior(upright.text), interior(r.text))
     }
+
+    @Test fun aimBiasCancelsWithTheTabletTurnedRound() {
+        val (holds0, sweeps) = simulate(Random(11), false)
+        val clean = Calibration.analyze(g, Calibration.PEN, holds0, sweeps, emptyList())
+        // You aim 0.3 mm left and 0.2 mm high; turned round, that's the other way on the glass.
+        val bx = -0.3 * g.pxPerMmX; val by = -0.2 * g.pxPerMmY
+        val holds = holds0.map { h ->
+            val s = if (h.pass == 1) -1 else 1
+            val m = h.android!!
+            Hold(h.target, h.pass, h.tx, h.ty, Meas(m.x + s * bx, m.y + s * by, m.sx, m.sy), null, h.spreadMm, 0, turned = h.pass == 1)
+        }
+        val r = Calibration.analyze(g, Calibration.PEN, holds, sweeps, emptyList())
+        assertTrue(r.text, Regex("""-0\.(29|30|31) mm right, -0\.(19|20|21) mm down""").containsMatchIn(r.text))
+        fun interior(t: String) = t.lines().first { it.contains("Interior vs") }
+        // Same within the noise of estimating the bias.
+        fun median(t: String) = Regex("median ([0-9.]+), worst ([0-9.]+)").find(interior(t))!!.groupValues.drop(1).map { it.toDouble() }
+        val (m0, w0) = median(clean.text); val (m1, w1) = median(r.text)
+        assertEquals(m0, m1, 0.02); assertEquals(w0, w1, 0.02)
+    }
 }

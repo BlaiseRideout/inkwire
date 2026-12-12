@@ -40,6 +40,8 @@ object Calibration {
         val android: Meas?, val raw: Meas?, val spreadMm: Double,
         /** Display rotation when touched (Surface.ROTATION_*); -1 = the session's. */
         val rotation: Int = -1,
+        /** Touched with the tablet turned round on the table (screen not rotated). */
+        val turned: Boolean = false,
     )
 
     /** One sample of a tilt sweep: nib held still on (tx, ty) while the pen leans around. */
@@ -420,6 +422,32 @@ object Calibration {
         "swapped, both mirrored" to { u, v -> 1 - v to 1 - u },
     )
 
+    /**
+     * With passes made both ways round (tablet turned on the table, screen not rotated), your
+     * aim and parallax point the opposite way on the glass in each, while the tablet's error
+     * stays put. Half the mean difference at the same targets is your bias: take it out.
+     */
+    private fun removeAimBias(g: Geometry, holds: List<Hold>): Pair<List<Hold>, String?> {
+        val byPlace = holds.filter { it.android != null }.groupBy { it.target }
+        val diffs = byPlace.values.mapNotNull { hs ->
+            val up = hs.filter { !it.turned }; val tu = hs.filter { it.turned }
+            if (up.isEmpty() || tu.isEmpty()) return@mapNotNull null
+            val ux = up.map { it.android!!.x - it.tx }.average(); val uy = up.map { it.android!!.y - it.ty }.average()
+            val vx = tu.map { it.android!!.x - it.tx }.average(); val vy = tu.map { it.android!!.y - it.ty }.average()
+            (ux - vx) / 2 to (uy - vy) / 2
+        }
+        if (diffs.size < 5) return holds to null
+        val bx = diffs.map { it.first }.average(); val by = diffs.map { it.second }.average()
+        fun fix(m: Meas?, sign: Double) = m?.let { Meas(it.x - sign * bx, it.y - sign * by, it.sx, it.sy) }
+        val note = "Your aim and parallax (from ${diffs.size} targets touched both ways round): " +
+            "${fmt(bx / g.pxPerMmX)} mm right, ${fmt(by / g.pxPerMmY)} mm down, tablet upright; removed below, so the figures are the tablet's."
+        val out = holds.map { h ->
+            val sign = if (h.turned) -1.0 else 1.0
+            Hold(h.target, h.pass, h.tx, h.ty, fix(h.android, sign), fix(h.raw, sign), h.spreadMm, h.rotation, h.turned)
+        }
+        return out to note
+    }
+
     private fun fmt(v: Double, d: Int = 2) = String.format(Locale.US, "%.${d}f", v)
 
     /**
@@ -431,6 +459,7 @@ object Calibration {
         missed: List<Pair<Double, Double>> = emptyList(),
     ): Result {
         val turned = holds.count { flipped(g, it.rotation) }
+        var aimNote: String? = null
         @Suppress("NAME_SHADOWING")
         val holds = holds.map { h ->
             val f = flipped(g, h.rotation)
@@ -440,8 +469,8 @@ object Calibration {
             // its mirror touched turned round are told apart (and the same spot is matched).
             val place = Math.round(tx / g.pxPerMmX * 2).toInt() * 10000 + Math.round(ty / g.pxPerMmY * 2).toInt()
             Hold(place, h.pass, tx, ty, if (f) flip(g, h.android) else h.android, if (f) flip(g, h.raw) else h.raw,
-                h.spreadMm, g.rotation)
-        }
+                h.spreadMm, g.rotation, h.turned)
+        }.let { removeAimBias(g, it) }.let { aimNote = it.second; it.first }
         @Suppress("NAME_SHADOWING")
         val sweeps = sweeps.map { s ->
             if (!flipped(g, s.rotation)) s
@@ -460,6 +489,7 @@ object Calibration {
         val passes = holds.maxOfOrNull { it.pass + 1 } ?: 0
         line("${holds.map { it.target }.distinct().size} targets, $passes pass(es), ${holds.size} touches; " +
             "${sweeps.map { it.group }.distinct().size} tilt sweep contact(s), ${sweeps.size} sweep samples")
+        aimNote?.let { line(it) }
         if (turned > 0) line("$turned of ${holds.size} touches were made with the screen turned round; all positions are " +
             "given as the screen sat at the start, so your aim bias averages out.")
         if (missed.isNotEmpty()) {

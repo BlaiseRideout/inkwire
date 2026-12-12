@@ -240,6 +240,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     /** Loads the saved correction maps into [input] (or clears them when turned off). */
     private fun loadCorrections() {
+        importMaps()
         val on = prefs.getBoolean(KEY_CORRECT, true)
         fun load(kind: String): Calibration.DisplacementMap? {
             if (!on) return null
@@ -258,6 +259,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (::correctToggle.isInitialized) {
             correctToggle.text = "Correct positions with the saved calibration (" +
                 (if (have.isEmpty()) "none saved yet" else have.joinToString(", ")) + ")"
+        }
+    }
+
+    /**
+     * Correction maps made elsewhere (e.g. fitted on the computer from saved samples):
+     * `adb push x.map /sdcard/Android/data/<package>/files/calibration/import/`, then reopen
+     * the app. Each is checked, installed under its kind and renamed to .imported.
+     */
+    private fun importMaps() {
+        val dir = java.io.File(getExternalFilesDir("calibration") ?: return, "import")
+        for (f in dir.listFiles { x -> x.name.endsWith(".map") } ?: return) {
+            val m = try { Calibration.DisplacementMap.parse(f.readText()) } catch (_: Exception) { null }
+            if (m == null || m.kind.any { !it.isLetterOrDigit() && it != '-' }) {
+                android.util.Log.w("inkwire", "not a correction map: ${f.name}")
+                continue
+            }
+            java.io.File(calibrationDir(), "${m.kind}.map").writeText(m.serialize())
+            f.renameTo(java.io.File(dir, f.name + ".imported"))
+            android.util.Log.i("inkwire", "imported correction map ${m.kind} from ${f.name}")
         }
     }
 
