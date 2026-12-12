@@ -10,7 +10,7 @@ wire protocol.
 |---|---|
 | `native/` | Platform-neutral C++17 client core: protocol engine (`session.cpp`), lossless tile decode (`tile_codec.cpp`), Vulkan compositor and swapchain (`compositor.cpp`, `targets.cpp`), PyroWave GPU decode (`pyrowave_stage_impl.cpp`). Built into the app and on Linux for tests. |
 | `app/src/main/cpp/` | JNI bridge (Android surface, session thread). |
-| `app/src/main/java/.../` | Kotlin: `MainActivity` (surface, panel-rate reporting, settings overlay), `InputCapture` (pen/touch/keys to PEN/TOUCH/KEY), `RawTouch`/`RawTouchService` (optional touchscreen reading through Shizuku), `Connections` (AOA, adb, Wi-Fi + mDNS), `HostDiscovery` (finds hosts on the network), `DeviceProbe` (capabilities for HELLO_DEVICE). |
+| `app/src/main/java/.../` | Kotlin: `MainActivity` (surface, panel-rate reporting, settings overlay), `InputCapture` (pen/touch/keys to PEN/TOUCH/KEY), `RawTouch`/`RawTouchService` (optional touchscreen and pen node reading through Shizuku), `CalibrationView`/`Calibration` (touch and pen calibration), `Connections` (AOA, adb, Wi-Fi + mDNS), `HostDiscovery` (finds hosts on the network), `DeviceProbe` (capabilities for HELLO_DEVICE). |
 | `third_party/` | Submodules built from source: PyroWave, Granite (volk, Vulkan backend for PyroWave), LZ4, zstd. No prebuilt binaries. |
 
 ## How a frame gets to the screen
@@ -71,6 +71,27 @@ the touchscreen" reads the touchscreen's `/dev/input/event*` node instead, throu
 (`RawTouchService`, found with `getevent -p`). Inkwire is then the only palm rejection: the
 size/shape check is always on, stricter while the pen is near. Needs Shizuku installed and
 started (wireless debugging or adb), and its permission for Inkwire.
+
+## Touch and pen calibration
+
+Settings > "Calibrate touch and pen…" (`CalibrationView`, maths in `Calibration`). Touch each
+target (99 per pass in the full run: two rows inside the outer 10 mm, then a 35 mm grid) and
+hold still; no cursor is drawn, so you can't steer towards the reported point. For the pen, the
+tilt test follows: at five spots, keep the nib planted and lean the pen all the way round. The
+position shift against `sin(tilt)` is fitted as a 2 x 2 matrix and removed before the rest.
+
+With Shizuku, the raw touchscreen and pen nodes are recorded for the same contacts, so the
+report compares the kernel's positions with Android's: an affine fit (scale, rotation, offset),
+then a cross-validated smooth map of what's left. A non-linear remainder means something
+between the kernel and apps corrects positions; corrections inside the digitizer firmware are
+in both streams and can't be seen.
+
+The report gives errors per region and by distance from the edge, per axis against ±0.5 mm
+(Wacom's centre figure for its pen displays; none is published for the MovinkPad 11) and ±1-2 mm
+in the edge band (a rule of thumb). It fits a thin-plate spline from reported to true position
+(smoothing picked by leaving targets out) and samples it on a grid; "Use these corrections"
+saves it and Inkwire then corrects pen (including tilt) and touch before sending. Reports,
+samples (CSV) and `dumpsys input` go to `Android/data/io.github.blaiserideout.inkwire/files/calibration/`.
 
 ## Status / to verify on the device
 

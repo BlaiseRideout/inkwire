@@ -65,6 +65,17 @@ class InputCapture(private val bridge: NativeBridge) {
             field = on
         }
 
+    /**
+     * Calibration corrections (see [CalibrationView]), in view pixels: the pen's includes its
+     * tilt offset. Null = none. Raw touch mode uses [rawTouchCorrection], else [touchCorrection].
+     */
+    @Volatile var penCorrection: Calibration.DisplacementMap? = null
+    @Volatile var touchCorrection: Calibration.DisplacementMap? = null
+    @Volatile var rawTouchCorrection: Calibration.DisplacementMap? = null
+    /** Display rotation (Surface.ROTATION_*), so a map made in the other landscape still fits. */
+    @Volatile var displayRotation = 0
+    private val corrected = FloatArray(2)
+
     /** One contact from the touchscreen node, already in view pixels. */
     class RawContact(
         val id: Int, val down: Boolean, val x: Float, val y: Float,
@@ -203,8 +214,14 @@ class InputCapture(private val bridge: NativeBridge) {
         tUs: Long, buttons: Int, vx: Float, vy: Float, rawPressure: Float,
         tilt: Float, orientation: Float, distance: Float, distanceMax: Float,
     ) {
-        val x = mapX(vx)
-        val y = mapY(vy)
+        var cx = vx; var cy = vy
+        penCorrection?.let {
+            val (sx, sy) = Calibration.penTiltFeature(tilt, orientation)
+            it.apply(vx, vy, sx.toFloat(), sy.toFloat(), displayRotation, corrected)
+            cx = corrected[0]; cy = corrected[1]
+        }
+        val x = mapX(cx)
+        val y = mapY(cy)
         // tilt (θ from perpendicular) + orientation (φ, 0 = pen top up, clockwise) -> X/Y tilt, §7.2.
         val t = tan(tilt.toDouble())
         val tiltX = Math.toDegrees(atan(t * sin(orientation.toDouble()))).toFloat()
@@ -581,7 +598,13 @@ class InputCapture(private val bridge: NativeBridge) {
         buf.putShort(id.toShort())
         buf.put(state.toByte())
         buf.put(0)
-        buf.putFloat(mapX(vx)); buf.putFloat(mapY(vy))
+        val map = if (rawMode) rawTouchCorrection else touchCorrection
+        if (map != null) {
+            map.apply(vx, vy, 0f, 0f, displayRotation, corrected)
+            buf.putFloat(mapX(corrected[0])); buf.putFloat(mapY(corrected[1]))
+        } else {
+            buf.putFloat(mapX(vx)); buf.putFloat(mapY(vy))
+        }
         buf.putFloat(if (pressure > 0f) pressure.coerceAtMost(1f) else 1f)
         buf.putFloat(major / scale())
     }

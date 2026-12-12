@@ -12,4 +12,13 @@ interface IRawTouchService {
     String start(IRawTouchListener listener) = 1;
 
     void stop() = 2;
+
+    // Opens the pen digitizer node and streams its samples to listener (calibration).
+    // Returns "" on success, else what went wrong.
+    String startPen(IRawTouchListener listener) = 3;
+
+    void stopPen() = 4;
+
+    // `dumpsys input`: how Android maps each input device (calibration report).
+    String dumpInput() = 5;
 }

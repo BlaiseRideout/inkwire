@@ -64,4 +64,16 @@ add device 3: /dev/input/event2
         assertEquals(10, a.slots)
         assertEquals(a, EvdevInfo.TouchAxes.unpack(a.pack())?.let { it.copy(pressure = a.pressure) })
     }
+
+    @Test fun findsThePenDigitizer() {
+        val devs = EvdevInfo.parse(sample)
+        val pen = devs.single { it.isPen }
+        assertEquals("/dev/input/event4", pen.path)
+        val a = pen.penAxes()
+        assertEquals(22000, a.x.max)
+        assertEquals(8191, a.pressure.max)
+        assertFalse(a.hasTilt)
+        assertEquals(a, EvdevInfo.PenAxes.unpack(a.pack()))
+        assertFalse(devs.single { it.name == "wacom_touch" }.isPen)
+    }
 }
