@@ -138,6 +138,7 @@ class CalibrationView(
         intro.addView(twoPasses)
         intro.addView(button("Pen: full (edges and corners in detail)") { begin(Calibration.PEN, true) })
         intro.addView(button("Pen: quick (35 targets)") { begin(Calibration.PEN, false) })
+        intro.addView(button("Pen: tilt test only") { begin(Calibration.PEN, false, tiltOnly = true) })
         intro.addView(button("Finger: full") { begin(Calibration.FINGER, true) })
         intro.addView(button("Finger: quick") { begin(Calibration.FINGER, false) })
         intro.addView(button("Close") { host.close() })
@@ -209,13 +210,13 @@ class CalibrationView(
             else "Raw streams: $s\n(Only Android's stream will be measured.)"
     }
 
-    private fun begin(t: Int, full: Boolean) {
+    private fun begin(t: Int, full: Boolean, tiltOnly: Boolean = false) {
         tool = t
         geo = host.geometry()
         targets = Calibration.targets(geo, full)
         val rnd = java.util.Random()
         val passes = if (twoPasses.isChecked) 2 else 1
-        order = (0 until passes).flatMap { p -> targets.indices.shuffled(rnd).map { p to it } }
+        order = if (tiltOnly) emptyList() else (0 until passes).flatMap { p -> targets.indices.shuffled(rnd).map { p to it } }
         step = 0
         holds.clear(); sweeps.clear(); skipped.clear()
         sweepTargets = Calibration.sweepTargets(geo)
@@ -225,7 +226,7 @@ class CalibrationView(
         useButton.text = "Use these corrections"
         hint = ""
         (intro.parent as View).visibility = View.GONE
-        phase = Phase.GRID
+        phase = if (tiltOnly) Phase.SWEEP else Phase.GRID
         invalidate()
     }
 

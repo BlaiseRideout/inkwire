@@ -463,7 +463,8 @@ object Calibration {
 
         for ((title, key, data) in streams) {
             line("=== $title ===")
-            if (data.isEmpty()) {
+            val hasSweeps = tool == PEN && sweeps.any { (if (key == "raw") it.raw else it.android) != null }
+            if (data.isEmpty() && !hasSweeps) {
                 line(if (key == "raw") "  Not measured: turn on Shizuku to read the touchscreen and pen nodes directly."
                      else "  No data.")
                 line()
@@ -522,6 +523,7 @@ object Calibration {
                 }
             }
             val k = tilt?.takeIf { it.maxFeature >= 0.15 && it.significant }?.k ?: DoubleArray(4)
+            if (data.isEmpty()) { line(); continue }  // tilt test only
 
             val pts = data.map { (h, m) ->
                 Pt(h.tx / mmX, h.ty / mmY, m.x / mmX, m.y / mmY, m.sx, m.sy, h.target, h.pass)

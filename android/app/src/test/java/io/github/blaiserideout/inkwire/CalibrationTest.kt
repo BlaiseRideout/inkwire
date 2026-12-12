@@ -128,4 +128,11 @@ class CalibrationTest {
         val r = Calibration.analyze(g, Calibration.FINGER, holds, emptyList(), emptyList())
         assertTrue(r.text, r.text.contains("mapped as X mirrored"))
     }
+
+    @Test fun tiltTestAloneIsReported() {
+        val (_, sweeps) = simulate(Random(8), false)
+        val r = Calibration.analyze(g, Calibration.PEN, emptyList(), sweeps, emptyList())
+        assertTrue(r.text, r.text.contains("Position shift with lean: 0.5"))
+        assertTrue(r.maps.isEmpty())
+    }
 }
