@@ -118,6 +118,19 @@ pub fn set_step_down(m: crate::rate::StepDown) {
 }
 
 /// Split frames across USB and Wi-Fi (striping), if saved.
+/// Encoder pool size (`encode_threads = N`), see [`crate::sched`].
+pub fn encode_threads() -> Option<usize> {
+    get("encode_threads")?.parse().ok().filter(|n| *n > 0)
+}
+
+/// Encoder pool CPUs (`encode_cpus = auto | all | 16-23`), see [`crate::sched`].
+pub fn encode_cpus() -> Option<crate::sched::CpuChoice> {
+    let v = get("encode_cpus")?;
+    v.parse()
+        .map_err(|e| warn!("host.conf encode_cpus: {e}"))
+        .ok()
+}
+
 pub fn stripe() -> Option<bool> {
     match get("stripe")?.as_str() {
         "on" => Some(true),
