@@ -11,6 +11,13 @@ use crate::capture::{Frame, GpuFrame, PixelFormat, Rect};
 use crate::proto::{ENC_LZ4, FMT_RGB888, TileHeader};
 use crate::pyrowave::{self, EncoderCache, Planes};
 use rayon::prelude::*;
+use std::cell::RefCell;
+
+thread_local! {
+    /// Gathered tile rows, compressor output and LZ4 hash table.
+    static LZ4_SCRATCH: RefCell<(Vec<u8>, Vec<u8>, lz4_flex::block::CompressTable)> =
+        RefCell::new((vec![], vec![], lz4_flex::block::CompressTable::large()));
+}
 
 pub enum Update {
     /// Move `src` on the device by (dx, dy) (lossless; e.g. canvas panning).
@@ -167,6 +174,14 @@ pub struct Encoder {
     pub force_full: bool,
     /// Set per frame while striping (see [`Pieces`]).
     pub pieces: Option<Pieces>,
+    /// Pan searches in a row that found nothing (see [`Encoder::pan_gate`]).
+    pan_misses: u32,
+    /// Big frames left to encode without a pan search after a miss.
+    pan_skip: u32,
+    /// Changed tiles of the last missed search.
+    pan_miss_tiles: usize,
+    /// `time_us` of the last encoded frame.
+    last_frame_us: u64,
 }
 
 /// Wider than this fraction of the budget → PyroWave (if available).
@@ -195,6 +210,12 @@ const MAX_DRIFT: u8 = 3;
 const APPROX_RANGE: i32 = 96;
 /// Lossy tiles must be unchanged for this many frames before refinement.
 const REFINE_AFTER_FRAMES: u32 = 2;
+/// Most frames skipped between pan searches while they keep missing.
+const PAN_SKIP_MAX: u32 = 16;
+/// Below this many tiles (≈ 50 µs of work on one core) a step runs on the
+/// calling thread: waking the pool would cost more than it saves, and while
+/// painting it would put threads on every core next to the app's brush thread.
+const SERIAL_TILES: usize = 16;
 
 impl Encoder {
     pub fn new(
@@ -228,6 +249,10 @@ impl Encoder {
             max_run: 8,
             force_full: true,
             pieces: None,
+            pan_misses: 0,
+            pan_skip: 0,
+            pan_miss_tiles: 0,
+            last_frame_us: 0,
         }
     }
 
@@ -287,7 +312,8 @@ impl Encoder {
         if !full {
             let n = candidate.iter().filter(|c| **c).count();
             let tc = crate::proto::now_us();
-            let hit = if n >= COPY_MIN_TILES
+            let search = self.pan_gate(n, frame.time_us);
+            let hit = if search
                 && let Some(r) = self.tile_bbox(&candidate)
                 && let Some((dx, dy)) = self
                     .find_shift(frame, r)
@@ -305,6 +331,9 @@ impl Encoder {
             } else {
                 None
             };
+            if search {
+                self.pan_result(hit.is_some(), n);
+            }
             self.last_shift = hit.as_ref().map(|h| (h.1, h.2));
             if let Some((src, dx, dy, n)) = hit {
                 self.apply_copy(src, dx, dy);
@@ -329,44 +358,52 @@ impl Encoder {
         let (w, h) = (self.width as usize, self.height as usize);
         let cols = self.cols as usize;
         let row_bytes = w * 3 * tile;
-        let changed: Vec<bool> = self
-            .shadow
-            .par_chunks_mut(row_bytes)
-            .enumerate()
-            .flat_map_iter(|(tr, shadow_rows)| {
-                let y0 = tr * tile;
-                let th = tile.min(h - y0);
-                let mut out = vec![false; cols];
-                for tc in 0..cols {
-                    if !candidate[tr * cols + tc] {
-                        continue;
-                    }
-                    let x0 = tc * tile;
-                    let tw = tile.min(w - x0);
-                    let mut diff = full;
-                    let mut px = [0u8; 3 * 64];
-                    let mut px_vec;
-                    let line: &mut [u8] = if tw <= 64 {
-                        &mut px[..tw * 3]
-                    } else {
-                        px_vec = vec![0u8; tw * 3];
-                        &mut px_vec
-                    };
-                    for y in 0..th {
-                        let src =
-                            &frame.data[(y0 + y) * frame.stride as usize + x0 * 4..][..tw * 4];
-                        to_rgb(src, line, frame.format);
-                        let dst = &mut shadow_rows[y * w * 3 + x0 * 3..][..tw * 3];
-                        if dst != &*line {
-                            dst.copy_from_slice(line);
-                            diff = true;
-                        }
-                    }
-                    out[tc] = diff;
+        let n_candidates = candidate.iter().filter(|c| **c).count();
+        let convert_row = |(tr, shadow_rows): (usize, &mut [u8])| {
+            let y0 = tr * tile;
+            let th = tile.min(h - y0);
+            let mut out = vec![false; cols];
+            for tc in 0..cols {
+                if !candidate[tr * cols + tc] {
+                    continue;
                 }
-                out
-            })
-            .collect();
+                let x0 = tc * tile;
+                let tw = tile.min(w - x0);
+                let mut diff = full;
+                let mut px = [0u8; 3 * 64];
+                let mut px_vec;
+                let line: &mut [u8] = if tw <= 64 {
+                    &mut px[..tw * 3]
+                } else {
+                    px_vec = vec![0u8; tw * 3];
+                    &mut px_vec
+                };
+                for y in 0..th {
+                    let src = &frame.data[(y0 + y) * frame.stride as usize + x0 * 4..][..tw * 4];
+                    to_rgb(src, line, frame.format);
+                    let dst = &mut shadow_rows[y * w * 3 + x0 * 3..][..tw * 3];
+                    if dst != &*line {
+                        dst.copy_from_slice(line);
+                        diff = true;
+                    }
+                }
+                out[tc] = diff;
+            }
+            out
+        };
+        let changed: Vec<bool> = if n_candidates < SERIAL_TILES {
+            self.shadow
+                .chunks_mut(row_bytes)
+                .enumerate()
+                .flat_map(convert_row)
+                .collect()
+        } else {
+            self.shadow
+                .par_chunks_mut(row_bytes)
+                .enumerate()
+                .flat_map_iter(convert_row)
+                .collect()
+        };
 
         // Near matches: the device has the copied picture, close enough for
         // now. The shadow holds the real one (step 2 just wrote it), so
@@ -395,9 +432,14 @@ impl Encoder {
         // 3. Group changed tiles into clusters; lossless runs per cluster.
         let (label, boxes) = self.clusters(&changed);
         let tl = crate::proto::now_us();
-        let mut per: Vec<Vec<Update>> = (0..boxes.len())
-            .map(|k| self.compress_runs(&self.runs(|i| changed[i] && label[i] == k as u16)))
-            .collect();
+        // One pass over all clusters' runs (one pool dispatch, not one per
+        // cluster); a run never crosses from one cluster into another.
+        let runs = self.runs_by(|i| changed[i].then_some(label[i]));
+        let plain: Vec<(u32, u32, u32)> = runs.iter().map(|r| (r.0, r.1, r.2)).collect();
+        let mut per: Vec<Vec<Update>> = (0..boxes.len()).map(|_| vec![]).collect();
+        for (u, run) in self.compress_runs(&plain).into_iter().zip(&runs) {
+            per[run.3 as usize].push(u);
+        }
         stats.lossless_us = crate::proto::now_us() - tl;
         let size = |u: &[Update]| u.iter().map(|u| u.wire_len()).sum::<usize>();
         let mut cost: Vec<usize> = per.iter().map(|u| size(u)).collect();
@@ -572,19 +614,29 @@ impl Encoder {
 
     /// Horizontal runs (row, first col, len) of tiles matching `pred`.
     fn runs(&self, pred: impl Fn(usize) -> bool) -> Vec<(u32, u32, u32)> {
+        self.runs_by(|i| pred(i).then_some(0))
+            .into_iter()
+            .map(|(r, c, n, _)| (r, c, n))
+            .collect()
+    }
+
+    /// Horizontal runs (row, first col, len, key) of tiles whose `key` is
+    /// `Some`; a run holds one key.
+    fn runs_by(&self, key: impl Fn(usize) -> Option<u16>) -> Vec<(u32, u32, u32, u16)> {
         let mut runs = vec![];
         for r in 0..self.rows {
             let mut c = 0;
             while c < self.cols {
-                if pred((r * self.cols + c) as usize) {
+                if let Some(k) = key((r * self.cols + c) as usize) {
                     let start = c;
+                    c += 1;
                     while c < self.cols
                         && c - start < self.max_run
-                        && pred((r * self.cols + c) as usize)
+                        && key((r * self.cols + c) as usize) == Some(k)
                     {
                         c += 1;
                     }
-                    runs.push((r, start, c - start));
+                    runs.push((r, start, c - start, k));
                 } else {
                     c += 1;
                 }
@@ -593,35 +645,82 @@ impl Encoder {
         runs
     }
 
+    /// Whether this frame (`n` damaged tiles) gets a pan search. Big brush
+    /// strokes damage as many tiles as a small pan, and a search that misses
+    /// costs milliseconds of CPU: after misses, skip 1, 2, 4… up to
+    /// PAN_SKIP_MAX big frames. A much bigger change than the last miss
+    /// (a canvas pan after brushing) or a pause in drawing searches again.
+    fn pan_gate(&mut self, n: usize, time_us: u64) -> bool {
+        let paused = time_us > 0
+            && self.last_frame_us > 0
+            && time_us.saturating_sub(self.last_frame_us) > 100_000;
+        self.last_frame_us = time_us;
+        if paused || n > 2 * self.pan_miss_tiles {
+            self.pan_misses = 0;
+            self.pan_skip = 0;
+        }
+        if n < COPY_MIN_TILES {
+            return false;
+        }
+        if self.pan_skip > 0 {
+            self.pan_skip -= 1;
+            return false;
+        }
+        true
+    }
+
+    fn pan_result(&mut self, hit: bool, n: usize) {
+        if hit {
+            self.pan_misses = 0;
+        } else {
+            self.pan_misses += 1;
+            self.pan_skip = (1 << (self.pan_misses - 1).min(4)).min(PAN_SKIP_MAX);
+            self.pan_miss_tiles = n;
+        }
+    }
+
     fn compress_runs(&self, runs: &[(u32, u32, u32)]) -> Vec<Update> {
         let (w, h, t) = (self.width, self.height, self.tile);
         let shadow = &self.shadow;
-        runs.par_iter()
-            .map(|&(r, c, n)| {
-                let x = c * t;
-                let y = r * t;
-                let rw = (n * t).min(w - x);
-                let rh = t.min(h - y);
-                let mut raw = Vec::with_capacity((rw * rh * 3) as usize);
+        let one = |&(r, c, n): &(u32, u32, u32)| {
+            let x = c * t;
+            let y = r * t;
+            let rw = (n * t).min(w - x);
+            let rh = t.min(h - y);
+            let raw_len = (rw * rh * 3) as usize;
+            // Per-thread scratch: the gathered rows, the compressor's
+            // output and its hash table are reused rather than allocated
+            // (and zeroed) for every run.
+            let data = LZ4_SCRATCH.with_borrow_mut(|(raw, out, table)| {
+                raw.clear();
                 for yy in y..y + rh {
                     let o = ((yy * w + x) * 3) as usize;
                     raw.extend_from_slice(&shadow[o..o + (rw * 3) as usize]);
                 }
-                let data = lz4_flex::block::compress(&raw);
-                Update::Tile {
-                    hdr: TileHeader {
-                        x: x as u16,
-                        y: y as u16,
-                        w: rw as u16,
-                        h: rh as u16,
-                        encoding: ENC_LZ4,
-                        format: FMT_RGB888,
-                        raw_len: raw.len() as u32,
-                    },
-                    data,
-                }
-            })
-            .collect()
+                out.resize(lz4_flex::block::get_maximum_output_size(raw_len), 0);
+                let n = lz4_flex::block::compress_into_with_table(raw, out, table)
+                    .expect("output sized for the worst case");
+                out[..n].to_vec()
+            });
+            Update::Tile {
+                hdr: TileHeader {
+                    x: x as u16,
+                    y: y as u16,
+                    w: rw as u16,
+                    h: rh as u16,
+                    encoding: ENC_LZ4,
+                    format: FMT_RGB888,
+                    raw_len: raw_len as u32,
+                },
+                data,
+            }
+        };
+        let tiles: usize = runs.iter().map(|r| r.2 as usize).sum();
+        if tiles < SERIAL_TILES {
+            runs.iter().map(one).collect()
+        } else {
+            runs.par_iter().map(one).collect()
+        }
     }
 
     /// Group changed tiles into at most MAX_CLUSTERS clusters. Returns a
@@ -775,6 +874,11 @@ impl Encoder {
                 if seg.chunks(3).all(|p| p == &seg[..3]) {
                     return None;
                 }
+                // Unmoved here (a brush stroke, not a pan): nothing nearer.
+                let o = py as usize * stride + px as usize * 3;
+                if shadow[o..o + PROBE * 3] == seg[..] {
+                    return Some((0, 0));
+                }
                 let mut best: Option<(i32, i32)> = None;
                 let mut best_d = i32::MAX;
                 for oy in (py as i32 - COPY_RANGE).max(0)..(py as i32 + COPY_RANGE + 1).min(h) {
@@ -868,8 +972,28 @@ impl Encoder {
                         return best;
                     }
                 }
-                for dy in -APPROX_RANGE..=APPROX_RANGE {
-                    for dx in -APPROX_RANGE..=APPROX_RANGE {
+                // Coarse to fine: resampled content changes slowly with the
+                // offset, so every second offset each way (with a looser
+                // limit) finds the basin, and its neighbours the best one.
+                // A quarter of the work of trying every offset.
+                let mut coarse: Option<((i32, i32), u32)> = None;
+                for dy in (-APPROX_RANGE..=APPROX_RANGE).step_by(2) {
+                    for dx in (-APPROX_RANGE..=APPROX_RANGE).step_by(2) {
+                        let (ox, oy) = (px as i32 - dx, py as i32 - dy);
+                        if ox < 0 || oy < 0 || ox > w - PROBE as i32 || oy >= h {
+                            continue;
+                        }
+                        let o = oy as usize * stride + ox as usize * 3;
+                        if let Some(d) = sad_within(&seg, &shadow[o..o + PROBE * 3], limit * 2)
+                            && coarse.is_none_or(|b| d < b.1)
+                        {
+                            coarse = Some(((dx, dy), d));
+                        }
+                    }
+                }
+                let ((cx, cy), _) = coarse?;
+                for dy in cy - 1..=cy + 1 {
+                    for dx in cx - 1..=cx + 1 {
                         consider(&mut best, dx, dy);
                     }
                 }
@@ -1705,5 +1829,87 @@ mod bench {
             r,
             t.elapsed()
         );
+    }
+}
+
+/// Painting benchmark: `cargo test --release brush_stroke_cost -- --ignored --nocapture`.
+#[cfg(test)]
+mod brush_bench {
+    use super::*;
+
+    fn cpu_us() -> u64 {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+        let tv = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+        tv(u.ru_utime) + tv(u.ru_stime)
+    }
+
+    /// A brush of radius `r` dabbed along a diagonal stroke, one dab per
+    /// frame at 90 Hz pacing, over a textured canvas.
+    fn stroke(r: u32, frames: u32) -> (f64, f64) {
+        let (w, h) = (2200u32, 1440u32);
+        // Paper: light, with a faint grain (compresses like a real canvas).
+        let mut img: Vec<u8> = (0..w * h * 4)
+            .map(|i| 232 + (i.wrapping_mul(2654435761) >> 29) as u8)
+            .collect();
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        let f = |d: &[u8], damage| Frame {
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: PixelFormat::Bgrx,
+            data: unsafe { std::slice::from_raw_parts(d.as_ptr(), d.len()) },
+            damage,
+            time_us: 0,
+            gpu: None,
+        };
+        enc.encode(&f(&img, vec![]), usize::MAX);
+        let (mut wall, mut cpu) = (0u64, 0u64);
+        for k in 0..frames {
+            let cx = 300 + k * 1600 / frames;
+            let cy = 300 + k * 800 / frames;
+            let (x0, y0) = (cx - r, cy - r);
+            for y in y0..cy + r {
+                for x in x0..cx + r {
+                    let (dx, dy) = (x as i32 - cx as i32, y as i32 - cy as i32);
+                    let d2 = (dx * dx + dy * dy) as u32;
+                    if d2 <= r * r {
+                        // Soft round brush building up colour.
+                        let o = ((y * w + x) * 4) as usize;
+                        let a = 40 + 160 * (r * r - d2) / (r * r);
+                        img[o] = img[o].saturating_sub(a as u8);
+                        img[o + 1] = img[o + 1].saturating_sub((a / 2) as u8);
+                    }
+                }
+            }
+            let damage = vec![Rect {
+                x: x0,
+                y: y0,
+                w: 2 * r,
+                h: 2 * r,
+            }];
+            let frame = f(&img, damage);
+            let (c0, t0) = (cpu_us(), std::time::Instant::now());
+            let _ = enc.encode(&frame, 400_000);
+            wall += t0.elapsed().as_micros() as u64;
+            cpu += cpu_us() - c0;
+            // Idle until the next frame, like the real loop (lets pool
+            // threads spin down; their spinning shows up in `cpu`).
+            let c1 = cpu_us();
+            std::thread::sleep(std::time::Duration::from_micros(11_111));
+            cpu += cpu_us() - c1;
+        }
+        (wall as f64 / frames as f64, cpu as f64 / frames as f64)
+    }
+
+    #[test]
+    #[ignore]
+    fn brush_stroke_cost() {
+        for r in [8, 48, 160, 320] {
+            let (wall, cpu) = stroke(r, 200);
+            eprintln!(
+                "brush r={r:3}: encode {wall:7.1} us wall, {cpu:7.1} us CPU per frame (all threads)"
+            );
+        }
     }
 }

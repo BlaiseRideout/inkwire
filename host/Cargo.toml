@@ -14,7 +14,7 @@ libc = "0.2.191"
 libloading = "0.9.1"
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 log = "0.4.35"
-lz4_flex = "0.14.2"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
 memmap2 = "0.9.12"
 nusb = "0.2.9"
 png = "0.18.1"

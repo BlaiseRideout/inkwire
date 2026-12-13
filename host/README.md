@@ -232,6 +232,23 @@ the cap, for comparison.
   `INKWIRE_GPU_ENCODE=0` turn these off. `glslc` rebuilds the shader when
   installed; otherwise the committed SPIR-V is used.
 
+### Sharing the CPU with the painting app
+
+Clip Studio Paint's brush engine is a single thread, so the host keeps out of
+its way. Encoding runs in a small pool (2 to 4 threads) at low priority
+(SCHED_BATCH, nice +4) that never preempts the app. On hybrid Intel CPUs (12th
+gen and later) the pool runs on the E-cores, leaving the P-cores to the app and
+the compositor. Strokes of up to 16 tiles are encoded on one thread without
+waking the pool, and after a pan search fails on a big brush stroke, the next
+few strokes skip it. The threads that read the tablet's pen and touch input run
+at nice -10, through rtkit when the user can't raise priority directly. The
+log's `encoder:` line shows the choice. `encode_threads = N` and
+`encode_cpus = auto | all | 16-23` in host.conf (or `--encode-threads`,
+`--encode-cpus`) override it.
+
+`cargo test --release brush_stroke_cost -- --ignored --nocapture` measures the
+painting path.
+
 ## Test without a tablet
 
 ```sh

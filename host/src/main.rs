@@ -142,6 +142,14 @@ struct Args {
     /// last choice from the tray, else off.
     #[arg(long, value_enum, value_name = "on|off")]
     stripe: Option<OnOff>,
+    /// Encoder threads (default: 2 to 4, see host/README.md). Also
+    /// `encode_threads` in host.conf.
+    #[arg(long, value_name = "N")]
+    encode_threads: Option<usize>,
+    /// CPUs for the encoder threads: auto (E-cores on hybrid Intel CPUs,
+    /// else any), all, or a list like 16-23. Also `encode_cpus` in host.conf.
+    #[arg(long, value_name = "auto|all|LIST")]
+    encode_cpus: Option<inkwire_host::sched::CpuChoice>,
     /// Log debug stats (frame rate, latency, compression, bitrate, link use)
     /// every second. They're always in the tray's Stats submenu.
     #[arg(long)]
@@ -232,16 +240,16 @@ fn main() -> Result<()> {
         stats_log: a.stats,
         wifi_assist: !a.no_wifi_assist,
     };
-    // Encoder worker threads run slightly below normal priority, so the
-    // thread that injects pen and touch input always wins a busy CPU.
-    let _ = rayon::ThreadPoolBuilder::new()
-        .thread_name(|i| format!("inkwire-enc{i}"))
-        .start_handler(|_| unsafe {
-            // On Linux this applies to the calling thread only.
-            let cur = libc::getpriority(libc::PRIO_PROCESS, 0);
-            libc::setpriority(libc::PRIO_PROCESS, 0, cur + 2);
-        })
-        .build_global();
+    // A few low-priority encoder threads, kept off the painting app's cores
+    // (see sched.rs); input threads are raised instead.
+    inkwire_host::sched::init_encoder_pool(inkwire_host::sched::plan(
+        a.encode_threads
+            .or_else(inkwire_host::settings::encode_threads),
+        &a.encode_cpus
+            .clone()
+            .or_else(inkwire_host::settings::encode_cpus)
+            .unwrap_or_default(),
+    ));
     let ctl = Arc::new(Control::default());
     let prefer_quality = match a.prefer {
         Some(p) => matches!(p, Prefer::Quality),

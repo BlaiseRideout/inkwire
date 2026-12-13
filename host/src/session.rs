@@ -2206,6 +2206,8 @@ fn spawn_reader(
     Ok(std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            // Pen and touch are injected from this thread.
+            crate::sched::latency_thread("input reader");
             let res = reader_loop(&mut r, &shared, &sink);
             shared.closed.store(true, Ordering::SeqCst);
             shared.ack_cv.notify_all();
