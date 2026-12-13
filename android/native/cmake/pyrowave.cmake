@@ -12,3 +12,14 @@ target_include_directories(inkwire_pyrowave_c
   PRIVATE "${PYROWAVE_DIR}/shaders" "${GRANITE_DIR}/video")
 target_link_libraries(inkwire_pyrowave_c PUBLIC pyrowave granite-vulkan granite-math)
 set_target_properties(inkwire_pyrowave_c PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Decode benchmark for a tablet's GPU (tools/pyrowave_bench.cpp), run over adb.
+option(INKWIRE_BUILD_PYROWAVE_BENCH "Build the PyroWave decode benchmark" OFF)
+if(INKWIRE_BUILD_PYROWAVE_BENCH)
+  add_executable(inkwire_pyrowave_bench
+    "${CMAKE_CURRENT_LIST_DIR}/../tools/pyrowave_bench.cpp"
+    "${GRANITE_DIR}/video/scaler.cpp")
+  target_include_directories(inkwire_pyrowave_bench
+    PRIVATE "${PYROWAVE_DIR}" "${GRANITE_DIR}/util" "${PYROWAVE_DIR}/shaders" "${GRANITE_DIR}/video")
+  target_link_libraries(inkwire_pyrowave_bench PRIVATE pyrowave granite-vulkan granite-math)
+endif()
