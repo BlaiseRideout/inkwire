@@ -240,7 +240,8 @@ its way. Encoding runs in a small pool (2 to 4 threads) at low priority
 gen and later) the pool runs on the E-cores, leaving the P-cores to the app and
 the compositor. Strokes of up to 16 tiles are encoded on one thread without
 waking the pool, and after a pan search fails on a big brush stroke, the next
-few strokes skip it. The threads that read the tablet's pen and touch input run
+few strokes skip it (a pause or a much bigger change, like a canvas pan,
+searches again at once). The threads that read the tablet's pen and touch input run
 at nice -10, through rtkit when the user can't raise priority directly. The
 log's `encoder:` line shows the choice. `encode_threads = N` and
 `encode_cpus = auto | all | 16-23` in host.conf (or `--encode-threads`,

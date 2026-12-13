@@ -972,28 +972,8 @@ impl Encoder {
                         return best;
                     }
                 }
-                // Coarse to fine: resampled content changes slowly with the
-                // offset, so every second offset each way (with a looser
-                // limit) finds the basin, and its neighbours the best one.
-                // A quarter of the work of trying every offset.
-                let mut coarse: Option<((i32, i32), u32)> = None;
-                for dy in (-APPROX_RANGE..=APPROX_RANGE).step_by(2) {
-                    for dx in (-APPROX_RANGE..=APPROX_RANGE).step_by(2) {
-                        let (ox, oy) = (px as i32 - dx, py as i32 - dy);
-                        if ox < 0 || oy < 0 || ox > w - PROBE as i32 || oy >= h {
-                            continue;
-                        }
-                        let o = oy as usize * stride + ox as usize * 3;
-                        if let Some(d) = sad_within(&seg, &shadow[o..o + PROBE * 3], limit * 2)
-                            && coarse.is_none_or(|b| d < b.1)
-                        {
-                            coarse = Some(((dx, dy), d));
-                        }
-                    }
-                }
-                let ((cx, cy), _) = coarse?;
-                for dy in cy - 1..=cy + 1 {
-                    for dx in cx - 1..=cx + 1 {
+                for dy in -APPROX_RANGE..=APPROX_RANGE {
+                    for dx in -APPROX_RANGE..=APPROX_RANGE {
                         consider(&mut best, dx, dy);
                     }
                 }
