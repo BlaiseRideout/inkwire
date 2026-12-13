@@ -4,6 +4,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -1018,12 +1019,62 @@ std::string format_debug_stats(const DebugStats &s) {
     return out;
 }
 
-// Receive/decode threads run at display priority so the weak tablet CPU's
-// scheduler favours them over background work (Android's URGENT_DISPLAY, -8).
+#ifdef __linux__
+// The SoC's fastest cores: those within 80% of the highest cpu_capacity (or,
+// without it, of the highest max clock). On the MovinkPad's Helio G99 that's
+// the two Cortex-A76s; the six A55s are left to Android and the UI thread.
+// False on a CPU whose cores are all alike.
+static bool fast_cpus(cpu_set_t *out) {
+    static const std::pair<bool, cpu_set_t> fast = [] {
+        auto read_num = [](int cpu, const char *file) -> long {
+            char path[96];
+            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/%s", cpu, file);
+            FILE *f = std::fopen(path, "re");
+            if (!f) return -1;
+            long v = -1;
+            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
+            std::fclose(f);
+            return v;
+        };
+        std::pair<bool, cpu_set_t> r{false, {}};
+        CPU_ZERO(&r.second);
+        for (const char *file : {"cpu_capacity", "cpufreq/cpuinfo_max_freq"}) {
+            std::vector<long> v;
+            for (int c = 0; c < CPU_SETSIZE; c++) {
+                long x = read_num(c, file);
+                if (x <= 0) break;
+                v.push_back(x);
+            }
+            if (v.size() < 2) continue;
+            const long top = *std::max_element(v.begin(), v.end());
+            size_t n = 0;
+            for (size_t c = 0; c < v.size(); c++)
+                if (v[c] * 5 >= top * 4) {
+                    CPU_SET(int(c), &r.second);
+                    n++;
+                }
+            if (n == v.size()) return r;  // all alike: no pinning
+            MV_LOGI("pinning frame threads to the %zu fastest of %zu cores (%s)", n, v.size(), file);
+            r.first = true;
+            return r;
+        }
+        return r;
+    }();
+    if (fast.first) *out = fast.second;
+    return fast.first;
+}
+#endif
+
+// Receive/decode and present threads run at display priority (Android's
+// URGENT_DISPLAY, -8) on the fastest cores: Inkwire is the only thing the
+// tablet runs while connected, so they get the big cores to themselves
+// rather than being moved to a little core between bursts of work.
 // Fails harmlessly where not permitted.
 static void boost_this_thread() {
 #ifdef __linux__
     setpriority(PRIO_PROCESS, 0, -8);
+    cpu_set_t set;
+    if (fast_cpus(&set)) sched_setaffinity(0, sizeof(set), &set);
 #endif
 }
 
