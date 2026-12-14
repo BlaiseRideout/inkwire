@@ -204,6 +204,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // Calibration may run the raw stream without raw touch mode being on.
         val mode = running && prefs.getBoolean(KEY_RAW_TOUCH, false)
         input.rawMode = mode
+        android.util.Log.i("inkwire", "raw touch: running=$running mode=$mode ${message.ifEmpty { "ok" }}")
         input.palm.enabled = prefs.getBoolean(KEY_PALM, true) || mode
         rawStatus.text = message
         rawStatus.visibility = if (message.isEmpty() || !prefs.getBoolean(KEY_RAW_TOUCH, false)) View.GONE else View.VISIBLE
