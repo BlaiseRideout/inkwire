@@ -135,6 +135,9 @@ pub struct Injector {
     /// should be a right click (desktop shell surfaces like the tray, and
     /// apps the user listed), rather than a tap with the button held.
     pub barrel_right_click: Option<fn() -> bool>,
+    /// Pen button bit (proto::pen::BUTTON*) that turns the pen into the
+    /// eraser while held, as the eraser end would; 0 = none.
+    pub eraser_button: u8,
     /// The current pen touch is being sent as a right click.
     right_clicking: bool,
     /// Android pointer id → slot.
@@ -295,6 +298,7 @@ impl Injector {
             pen_buttons: 0,
             pen_touching: false,
             barrel_right_click: None,
+            eraser_button: 0,
             right_clicking: false,
             slots: HashMap::new(),
             next_tracking_id: 1,
@@ -308,6 +312,19 @@ impl Injector {
     }
 
     pub fn pen(&mut self, p: &Pen) -> Result<()> {
+        let barrel_held = p.buttons & proto::pen::BUTTON1 != 0;
+        // The eraser side button: the pen becomes the eraser tool while it's
+        // held (apps treat that as the eraser end), and the button itself
+        // isn't pressed.
+        let mut q = *p;
+        if self.eraser_button != 0
+            && q.tool == proto::pen::TOOL_PEN
+            && q.buttons & self.eraser_button != 0
+        {
+            q.tool = proto::pen::TOOL_ERASER;
+            q.buttons &= !self.eraser_button;
+        }
+        let p = &q;
         let mut evs = Vec::with_capacity(12);
         let tool_key = |t: u8| {
             if t == proto::pen::TOOL_ERASER {
@@ -328,7 +345,7 @@ impl Injector {
         // buttons on only as tablet events). Drawing apps keep the button.
         if touching_now
             && !self.pen_touching
-            && p.buttons & proto::pen::BUTTON1 != 0
+            && barrel_held
             && self.barrel_right_click.is_some_and(|here| here())
         {
             self.move_to(p.x, p.y)?;

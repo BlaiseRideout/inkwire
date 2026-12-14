@@ -1502,6 +1502,7 @@ fn new_desk(
         match Injector::new(geo) {
             Ok(mut i) => {
                 i.pan_mode = opts.pan_mode;
+                i.eraser_button = crate::settings::eraser_button();
                 i.barrel_right_click = compositor::detect()
                     .ok()
                     .and_then(compositor::barrel_right_click_check);
