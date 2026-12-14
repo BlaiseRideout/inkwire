@@ -45,7 +45,10 @@ class RawTouch(
             .daemon(false)
             .processNameSuffix("rawtouch")
             .debuggable(false)
-            .version(SERVICE_VERSION)
+            // A new install must replace a helper still running from an older build (its
+            // binder is stale and its interface may differ), so the version changes with
+            // every install.
+            .version(serviceVersion())
     }
 
     private val listener = object : IRawTouchListener.Stub() {
@@ -82,7 +85,11 @@ class RawTouch(
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            if (binder == null || !binder.pingBinder()) return
+            if (binder == null || !binder.pingBinder()) {
+                Log.w(TAG, "Shizuku service connected with a dead binder")
+                report(false, "The Shizuku service didn't start; try turning raw touch off and on")
+                return
+            }
             val s = IRawTouchService.Stub.asInterface(binder)
             service = s
             if (penWanted) startPenOn(s)
@@ -168,6 +175,14 @@ class RawTouch(
             try { service?.stopPen() } catch (_: Exception) {}
             if (!wanted && !grabWanted) stop()
         }
+    }
+
+    private fun serviceVersion(): Int = try {
+        @Suppress("DEPRECATION")
+        val t = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        ((t / 1000) and 0x7fffffff).toInt()
+    } catch (_: Exception) {
+        SERVICE_VERSION
     }
 
     /** `dumpsys input` through the shell service, or null without Shizuku. Blocks briefly. */
