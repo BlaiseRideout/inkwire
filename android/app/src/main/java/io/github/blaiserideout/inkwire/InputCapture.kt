@@ -100,6 +100,7 @@ class InputCapture(private val bridge: NativeBridge) {
     private val lastFingerEventMs = HashMap<Int, Long>()  // id -> uptime of its latest event
     private var penInRangeSinceMs = 0L
     private val dropFrozenFingers = Runnable { cancelFrozenFingers() }
+    private val rawLogged = HashMap<Int, PalmClassifier.Kind>()  // last logged kind per raw contact
     private val lastSample = HashMap<Int, FloatArray>()  // id -> view x, y, pressure, major
     private val promotePending = Runnable { promotePendingContacts() }
 
@@ -504,13 +505,21 @@ class InputCapture(private val bridge: NativeBridge) {
      * tablet's own rejection: the pen near the screen makes the size check stricter instead.
      */
     fun onRawContacts(tUs: Long, contacts: List<RawContact>) {
-        if (!forwarding || !rawMode) return
+        if (!forwarding || !rawMode) {
+            if (contacts.any { it.down && it.id !in rawLogged }) {
+                Log.i(TAG, "raw contacts ignored: forwarding=$forwarding rawMode=$rawMode")
+            }
+            contacts.forEach { if (it.down) rawLogged[it.id] = PalmClassifier.Kind.PENDING else rawLogged.remove(it.id) }
+            return
+        }
         val tMs = tUs / 1000
         val nearPen = penTouching || penInRange
         val rows = ArrayList<Row>()
         val taps = ArrayList<Row>()
         val points = ArrayList<Triple<Int, Float, Float>>()
         if (suppressFingers) {
+            if (contacts.any { it.down && it.id !in rawLogged }) Log.i(TAG, "raw contacts held back after a menu hold")
+            contacts.forEach { if (it.down) rawLogged[it.id] = PalmClassifier.Kind.PENDING else rawLogged.remove(it.id) }
             if (contacts.none { it.down }) {
                 suppressFingers = false
                 palm.clear()
@@ -532,6 +541,12 @@ class InputCapture(private val bridge: NativeBridge) {
                 Log.i(TAG, "touchscreen flags contacts as palms while the pen is near; using our own check")
             }
             val kind = palm.update(id, tMs, mm(c.majorPx), mm(c.minorPx), firmwarePalm, nearPen)
+            if (rawLogged[id] != kind || lifting) {
+                // One line per contact state change: enough to see where touches go.
+                Log.i(TAG, "raw contact $id ${if (lifting) "up" else "down"} $kind penNear=$nearPen " +
+                    "penTouching=$penTouching palmFlag=${c.palm} major=${"%.1f".format(mm(c.majorPx))}mm")
+                if (lifting) rawLogged.remove(id) else rawLogged[id] = kind
+            }
             when {
                 kind == PalmClassifier.Kind.PALM -> {
                     if (activeFingers.remove(id)) rows += Row(id, Proto.TOUCH_CANCELLED, sample)
