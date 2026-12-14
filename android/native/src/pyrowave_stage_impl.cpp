@@ -67,7 +67,15 @@ public:
         // descriptor sets of a slot's decodes are recycled only once the slot
         // comes round again, after its fence was waited (see decode()).
         inkwire_pyrowave_device_init_frame_contexts(dev_, Compositor::kSlots);
-        fragment_path_ = pyrowave_decoder_device_prefers_fragment_path(dev_);
+        // PyroWave picks the fragment path on Mali and Adreno. Measured on the
+        // MovinkPad's Mali-G57 MC2 (tools/pyrowave_bench.cpp, 4:2:0, decodes
+        // paced at 90 Hz), compute is as fast or faster on the GPU (full
+        // screen 6.4 vs 6.3 ms, 1024x896 2.2 vs 2.5 ms, 512x512 1.5 vs 2.1 ms)
+        // and takes a third to half the CPU time to record (0.24-0.64 vs
+        // 0.6-1.6 ms). So Mali uses compute; Adreno keeps upstream's choice.
+        constexpr uint32_t kArmVendorId = 0x13B5;
+        fragment_path_ =
+            pyrowave_decoder_device_prefers_fragment_path(dev_) && ctx_->props.vendorID != kArmVendorId;
         MV_LOGI("PyroWave ready (%s path)", fragment_path_ ? "fragment" : "compute");
         return create_pipeline();
     }
