@@ -8,15 +8,20 @@
 // for each size, chroma format and decode path (fragment, as Inkwire uses on
 // Mali and Adreno, and compute), and prints GPU time per decode from Vulkan
 // timestamps, split into PyroWave's own stages (dequantize, inverse DWT), plus
-// CPU time to queue each decode. The fragment path also runs paced at 90 Hz
-// (one decode per frame, GPU idle in between), which shows how much the GPU's
-// clock governor slows decodes while streaming. `bytes` is the encoded size per frame
+// CPU time to parse, record and submit each decode. Each path also runs paced
+// at 90 Hz (one decode per frame, GPU idle in between, as while streaming);
+// back to back, frames overlap on the GPU and the timestamps overstate each
+// decode. Runs on the fastest cores, like the app's frame threads. `bytes` is the encoded size per frame
 // (default 230000: a 90 Hz frame on the MovinkPad's USB 2.0 link).
 //
 // Nothing here is Inkwire-specific beyond the synthetic picture, so numbers
 // from it can back a change proposed to PyroWave upstream.
 #include "pyrowave_c.cpp"  // PyroWave's C API, for its device and encoder internals
 
+#include <sched.h>
+#include <sys/resource.h>
+
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -104,7 +109,7 @@ bool encode(pyrowave_device dev, int w, int h, bool c420, size_t target, Encoded
 }
 
 void bench(Device &device, int w, int h, bool c420, bool fragment, bool paced, const Encoded &e, unsigned frames) {
-    const char *what = fragment ? (paced ? "fragment, 90 Hz" : "fragment") : "compute";
+    const char *what = fragment ? (paced ? "fragment, 90 Hz" : "fragment") : (paced ? "compute, 90 Hz" : "compute");
     Decoder dec;
     if (!dec.init(&device, w, h, c420 ? ChromaSubsampling::Chroma420 : ChromaSubsampling::Chroma444, fragment)) {
         std::printf("  %s path: decoder init failed\n", what);
@@ -122,15 +127,20 @@ void bench(Device &device, int w, int h, bool c420, bool fragment, bool paced, c
         views.planes[i] = &planes[i]->get_view();
     }
     device.timestamp_log_reset();
-    double cpu_us = 0;
+    using clk = std::chrono::steady_clock;
+    auto us = [](clk::time_point a, clk::time_point b) {
+        return std::chrono::duration<double, std::micro>(b - a).count();
+    };
+    double parse_us = 0, record_us = 0, submit_us = 0;
     for (unsigned f = 0; f < frames; f++) {
-        auto t0 = std::chrono::steady_clock::now();
+        auto t0 = clk::now();
         dec.clear();
         for (auto &p : e.packets) dec.push_packet(p.data(), p.size());
         if (!dec.decode_is_ready(false)) {
             std::printf("  %s path: incomplete frame\n", what);
             return;
         }
+        auto t1 = clk::now();
         auto cmd = device.request_command_buffer();
         cmd->begin_barrier_batch();
         for (auto &img : planes) {
@@ -149,8 +159,12 @@ void bench(Device &device, int w, int h, bool c420, bool fragment, bool paced, c
         dec.decode(*cmd, views);
         auto end = cmd->write_timestamp(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         device.register_time_interval("GPU", std::move(start), std::move(end), "Overall decode");
+        auto t2 = clk::now();
         device.submit(cmd);
-        cpu_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        auto t3 = clk::now();
+        parse_us += us(t0, t1);
+        record_us += us(t1, t2);
+        submit_us += us(t2, t3);
         device.next_frame_context();
         if (paced) {
             // One decode per 90 Hz frame, as while streaming: the GPU idles
@@ -161,15 +175,45 @@ void bench(Device &device, int w, int h, bool c420, bool fragment, bool paced, c
     }
     device.wait_idle();
     for (int i = 0; i < 4; i++) device.next_frame_context();
-    std::printf("  %s path: CPU %.0f us to queue a decode\n", what, cpu_us / frames);
+    std::printf("  %s path: CPU per decode: parse %.0f us, record %.0f us, submit %.0f us\n", what,
+                parse_us / frames, record_us / frames, submit_us / frames);
     device.timestamp_log([](const std::string &tag, const TimestampIntervalReport &r) {
         std::printf("    GPU %-16s %8.0f us\n", tag.c_str(), r.time_per_frame_context * 1e6);
     });
 }
 
+// Like the app's frame threads (session.cpp): display priority, fastest cores.
+void boost() {
+    setpriority(PRIO_PROCESS, 0, -8);
+    long top = 0;
+    std::vector<long> cap;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+        FILE *f = std::fopen(path, "re");
+        if (!f) break;
+        long v = 0;
+        if (std::fscanf(f, "%ld", &v) != 1) v = 0;
+        std::fclose(f);
+        cap.push_back(v);
+        top = std::max(top, v);
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int n = 0;
+    for (size_t c = 0; c < cap.size(); c++)
+        if (top > 0 && cap[c] * 5 >= top * 4) {
+            CPU_SET(int(c), &set);
+            n++;
+        }
+    if (n && size_t(n) < cap.size() && sched_setaffinity(0, sizeof(set), &set) == 0)
+        std::printf("on the %d fastest of %zu cores\n", n, cap.size());
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+    boost();
     const unsigned frames = argc > 1 ? unsigned(std::atoi(argv[1])) : 300;
     const size_t bytes = argc > 2 ? size_t(std::atol(argv[2])) : 230000;
     Util::register_thread_index(0);
@@ -195,9 +239,8 @@ int main(int argc, char **argv) {
             }
             std::printf("%dx%d %s, %zu bytes in %zu packets\n", s.w, s.h, c420 ? "4:2:0" : "4:4:4", e.bytes,
                         e.packets.size());
-            bench(device, s.w, s.h, c420, true, false, e, frames);
-            bench(device, s.w, s.h, c420, true, true, e, frames);
-            bench(device, s.w, s.h, c420, false, false, e, frames);
+            for (bool fragment : {true, false})
+                for (bool paced : {false, true}) bench(device, s.w, s.h, c420, fragment, paced, e, frames);
         }
     pyrowave_device_destroy(dev);
     return 0;
