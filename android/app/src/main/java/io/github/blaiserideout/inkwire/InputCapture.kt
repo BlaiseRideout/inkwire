@@ -506,7 +506,7 @@ class InputCapture(private val bridge: NativeBridge) {
      */
     fun onRawContacts(tUs: Long, contacts: List<RawContact>) {
         if (!forwarding || !rawMode) {
-            if (contacts.any { it.down && it.id !in rawLogged }) {
+            if (BuildConfig.DEBUG && contacts.any { it.down && it.id !in rawLogged }) {
                 Log.i(TAG, "raw contacts ignored: forwarding=$forwarding rawMode=$rawMode")
             }
             contacts.forEach { if (it.down) rawLogged[it.id] = PalmClassifier.Kind.PENDING else rawLogged.remove(it.id) }
@@ -518,7 +518,7 @@ class InputCapture(private val bridge: NativeBridge) {
         val taps = ArrayList<Row>()
         val points = ArrayList<Triple<Int, Float, Float>>()
         if (suppressFingers) {
-            if (contacts.any { it.down && it.id !in rawLogged }) Log.i(TAG, "raw contacts held back after a menu hold")
+            if (BuildConfig.DEBUG && contacts.any { it.down && it.id !in rawLogged }) Log.i(TAG, "raw contacts held back after a menu hold")
             contacts.forEach { if (it.down) rawLogged[it.id] = PalmClassifier.Kind.PENDING else rawLogged.remove(it.id) }
             if (contacts.none { it.down }) {
                 suppressFingers = false
@@ -541,8 +541,8 @@ class InputCapture(private val bridge: NativeBridge) {
                 Log.i(TAG, "touchscreen flags contacts as palms while the pen is near; using our own check")
             }
             val kind = palm.update(id, tMs, mm(c.majorPx), mm(c.minorPx), firmwarePalm, nearPen)
-            if (rawLogged[id] != kind || lifting) {
-                // One line per contact state change: enough to see where touches go.
+            if (BuildConfig.DEBUG && (rawLogged[id] != kind || lifting)) {
+                // Debug builds: one line per contact state change, to see where touches go.
                 Log.i(TAG, "raw contact $id ${if (lifting) "up" else "down"} $kind penNear=$nearPen " +
                     "penTouching=$penTouching palmFlag=${c.palm} major=${"%.1f".format(mm(c.majorPx))}mm")
                 if (lifting) rawLogged.remove(id) else rawLogged[id] = kind
