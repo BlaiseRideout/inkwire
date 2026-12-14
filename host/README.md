@@ -97,12 +97,18 @@ and new ones (set `tablet_apps = krita, clipstudio, ...` in
 `~/.config/inkwire/host.conf` to change the list, or `tablet_apps = none`). The pen, touch and
 pointer devices are mapped to it automatically.
 
+Holding the pen's lower side button turns the pen into the eraser tool, the
+same as flipping a pen to its eraser end, so Clip Studio Paint, Krita and other
+apps erase with it without per-app button settings. `eraser_button = 2` or `3`
+in host.conf moves this to another side button; `eraser_button = off` passes
+every side button through as a stylus button (`BTN_STYLUS`, `BTN_STYLUS2`, …).
+
 Under Hyprland, tapping with the pen's (lower) barrel button held is a right
 click on the tray, bars, launchers and other shell surfaces, which don't
 take tablet input (layers above windows that don't cover the whole monitor;
 full-screen overlays such as screen corners are click-through and ignored).
-The host logs "barrel tap on …: right click" each time. In app windows the button keeps its own meaning (Clip
-Studio Paint's hold-to-erase, for example). To get right clicks in some apps
+The host logs "barrel tap on …: right click" each time. In app windows the
+button keeps its own meaning (the eraser, above). To get right clicks in some apps
 as well, list their window classes, e.g. `barrel_right_click_apps = nautilus,
 firefox`; `barrel_right_click = off` turns it off.
 

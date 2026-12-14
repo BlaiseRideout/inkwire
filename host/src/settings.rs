@@ -81,6 +81,23 @@ pub fn barrel_right_click() -> bool {
     get("barrel_right_click").is_none_or(|v| v.trim() != "off")
 }
 
+/// The pen side button that switches to the eraser while held, as a
+/// `proto::pen::BUTTON*` bit: `eraser_button = 1` (lower, default), `2`,
+/// `3`, or `off` to pass every button through as a stylus button.
+pub fn eraser_button() -> u8 {
+    eraser_button_from(get("eraser_button").as_deref())
+}
+
+fn eraser_button_from(v: Option<&str>) -> u8 {
+    use crate::proto::pen;
+    match v.map(str::trim) {
+        None | Some("1") | Some("") => pen::BUTTON1,
+        Some("2") => pen::BUTTON2,
+        Some("3") => pen::BUTTON3,
+        _ => 0,
+    }
+}
+
 /// Window classes (case-insensitive substrings) that also get a right click
 /// for a barrel-button tap, e.g. `barrel_right_click_apps = nautilus, firefox`.
 /// Empty by default: in drawing apps the button keeps its own meaning.
@@ -163,4 +180,18 @@ pub fn host_id() -> Option<String> {
 
 pub fn set_host_id(id: &str) {
     set("host_id", id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::pen;
+
+    #[test]
+    fn eraser_button_setting() {
+        assert_eq!(eraser_button_from(None), pen::BUTTON1);
+        assert_eq!(eraser_button_from(Some(" 2 ")), pen::BUTTON2);
+        assert_eq!(eraser_button_from(Some("3")), pen::BUTTON3);
+        assert_eq!(eraser_button_from(Some("off")), 0);
+    }
 }
