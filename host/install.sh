@@ -92,11 +92,14 @@ command -v pgrep >/dev/null && switch_running_host
 if [ "$uinput" = 1 ]; then
     echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' |
         sudo tee /etc/udev/rules.d/60-inkwire-uinput.rules >/dev/null
+    sudo install -Dm644 data/90-inkwire-input.rules /etc/udev/rules.d/90-inkwire-input.rules
     sudo usermod -aG input "$USER"
     sudo udevadm control --reload && sudo udevadm trigger
     echo "Gave $USER access to /dev/uinput. Log out and back in for it to apply."
 elif [ ! -w /dev/uinput ]; then
     echo "Note: you can't write /dev/uinput yet, so pen and touch won't work. Run: $0 --uinput"
+elif ! cmp -s data/90-inkwire-input.rules /etc/udev/rules.d/90-inkwire-input.rules; then
+    echo "Note: touch is dropped while the pen hovers until the input udev rule is installed. Run: $0 --uinput"
 fi
 
 if [ "$usb" = 1 ]; then
