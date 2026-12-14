@@ -69,8 +69,14 @@ The host creates uinput devices, so your user needs write access to
 ```sh
 echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-inkwire-uinput.rules
 sudo usermod -aG input $USER   # then log out and back in
+sudo install -Dm644 data/90-inkwire-input.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 ```
+
+The second rule gives each Inkwire device its own libinput device group.
+Without it libinput may pair the virtual pen with the virtual touchscreen and
+drop every touch while the pen is in range ("touch arbitration"); Inkwire's
+own palm rejection on the tablet already handles that.
 
 ## Run
 

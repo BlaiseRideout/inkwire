@@ -1,0 +1,7 @@
+# Inkwire: give each of the host's virtual input devices (vendor 1209,
+# products 494b-4950) its own libinput device group. libinput pairs a pen and
+# a touchscreen in one group and turns the touchscreen off while the pen is in
+# range ("touch arbitration"). Inkwire does palm rejection on the tablet, so
+# touches while the pen hovers must get through. Sorted after libinput's
+# 80-libinput-device-groups.rules so it wins. Installed by `install.sh --uinput`.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="1209", ATTRS{id/product}=="494[b-f]|4950", ENV{LIBINPUT_DEVICE_GROUP}="inkwire/$attr{device/id/product}"

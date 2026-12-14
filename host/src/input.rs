@@ -15,6 +15,10 @@ use evdev::{
 };
 use std::collections::{BTreeSet, HashMap};
 
+// Each device has its own `phys` (and the udev rule in data/ gives each its
+// own LIBINPUT_DEVICE_GROUP): libinput treats a pen and a touchscreen in one
+// group as one tablet and turns the touchscreen off while the pen is in
+// range ("touch arbitration"), which dropped touches during hover.
 pub const VENDOR: u16 = 0x1209; // pid.codes open-source vendor id
 pub const PRODUCT_PEN: u16 = 0x494b;
 pub const PRODUCT_TOUCH: u16 = 0x494c;
@@ -173,6 +177,7 @@ impl Injector {
                 "opening /dev/uinput (are you in the 'input' group / is the udev rule installed?)",
             )?
             .name(PEN_NAME)
+            .with_phys(c"inkwire/pen")?
             .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_PEN, 1))
             .with_properties(&direct)?
             .with_keys(&pen_keys)?
@@ -188,6 +193,7 @@ impl Injector {
         touch_keys.insert(KeyCode::BTN_TOUCH);
         let touch = VirtualDevice::builder()?
             .name(TOUCH_NAME)
+            .with_phys(c"inkwire/touch")?
             .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_TOUCH, 1))
             .with_properties(&direct)?
             .with_keys(&touch_keys)?
@@ -208,6 +214,7 @@ impl Injector {
         }
         let keys = VirtualDevice::builder()?
             .name(KEYS_NAME)
+            .with_phys(c"inkwire/keys")?
             .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_KEYS, 1))
             .with_keys(&all_keys)?
             .build()?;
@@ -229,6 +236,7 @@ impl Injector {
         // with absolute motion, which compositors map to an output.
         let pointer = VirtualDevice::builder()?
             .name(POINTER_NAME)
+            .with_phys(c"inkwire/pointer")?
             .input_id(InputId::new(
                 BusType::BUS_VIRTUAL,
                 VENDOR,
@@ -247,6 +255,7 @@ impl Injector {
         }
         let keyboard = VirtualDevice::builder()?
             .name(KEYBOARD_NAME)
+            .with_phys(c"inkwire/keyboard")?
             .input_id(InputId::new(
                 BusType::BUS_VIRTUAL,
                 VENDOR,
@@ -273,6 +282,7 @@ impl Injector {
         }
         let mouse = VirtualDevice::builder()?
             .name(MOUSE_NAME)
+            .with_phys(c"inkwire/mouse")?
             .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_MOUSE, 1))
             .with_keys(&mouse_keys)?
             .with_relative_axes(&mouse_rel)?
