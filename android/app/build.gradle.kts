@@ -84,7 +84,7 @@ android {
     packaging { jniLibs { useLegacyPackaging = false } }
 
     // IRawTouchService: the optional raw touchscreen reader that runs under Shizuku.
-    buildFeatures { aidl = true }
+    buildFeatures { aidl = true; buildConfig = true }
 }
 
 kotlin {
