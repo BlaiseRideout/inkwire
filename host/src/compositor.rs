@@ -60,19 +60,31 @@ pub struct LayoutRect {
     pub h: i32,
 }
 
-/// Default spot for the tablet's monitor: centred under the widest monitor
-/// (the main one on most desks, e.g. an ultrawide), touching whatever is
-/// directly above it. Hyprland's "auto-center-down" puts it under the whole
-/// layout instead, so a taller monitor elsewhere (a portrait one) leaves a gap
-/// under the main monitor that the cursor can't cross.
-pub fn below_main(monitors: &[LayoutRect], w: i32) -> (i32, i32) {
+/// Horizontal alignment under the widest monitor for [`below_main`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BelowAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Default spot for the tablet's monitor: under the widest monitor (the main
+/// one on most desks, e.g. an ultrawide), aligned left/center/right and
+/// touching whatever is directly above it. Hyprland's "auto-center-down" puts
+/// it under the whole layout instead, so a taller monitor elsewhere (a portrait
+/// one) leaves a gap under the main monitor that the cursor can't cross.
+pub fn below_main(monitors: &[LayoutRect], w: i32, align: BelowAlign) -> (i32, i32) {
     let Some(main) = monitors
         .iter()
         .max_by_key(|m| (m.w, m.h, std::cmp::Reverse(m.x)))
     else {
         return (0, 0);
     };
-    let x = main.x + (main.w - w) / 2;
+    let x = match align {
+        BelowAlign::Left => main.x,
+        BelowAlign::Center => main.x + (main.w - w) / 2,
+        BelowAlign::Right => main.x + main.w - w,
+    };
     // Flush with the lowest monitor above the tablet's span, so it overlaps none.
     let y = monitors
         .iter()
@@ -226,15 +238,36 @@ mod sway {
         };
         let (x, y) = match spec.position {
             Some(p) => p,
-            None => (
-                conn.get_outputs()?
+            None => {
+                let others: Vec<LayoutRect> = conn
+                    .get_outputs()?
                     .iter()
                     .filter(|o| o.active && o.name != name)
-                    .map(|o| o.rect.x + o.rect.width)
-                    .max()
-                    .unwrap_or(0),
-                0,
-            ),
+                    .map(|o| LayoutRect {
+                        x: o.rect.x,
+                        y: o.rect.y,
+                        w: o.rect.width,
+                        h: o.rect.height,
+                    })
+                    .collect();
+                let w = (spec.width as f64 / spec.scale).round() as i32;
+                match crate::settings::position() {
+                    Some(crate::settings::Position::Exact(x, y)) => (x, y),
+                    Some(crate::settings::Position::BelowLeft) => {
+                        below_main(&others, w, BelowAlign::Left)
+                    }
+                    Some(crate::settings::Position::BelowCenter) => {
+                        below_main(&others, w, BelowAlign::Center)
+                    }
+                    Some(crate::settings::Position::BelowRight) => {
+                        below_main(&others, w, BelowAlign::Right)
+                    }
+                    None => (
+                        others.iter().map(|o| o.x + o.w).max().unwrap_or(0),
+                        0,
+                    ),
+                }
+            }
         };
         let hz = spec.refresh_mhz as f64 / 1000.0;
         let r = (|| {
@@ -362,12 +395,14 @@ mod hypr {
 
     pub fn set_refresh(name: &str, w: u32, h: u32, hz: f64, scale: f64) -> Result<()> {
         let mode = format!("{w}x{h}@{hz:.3}");
+        let pos = APPLIED_POS.lock().unwrap().clone();
+        let legacy_pos = pos.as_deref().unwrap_or("auto-right");
         set_monitor(
             name,
             &mode,
-            None,
+            pos.as_deref(),
             scale,
-            &format!("{name},{mode},auto-right,{scale}"),
+            &format!("{name},{mode},{legacy_pos},{scale}"),
         )
     }
 
@@ -385,6 +420,9 @@ mod hypr {
     // catch-all mode and unmap the pen. Watch the event socket and apply
     // ours again after each reload.
     static REAPPLY: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Position applied by `create`, kept so `set_refresh` doesn't drop it
+    /// (Hyprland replaces the monitor rule wholesale on each `hl.monitor`).
+    static APPLIED_POS: Mutex<Option<String>> = Mutex::new(None);
 
     fn remember(lua: &str) {
         // One entry per target: a later rule for the same output or device
@@ -403,6 +441,7 @@ mod hypr {
 
     pub fn forget_rules() {
         REAPPLY.lock().unwrap().clear();
+        *APPLIED_POS.lock().unwrap() = None;
         *TABLET.lock().unwrap() = None;
         MOVED.lock().unwrap().clear();
     }
@@ -688,7 +727,7 @@ mod hypr {
     }
 
     /// `below_main` over the other enabled monitors.
-    fn default_position(name: &str, spec: &OutputSpec) -> Option<(i32, i32)> {
+    fn default_position(name: &str, spec: &OutputSpec, align: BelowAlign) -> Option<(i32, i32)> {
         let rects: Vec<LayoutRect> = monitors()
             .ok()?
             .iter()
@@ -711,7 +750,7 @@ mod hypr {
             return None;
         }
         let w = (spec.width as f64 / spec.scale).round() as i32;
-        Some(below_main(&rects, w))
+        Some(below_main(&rects, w, align))
     }
 
     pub fn monitors() -> Result<Vec<serde_json::Value>> {
@@ -733,10 +772,20 @@ mod hypr {
                 }
             }
         };
-        let user_pos = spec
-            .position
-            .or_else(|| default_position(&name, spec))
-            .map(|(x, y)| format!("{x}x{y}"));
+        let resolved = spec.position.or_else(|| match crate::settings::position() {
+            Some(crate::settings::Position::Exact(x, y)) => Some((x, y)),
+            Some(crate::settings::Position::BelowLeft) => {
+                default_position(&name, spec, BelowAlign::Left)
+            }
+            Some(crate::settings::Position::BelowRight) => {
+                default_position(&name, spec, BelowAlign::Right)
+            }
+            Some(crate::settings::Position::BelowCenter) | None => {
+                default_position(&name, spec, BelowAlign::Center)
+            }
+        });
+        let user_pos = resolved.map(|(x, y)| format!("{x}x{y}"));
+        *APPLIED_POS.lock().unwrap() = user_pos.clone();
         let pos = user_pos.clone().unwrap_or_else(|| "auto-right".into());
         let hz = spec.refresh_mhz as f64 / 1000.0;
         let rule = format!(
@@ -793,21 +842,29 @@ mod tests {
     fn tablet_goes_flush_under_the_ultrawide_not_under_the_portrait_monitor() {
         // Portrait 1080x1920 on the left, 5120x1440 ultrawide beside it.
         let mons = [r(0, 0, 1080, 1920), r(1080, 240, 5120, 1440)];
-        let (x, y) = below_main(&mons, 2200);
+        let (x, y) = below_main(&mons, 2200, BelowAlign::Center);
         assert_eq!(x, 1080 + (5120 - 2200) / 2);
         assert_eq!(y, 240 + 1440); // touching the ultrawide's bottom edge
+    }
+
+    #[test]
+    fn tablet_below_right_meets_portrait_monitor_without_overlapping() {
+        // 5120x1440 ultrawide at 0x100, portrait 1080x1920 to its right at 5120x0.
+        let mons = [r(0, 100, 5120, 1440), r(5120, 0, 1080, 1920)];
+        assert_eq!(below_main(&mons, 2200, BelowAlign::Right), (2920, 1540));
+        assert_eq!(below_main(&mons, 2200, BelowAlign::Left), (0, 1540));
     }
 
     #[test]
     fn tablet_never_overlaps_a_monitor_above_it() {
         // A portrait monitor reaching under the main one's left end.
         let mons = [r(0, 0, 2560, 1440), r(-500, 0, 1080, 1920)];
-        let (x, y) = below_main(&mons, 2200);
+        let (x, y) = below_main(&mons, 2200, BelowAlign::Center);
         assert_eq!((x, y), (180, 1920));
     }
 
     #[test]
     fn no_monitors() {
-        assert_eq!(below_main(&[], 100), (0, 0));
+        assert_eq!(below_main(&[], 100, BelowAlign::Center), (0, 0));
     }
 }

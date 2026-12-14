@@ -92,11 +92,11 @@ inkwire-host --help
 The virtual monitor appears to the right of your other monitors (`--position X,Y`
 to change) and is removed when the host exits.
 
-Hyprland: the monitor is `INKWIRE-1`. The host sets its mode to the tablet's;
-its **position** comes from your own rule if you have one (e.g.
-`hl.monitor({ output = "INKWIRE-1", position = "auto-center-down" })` in
-`hyprland.lua`), else `--position`, else Hyprland's `auto`. You can also give it
-workspaces (`hl.workspace_rule({ workspace = "9", monitor = "INKWIRE-1" })`).
+Hyprland: the monitor is `INKWIRE-1`. The host sets its mode to the tablet's
+and places it centred flush under the widest monitor by default. Set `position`
+in `~/.config/inkwire/host.conf` (`below-left`, `below-center`, `below-right`,
+or `X,Y` / `XxY`) or pass `--position X,Y` to change where it lands. You can
+also give it workspaces (`hl.workspace_rule({ workspace = "9", monitor = "INKWIRE-1" })`).
 Rules the host sets are applied again after every config reload. While the tablet monitor exists, Krita and
 Clip Studio Paint windows are moved to its workspace, both ones already open
 and new ones (set `tablet_apps = krita, clipstudio, ...` in

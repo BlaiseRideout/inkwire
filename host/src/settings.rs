@@ -182,6 +182,44 @@ pub fn set_host_id(id: &str) {
     set("host_id", id);
 }
 
+/// Where to place the virtual monitor (`position = below-center | below-right |
+/// below-left | X,Y | XxY` in `~/.config/inkwire/host.conf`). Overridden by
+/// `--position`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    BelowLeft,
+    BelowCenter,
+    BelowRight,
+    Exact(i32, i32),
+}
+
+pub fn position() -> Option<Position> {
+    let v = get("position")?;
+    match parse_position(&v) {
+        Some(p) => Some(p),
+        None => {
+            warn!("host.conf position: unrecognized value {v:?}");
+            None
+        }
+    }
+}
+
+fn parse_position(v: &str) -> Option<Position> {
+    let t = v.trim().to_lowercase();
+    match t.as_str() {
+        "below-left" => Some(Position::BelowLeft),
+        "below-center" | "below-centre" => Some(Position::BelowCenter),
+        "below-right" => Some(Position::BelowRight),
+        _ => {
+            let (x, y) = t.split_once(',').or_else(|| t.split_once('x'))?;
+            Some(Position::Exact(
+                x.trim().parse().ok()?,
+                y.trim().parse().ok()?,
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +231,16 @@ mod tests {
         assert_eq!(eraser_button_from(Some(" 2 ")), pen::BUTTON2);
         assert_eq!(eraser_button_from(Some("3")), pen::BUTTON3);
         assert_eq!(eraser_button_from(Some("off")), 0);
+    }
+
+    #[test]
+    fn position_setting() {
+        assert_eq!(parse_position("below-left"), Some(Position::BelowLeft));
+        assert_eq!(parse_position("below-center"), Some(Position::BelowCenter));
+        assert_eq!(parse_position(" below-right "), Some(Position::BelowRight));
+        assert_eq!(parse_position("2920,1540"), Some(Position::Exact(2920, 1540)));
+        assert_eq!(parse_position("2920x1540"), Some(Position::Exact(2920, 1540)));
+        assert_eq!(parse_position("-100,200"), Some(Position::Exact(-100, 200)));
+        assert_eq!(parse_position("invalid"), None);
     }
 }
