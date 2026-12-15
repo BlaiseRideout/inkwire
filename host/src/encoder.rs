@@ -163,6 +163,13 @@ pub struct Encoder {
     /// pixels went through since they were last sent; each can be off by
     /// up to half a pixel, so this caps how far they drift.
     drift: Vec<u8>,
+    /// Per tile: the device still shows an older picture (a striped part of
+    /// a frame never arrived; see [`Encoder::mark_lost`]). Sent again with the next frame,
+    /// or by [`Encoder::resend_lost`], as one atomic update like fresh
+    /// content (PyroWave if it doesn't fit), never trickled out as
+    /// refinement: a lost half of a full-screen change came back block by
+    /// block over a second or two.
+    lost: Vec<bool>,
     /// Shift of the last COPY: where the next pan search looks first.
     last_shift: Option<(i32, i32)>,
     pyro: Option<EncoderCache>,
@@ -238,6 +245,7 @@ impl Encoder {
             lossy: vec![false; n],
             age: vec![0; n],
             drift: vec![0; n],
+            lost: vec![false; n],
             last_shift: None,
             pyro,
             pyro_chroma: if chroma444 {
@@ -419,6 +427,10 @@ impl Encoder {
                 self.age[i] = 0;
             }
         }
+        // Lost areas go again with this frame, like fresh content.
+        for (c, l) in changed.iter_mut().zip(self.lost.iter_mut()) {
+            *c |= std::mem::take(l);
+        }
         for (i, ch) in changed.iter().enumerate() {
             if *ch {
                 self.age[i] = 0;
@@ -429,8 +441,48 @@ impl Encoder {
         }
         stats.changed_tiles = changed.iter().filter(|c| **c).count();
 
+        let updates = self.send_changed(&changed, frame.gpu, budget, copy, &mut stats);
+        stats.encode_us = crate::proto::now_us() - t0;
+        (updates, full, stats)
+    }
+
+    /// Areas marked lost (see `lost`) are waiting to be sent again.
+    pub fn has_lost(&self) -> bool {
+        self.lost.iter().any(|l| *l)
+    }
+
+    /// No new capture, but areas were lost: send them again now, from the
+    /// shadow, as one frame's worth of updates (lossless if they fit
+    /// `budget`, else PyroWave per cluster, refined later).
+    pub fn resend_lost(&mut self, budget: usize) -> (Vec<Update>, EncodeStats) {
+        let t0 = crate::proto::now_us();
+        let mut stats = EncodeStats::default();
+        let changed: Vec<bool> = self.lost.iter_mut().map(std::mem::take).collect();
+        for (i, c) in changed.iter().enumerate() {
+            if *c {
+                self.age[i] = 0;
+                self.drift[i] = 0;
+            }
+        }
+        stats.changed_tiles = changed.iter().filter(|c| **c).count();
+        let updates = self.send_changed(&changed, None, budget, None, &mut stats);
+        stats.encode_us = crate::proto::now_us() - t0;
+        (updates, stats)
+    }
+
+    /// Steps 3-5 of [`Encoder::encode`]: updates for the `changed` tiles
+    /// (whose pixels are in the shadow; `gpu` holds the same picture if
+    /// given), after `copy`, plus refinement with what's left of `budget`.
+    fn send_changed(
+        &mut self,
+        changed: &[bool],
+        gpu: Option<GpuFrame>,
+        budget: usize,
+        copy: Option<Update>,
+        stats: &mut EncodeStats,
+    ) -> Vec<Update> {
         // 3. Group changed tiles into clusters; lossless runs per cluster.
-        let (label, boxes) = self.clusters(&changed);
+        let (label, boxes) = self.clusters(changed);
         let tl = crate::proto::now_us();
         // One pass over all clusters' runs (one pool dispatch, not one per
         // cluster); a run never crosses from one cluster into another.
@@ -487,7 +539,7 @@ impl Encoder {
                     }
                     // Bands of a split region: only the tiles inside each band.
                     let mask = self.mask(r, |i| label[i] == k as u16);
-                    match self.encode_pyro(frame.gpu, r, share.max(16 * 1024), mask) {
+                    match self.encode_pyro(gpu, r, share.max(16 * 1024), mask) {
                         Ok(u) => {
                             stats.pyro_bytes += u.wire_len();
                             cost[k] = 0;
@@ -539,8 +591,7 @@ impl Encoder {
             updates.extend(refine);
         }
 
-        stats.encode_us = crate::proto::now_us() - t0;
-        (updates, full, stats)
+        updates
     }
 
     /// The screen has been still for a while: every tile counts as settled,
@@ -559,7 +610,7 @@ impl Encoder {
             return vec![];
         }
         let ready: Vec<bool> = (0..self.lossy.len())
-            .map(|i| self.lossy[i] && self.age[i] >= REFINE_AFTER_FRAMES)
+            .map(|i| self.lossy[i] && !self.lost[i] && self.age[i] >= REFINE_AFTER_FRAMES)
             .collect();
         let runs = self.runs(|i| ready[i]);
         // Compress in parallel batches and stop once the budget is used, so
@@ -588,10 +639,22 @@ impl Encoder {
         out
     }
 
-    /// The device may not hold what was last sent for `r` (the frame or
-    /// refinement carrying it was lost with a link): mark those tiles lossy
-    /// and settled, so refinement re-sends them losslessly.
+    /// The device may not hold what was last sent for `r` (refinement
+    /// carrying it was lost with a link): mark those tiles lossy and
+    /// settled, so refinement re-sends them losslessly.
     pub fn mark_unconfirmed(&mut self, r: &Rect) {
+        self.mark(r, false);
+    }
+
+    /// A frame's fresh content for `r` never reached the device (a striped
+    /// part that missed its deadline and was dropped): the device still
+    /// shows the old picture there. Sent again with the next frame, or by
+    /// [`Encoder::resend_lost`], as one update like fresh content.
+    pub fn mark_lost(&mut self, r: &Rect) {
+        self.mark(r, true);
+    }
+
+    fn mark(&mut self, r: &Rect, lost: bool) {
         if r.w == 0 || r.h == 0 || r.x >= self.width || r.y >= self.height {
             return;
         }
@@ -604,6 +667,7 @@ impl Encoder {
                 let i = (row * self.cols + col) as usize;
                 self.lossy[i] = true;
                 self.age[i] = self.age[i].max(REFINE_AFTER_FRAMES);
+                self.lost[i] |= lost;
             }
         }
     }
@@ -1710,6 +1774,38 @@ mod tests {
             w: 10,
             h: 10,
         });
+        assert_eq!(enc.lossy_tiles(), 0);
+    }
+
+    #[test]
+    fn lost_areas_are_resent_whole_not_refined() {
+        let (w, h) = (200u32, 130u32);
+        let img = vec![7u8; (w * h * 4) as usize];
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        // A striped part for (70,10) 60x60 never arrived: tiles (1,0),(2,0),(1,1),(2,1).
+        let lost = Rect {
+            x: 70,
+            y: 10,
+            w: 60,
+            h: 60,
+        };
+        enc.mark_lost(&lost);
+        assert!(enc.has_lost());
+        // Not trickled out as refinement (over Wi-Fi, a run at a time)...
+        assert!(enc.refinement(usize::MAX).is_empty());
+        // ...but sent in one go.
+        let (u, st) = enc.resend_lost(usize::MAX);
+        assert_eq!(st.changed_tiles, 4);
+        assert_eq!(u.len(), 2); // one run per tile row
+        assert!(!enc.has_lost());
+        assert_eq!(enc.lossy_tiles(), 0);
+        // With a new capture, lost areas go with that frame instead.
+        enc.mark_lost(&lost);
+        let (u, _, st) = enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        assert_eq!(st.changed_tiles, 4);
+        assert_eq!(u.len(), 2);
+        assert!(!enc.has_lost());
         assert_eq!(enc.lossy_tiles(), 0);
     }
 
