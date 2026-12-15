@@ -3,6 +3,7 @@ package io.github.blaiserideout.inkwire
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.FileInputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -16,27 +17,53 @@ import java.nio.ByteOrder
  *
  * Reads only; Android keeps getting the same events.
  */
-class RawTouchService : IRawTouchService.Stub() {
+class RawTouchService(
+    /**
+     * Null as a Shizuku user service (this process runs as the shell user). Set when the
+     * app runs this class in its own process because the user service can't start: nodes
+     * are then read and commands run through Shizuku shell processes (see [RawTouch]).
+     */
+    private val shell: Shell? = null,
+) : IRawTouchService.Stub() {
+    /** Node and command access for the in-app fallback (see [RawTouch]). */
+    interface Shell {
+        /** A stream of the node's raw bytes; closing it ends the reader process. */
+        fun open(path: String): InputStream
+        /** Runs a command, returning its output (stderr included). */
+        fun run(vararg cmd: String): String
+    }
+
     private val readers = ArrayList<Thread>()
-    private val streams = ArrayList<FileInputStream>()
+    private val streams = ArrayList<InputStream>()
     @Volatile private var running = false
     private var penReader: Thread? = null
-    private var penStream: FileInputStream? = null
+    private var penStream: InputStream? = null
     @Volatile private var penRunning = false
 
     override fun destroy() {
         stop()
         stopPen()
         stopGrab()
-        System.exit(0)
+        if (shell == null) System.exit(0)  // never in the app's own process
     }
+
+    private fun open(path: String): InputStream = shell?.open(path) ?: FileInputStream(path)
+
+    private fun run(vararg cmd: String): String {
+        shell?.let { return it.run(*cmd) }
+        val p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        p.waitFor()
+        return out
+    }
+
+    /** struct input_event is 24 bytes for a 64-bit reader (the shell's own tools are). */
+    private val is64 = if (shell != null) android.os.Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+        else android.os.Process.is64Bit()
 
     private fun devices(): Pair<List<EvdevInfo.Device>, String> {
         val text = try {
-            val p = ProcessBuilder("getevent", "-p").redirectErrorStream(true).start()
-            val out = p.inputStream.bufferedReader().readText()
-            p.waitFor()
-            out
+            run("getevent", "-p")
         } catch (e: Exception) {
             return emptyList<EvdevInfo.Device>() to "can't run getevent: ${e.message}"
         }
@@ -44,10 +71,7 @@ class RawTouchService : IRawTouchService.Stub() {
     }
 
     override fun dumpInput(): String = try {
-        val p = ProcessBuilder("dumpsys", "input").redirectErrorStream(true).start()
-        val out = p.inputStream.bufferedReader().readText()
-        p.waitFor()
-        out
+        run("dumpsys", "input")
     } catch (e: Exception) {
         "can't run dumpsys input: ${e.message}"
     }
@@ -58,7 +82,7 @@ class RawTouchService : IRawTouchService.Stub() {
         val (all, err) = devices()
         if (err.isNotEmpty()) return err
         val dev = all.firstOrNull { it.isPen } ?: return "no pen digitizer found in /dev/input"
-        val input = try { FileInputStream(dev.path) } catch (e: Exception) { return "can't open ${dev.path}: ${e.message}" }
+        val input = try { open(dev.path) } catch (e: Exception) { return "can't open ${dev.path}: ${e.message}" }
         penStream = input
         penRunning = true
         Log.i(TAG, "reading pen ${dev.path} (${dev.name})")
@@ -79,8 +103,7 @@ class RawTouchService : IRawTouchService.Stub() {
         penReader = null
     }
 
-    private fun penLoop(dev: EvdevInfo.Device, input: FileInputStream, l: IRawTouchListener) {
-        val is64 = android.os.Process.is64Bit()
+    private fun penLoop(dev: EvdevInfo.Device, input: InputStream, l: IRawTouchListener) {
         val size = if (is64) 24 else 16
         val buf = ByteArray(size * 64)
         val bb = ByteBuffer.wrap(buf).order(ByteOrder.nativeOrder())
@@ -155,7 +178,7 @@ class RawTouchService : IRawTouchService.Stub() {
         running = true
         for ((i, dev) in touch.withIndex()) {
             val input = try {
-                FileInputStream(dev.path)
+                open(dev.path)
             } catch (e: Exception) {
                 running = false
                 closeAll()
@@ -191,9 +214,8 @@ class RawTouchService : IRawTouchService.Stub() {
         var x = 0; var y = 0; var major = 0; var minor = 0; var pressure = 0; var tool = 0
     }
 
-    private fun readLoop(index: Int, dev: EvdevInfo.Device, input: FileInputStream, l: IRawTouchListener) {
+    private fun readLoop(index: Int, dev: EvdevInfo.Device, input: InputStream, l: IRawTouchListener) {
         // struct input_event: timeval (2 longs on 64-bit), u16 type, u16 code, s32 value.
-        val is64 = android.os.Process.is64Bit()
         val size = if (is64) 24 else 16
         val buf = ByteArray(size * 64)
         val bb = ByteBuffer.wrap(buf).order(ByteOrder.nativeOrder())
@@ -317,6 +339,8 @@ class RawTouchService : IRawTouchService.Stub() {
 
     @Synchronized
     override fun startGrab(listener: IRawTouchListener): String {
+        // EVIOCGRAB needs the node open in this process; a shell reader can't grab.
+        if (shell != null) return "needs Shizuku's helper service, which couldn't start"
         stopGrab()
         val err = EvdevGrab.load()
         if (err.isNotEmpty()) return err

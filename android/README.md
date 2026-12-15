@@ -72,6 +72,13 @@ the touchscreen" reads the touchscreen's `/dev/input/event*` node instead, throu
 size/shape check is always on, stricter while the pen is near. Needs Shizuku installed and
 started (wireless debugging or adb), and its permission for Inkwire.
 
+Shizuku 13.6.0 can't start user services on some MediaTek tablets, the MovinkPad included
+(the helper crashes in `LoadedApk.makeApplicationInner`; Shizuku issue #1198; 13.5.4 works).
+If the helper hasn't connected after 5 s, Inkwire runs `RawTouchService` in its own process
+and reads the nodes through Shizuku shell processes (`cat /dev/input/eventN`). Raw touch and
+the calibration pen stream still work; grabbing a Bluetooth/USB keyboard and mouse doesn't,
+and the settings status line says so.
+
 ## Touch and pen calibration
 
 Settings > "Calibrate touch and pen…" (`CalibrationView`, maths in `Calibration`). Touch each
