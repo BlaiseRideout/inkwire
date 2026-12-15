@@ -24,7 +24,16 @@ pub struct LinkModel {
     pub latency_us: f64,
     /// Bytes already queued ahead of this frame on the link.
     pub backlog: usize,
+    /// Most bytes of one frame to put on the link (see [`COLD_BYTES`]).
+    pub max_bytes: usize,
 }
+
+/// Per-frame cap on a Wi-Fi link that has carried little lately. After a
+/// still screen the link has been idle: the TCP window has shrunk and the
+/// tablet's radio may be dozing, so the first big part (half of a
+/// full-screen change) took far longer than the model said and was lost.
+/// Small parts warm it up within a few frames of motion.
+pub const COLD_BYTES: usize = 32 * 1024;
 
 impl LinkModel {
     fn start_us(&self) -> f64 {
@@ -48,11 +57,13 @@ pub fn assign(sizes: &[Option<usize>], usb: LinkModel, wifi: LinkModel) -> Vec<b
     order.sort_by_key(|&i| std::cmp::Reverse(sizes[i].unwrap()));
     let mut t_usb = usb.start_us();
     let mut t_wifi = wifi.start_us();
+    let mut on_wifi = 0;
     for i in order {
         let n = sizes[i].unwrap();
         let (fu, fw) = (t_usb + usb.us(n), t_wifi + wifi.us(n));
-        if fw < fu {
+        if fw < fu && on_wifi + n <= wifi.max_bytes {
             out[i] = true;
+            on_wifi += n;
             t_wifi = fw;
         } else {
             t_usb = fu;
@@ -65,7 +76,7 @@ pub fn assign(sizes: &[Option<usize>], usb: LinkModel, wifi: LinkModel) -> Vec<b
 /// its latency: added to USB's budget while striping.
 pub fn wifi_budget(interval_us: f64, wifi: LinkModel) -> usize {
     let usable = (interval_us - wifi.start_us()).max(0.0);
-    (usable * wifi.bps / 8e6 * 0.7) as usize
+    ((usable * wifi.bps / 8e6 * 0.7) as usize).min(wifi.max_bytes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,11 +250,13 @@ mod tests {
         bps: 300e6,
         latency_us: 300.0,
         backlog: 0,
+        max_bytes: usize::MAX,
     };
     const WIFI: LinkModel = LinkModel {
         bps: 200e6,
         latency_us: 2500.0,
         backlog: 0,
+        max_bytes: usize::MAX,
     };
 
     #[test]
@@ -276,6 +289,25 @@ mod tests {
         let fu = USB.latency_us + USB.us(40_000 * (16 - w));
         let fw = WIFI.latency_us + WIFI.us(40_000 * w);
         assert!((fu - fw).abs() < USB.us(40_000) + WIFI.us(40_000));
+    }
+
+    #[test]
+    fn cold_wifi_gets_only_a_small_part() {
+        let cold = LinkModel {
+            max_bytes: COLD_BYTES,
+            ..WIFI
+        };
+        let sizes: Vec<Option<usize>> = (0..40).map(|_| Some(10_000)).collect();
+        let on = assign(&sizes, USB, cold);
+        let wifi: usize = on
+            .iter()
+            .zip(&sizes)
+            .filter(|(w, _)| **w)
+            .map(|(_, s)| s.unwrap())
+            .sum();
+        assert!(wifi > 0 && wifi <= COLD_BYTES, "{wifi}");
+        assert!(assign(&sizes, USB, WIFI).iter().filter(|w| **w).count() > 4);
+        assert!(wifi_budget(11_111.0, cold) <= COLD_BYTES);
     }
 
     #[test]

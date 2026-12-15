@@ -845,7 +845,10 @@ The host splits a frame's updates between the primary and the aux stream so
 the frame is complete as early as possible: each update, largest first, goes
 to the stream that would finish it sooner, given its throughput, half its
 best round trip, how late earlier striped parts were, and what it already
-has queued. Small frames therefore stay on the primary entirely. Since an
+has queued. Small frames therefore stay on the primary entirely. While the
+aux stream has carried little lately (under 128 KiB in the last 250 ms, as
+after a still screen: its TCP window has shrunk and the device's radio may
+be dozing), at most 32 KiB of a frame goes on it. Since an
 update goes whole over one stream, the host gives no `PYROWAVE` more bytes
 than one stream delivers in a frame interval, and cuts a region bigger than
 that into two rectangles (one per stream, along its longer side, at a
@@ -860,8 +863,12 @@ waits until all `aux_updates` have arrived or `aux_wait_us` has passed
 the primary part (same non-overlap rules as §5.1), presents, and reports
 `aux_missing` and `aux_done_us` in `FRAME_ACK`. `STRIPE`s for another
 `config_id` are dropped. The host re-sends the areas of a frame with
-`aux_missing > 0` losslessly, like refinement, and does the same for the
-striped areas of unacknowledged frames if the aux stream drops. A device must
+`aux_missing > 0` like fresh content: all of them in one frame on the
+primary right away (or with the next captured frame), lossless if that fits
+the primary's budget, else `PYROWAVE` refined later; never a tile run at a
+time as refinement, which showed a lost half of a full-screen change filling
+in block by block. If the aux stream drops, the striped areas of
+unacknowledged frames are re-sent as refinement. A device must
 not block reading the aux stream while a frame waits for its striped part.
 
 A `STRIPE` for a frame that was already presented is *late*. A device may
@@ -871,8 +878,9 @@ touched its cells, dropped otherwise. A device that does this sets bit 0 of
 the frame's `FRAME_ACK` flags, and reports each late `STRIPE` of that frame
 with `STRIPE_LATE` (D→H, on the primary, after that `FRAME_ACK`): `u32
 frame_id`, `u8 applied` (1 = shown, 0 = dropped), `u8[3]` reserved. A late
-`PYROWAVE` part is reported as dropped. For a frame with that bit set, the
-host waits for the reports before re-sending: once all `aux_missing` parts
+`PYROWAVE` part is reported as dropped, so the host re-sends a missed
+frame's `PYROWAVE` areas at once. For its lossless areas, the host waits for
+the reports before re-sending: once all `aux_missing` parts
 are reported applied, nothing is re-sent; on the first dropped one, or if
 they haven't all come within 100 ms of the `FRAME_ACK`, it re-sends the
 frame's striped areas as above. (When reports are overdue, Wi-Fi is holding

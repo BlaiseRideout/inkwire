@@ -626,7 +626,7 @@ pub fn run(
     // not yet acknowledged (re-sent if they miss the deadline or Wi-Fi drops).
     let mut stripe_ctl = crate::stripe::Ctl::default();
     // Third: where later COPYs moved those areas (see `follow_copy`).
-    let mut striped: VecDeque<(u32, Vec<Rect>, Vec<Rect>)> = VecDeque::new();
+    let mut striped: VecDeque<Striped> = VecDeque::new();
     // Striped frames whose late parts the tablet may still show (§8.3).
     let mut late_wait: VecDeque<LateWait> = VecDeque::new();
     // Refinement stays off Wi-Fi until then: late parts were overdue.
@@ -720,7 +720,7 @@ pub fn run(
             lost.extend(
                 striped
                     .drain(..)
-                    .flat_map(|(_, r, m)| r.into_iter().chain(m)),
+                    .flat_map(|f| f.rects.into_iter().chain(f.moved)),
             );
             lost.extend(late_wait.drain(..).flat_map(|w| w.rects));
             stripe_ctl.reset_link();
@@ -771,7 +771,7 @@ pub fn run(
         {
             while striped
                 .front()
-                .is_some_and(|f| (fid.wrapping_sub(f.0) as i32) > 0)
+                .is_some_and(|f| (fid.wrapping_sub(f.frame_id) as i32) > 0)
             {
                 striped.pop_front();
             }
@@ -779,19 +779,33 @@ pub fn run(
             // before a promotion). Its areas were re-sent when it went, and
             // its missing parts say nothing about how late Wi-Fi is: counting
             // them paused striping and doubled the next backoff.
-            let Some((_, rects, moved)) = striped.pop_front_if(|f| f.0 == fid) else {
+            let Some(Striped {
+                rects, moved, pyro, ..
+            }) = striped.pop_front_if(|f| f.frame_id == fid)
+            else {
                 continue;
             };
+            let mut rects = rects;
             if missing > 0 {
                 // A later COPY may have moved this frame's area before its
                 // missing part arrived, carrying the old pixels along: the
                 // moved copies are wrong whether or not the late part is
                 // shown at its own place.
                 for r in &moved {
-                    d.enc.mark_unconfirmed(r);
+                    d.enc.mark_lost(r);
                 }
+                // The tablet never shows a late PyroWave part (§8.3), so
+                // waiting for its report only delays the re-send: send it
+                // again now, whole, with the next frame. (If this one
+                // arrived and another part missed, that's a wasted re-send.)
+                for r in &pyro {
+                    d.enc.mark_lost(r);
+                }
+                rects.retain(|r| !pyro.contains(r));
             }
-            if missing > 0 && reports {
+            if missing > 0 && reports && rects.is_empty() {
+                // Only PyroWave parts: handled above.
+            } else if missing > 0 && reports {
                 // The tablet may still show the late parts (§8.3): wait
                 // for its STRIPE_LATE reports before re-sending.
                 late_wait.push_back(LateWait {
@@ -803,7 +817,7 @@ pub fn run(
                 });
             } else if missing > 0 {
                 for r in &rects {
-                    d.enc.mark_unconfirmed(r);
+                    d.enc.mark_lost(r);
                 }
             }
             if stripe_ctl.on_ack(gap, missing > 0, interval_us, now) {
@@ -820,7 +834,7 @@ pub fn run(
         }
         while striped
             .front()
-            .is_some_and(|f| (acked.wrapping_sub(f.0) as i32) >= 0)
+            .is_some_and(|f| (acked.wrapping_sub(f.frame_id) as i32) >= 0)
         {
             striped.pop_front();
         }
@@ -838,7 +852,7 @@ pub fn run(
                 let w = late_wait.remove(i).unwrap();
                 if !applied {
                     for r in &w.rects {
-                        d.enc.mark_unconfirmed(r);
+                        d.enc.mark_lost(r);
                     }
                 }
             }
@@ -848,7 +862,7 @@ pub fn run(
             acc.late_overdue += 1;
             overdue = true;
             for r in &w.rects {
-                d.enc.mark_unconfirmed(r);
+                d.enc.mark_lost(r);
             }
         }
         if overdue {
@@ -1083,6 +1097,7 @@ pub fn run(
         // An update goes whole over one link: cap PyroWave regions at what one
         // link carries per frame, and split bigger ones into a band per link.
         d.enc.pieces = None;
+        let usb_budget = budget;
         if let Some(m) = wifi_model {
             let usb = budget;
             let wifi = crate::stripe::wifi_budget(interval_us, m);
@@ -1154,11 +1169,16 @@ pub fn run(
         // (STILL_MS is longer than a frame gap of 30 fps video.)
         const STILL_MS: u64 = 50;
         let lossy = d.enc.lossy_tiles() > 0;
+        // Areas a striped part lost: the tablet shows the old picture there,
+        // so they go again at once (unless a capture comes first).
+        let lost = d.enc.has_lost();
         let wait = match (lossy, still) {
+            _ if lost => Duration::from_millis(1),
             (false, _) => Duration::from_millis(100),
             (true, false) => Duration::from_millis(STILL_MS),
             (true, true) => interval,
         };
+        let mut resend = false;
         let (updates, full, st, capture_us) = if d.cap.next_frame_timeout(wait)? {
             still = false;
             last_capture = Instant::now();
@@ -1167,6 +1187,17 @@ pub fn run(
             let capture_us = frame.time_us;
             let (updates, full, st) = d.enc.encode(&frame, budget);
             (updates, full, st, capture_us)
+        } else if lost {
+            // Over USB alone, at its budget: Wi-Fi just lost these.
+            resend = true;
+            d.enc.pieces = None;
+            let t0 = proto::now_us();
+            let (updates, st) = d.enc.resend_lost(usb_budget);
+            debug!(
+                "re-sending {} tiles a striped part lost ({} B lossless, {} B PyroWave)",
+                st.changed_tiles, st.lossless_bytes, st.pyro_bytes
+            );
+            (updates, false, st, t0)
         } else if lossy {
             still = true;
             let t0 = proto::now_us();
@@ -1199,7 +1230,7 @@ pub fn run(
         // Striping: split the updates by when each link would deliver them,
         // and queue Wi-Fi's part before writing USB's (Wi-Fi is slower to start).
         let mut split = FrameSplit::default();
-        let on_wifi = match (wifi_model, aux.as_ref()) {
+        let on_wifi = match (wifi_model.filter(|_| !resend), aux.as_ref()) {
             (Some(wm), Some(ax)) => {
                 let sizes: Vec<Option<usize>> = updates
                     .iter()
@@ -1210,14 +1241,19 @@ pub fn run(
                     bps: bps as f64,
                     latency_us: rtt as f64 / 2.0,
                     backlog: 0,
+                    max_bytes: usize::MAX,
                 };
                 let on_wifi = crate::stripe::assign(&sizes, usb, wm);
                 let mut rects = vec![];
+                let mut pyro = vec![];
                 let mut wifi_bytes = 0u64;
                 for (u, _) in updates.iter().zip(&on_wifi).filter(|(_, w)| **w) {
                     let mut m = vec![];
                     wifi_bytes += write_update(&mut m, u).unwrap_or(0);
                     let rect = update_rect(u);
+                    if matches!(u, Update::Pyro { .. }) {
+                        pyro.push(rect);
+                    }
                     ax.queue.push_urgent(auxlink::Item {
                         bytes: auxlink::stripe_msg(frame_id, cfg.config_id, &m),
                         rect,
@@ -1230,7 +1266,12 @@ pub fn run(
                         aux_wait_us: (interval_us / 2.0) as u32,
                         rects: rects.clone(),
                     };
-                    striped.push_back((frame_id, rects, vec![]));
+                    striped.push_back(Striped {
+                        frame_id,
+                        rects,
+                        moved: vec![],
+                        pyro,
+                    });
                     if striped.len() > 64 {
                         striped.pop_front();
                     }
@@ -2077,6 +2118,10 @@ impl TouchGate {
 const AUX_RETRY: Duration = Duration::from_secs(10);
 /// Refinement kept queued for the Wi-Fi link, in time at its rate.
 const AUX_QUEUE: Duration = Duration::from_millis(150);
+/// Wi-Fi assist counts as warm for striping when it carried at least
+/// `WARM_BYTES` over the last `WARM_WINDOW`.
+const WARM_WINDOW: Duration = Duration::from_millis(250);
+const WARM_BYTES: u64 = 128 * 1024;
 /// A Wi-Fi write blocked this long counts as a stall (fallback level 2).
 const WIFI_STALL: Duration = Duration::from_millis(300);
 /// No acknowledgement over Wi-Fi for this long (or two round trips, if
@@ -2117,14 +2162,14 @@ const MAX_MOVED: usize = 32;
 /// for frames not yet acknowledged, re-sent if they turn out to have missed
 /// the deadline; for frames known to have missed it, marked at once.
 fn follow_copy(
-    striped: &mut VecDeque<(u32, Vec<Rect>, Vec<Rect>)>,
+    striped: &mut VecDeque<Striped>,
     late_wait: &VecDeque<LateWait>,
     enc: &mut Encoder,
     src: Rect,
     dx: i32,
     dy: i32,
 ) {
-    for (_, rects, moved) in striped.iter_mut() {
+    for Striped { rects, moved, .. } in striped.iter_mut() {
         let mut m = shifted_within(rects, src, dx, dy);
         m.extend(shifted_within(moved, src, dx, dy));
         moved.extend(m);
@@ -2148,9 +2193,20 @@ fn follow_copy(
     }
     for w in late_wait {
         for r in shifted_within(&w.rects, src, dx, dy) {
-            enc.mark_unconfirmed(&r);
+            enc.mark_lost(&r);
         }
     }
+}
+
+/// A frame with a striped part, until the tablet acknowledges it.
+struct Striped {
+    frame_id: u32,
+    /// Areas of its Wi-Fi part.
+    rects: Vec<Rect>,
+    /// Where later COPYs moved those areas (see `follow_copy`).
+    moved: Vec<Rect>,
+    /// The areas of `rects` sent as PyroWave.
+    pyro: Vec<Rect>,
 }
 
 /// A striped frame that missed its deadline, whose late parts the tablet
@@ -2395,6 +2451,9 @@ struct Aux {
     /// that last grew (or nothing was outstanding): how a stall shows while
     /// it happens.
     progress: Mutex<(u64, Instant)>,
+    /// Bytes written to it so far, sampled at each `model` call over the
+    /// last `WARM_WINDOW`: whether it is warm (see `stripe::COLD_BYTES`).
+    sent: Mutex<VecDeque<(Instant, u64)>>,
 }
 
 /// An aux stream turned into the primary.
@@ -2458,7 +2517,31 @@ impl Aux {
                 stuck.as_millis()
             );
         }
+        // Warm: it carried at least WARM_BYTES over the last WARM_WINDOW.
+        let tx = self.stats.tx_bytes.load(Ordering::Relaxed);
+        let warm = {
+            let mut h = self.sent.lock().unwrap();
+            while h.len() > 1 && h[1].0 + WARM_WINDOW <= now {
+                h.pop_front();
+            }
+            let warm = h
+                .front()
+                .is_some_and(|f| f.0 + WARM_WINDOW <= now && tx.saturating_sub(f.1) >= WARM_BYTES);
+            h.push_back((now, tx));
+            warm
+        };
+        if !warm {
+            log::trace!(
+                "striping: Wi-Fi is cold; at most {} B of this frame on it",
+                crate::stripe::COLD_BYTES
+            );
+        }
         crate::stripe::LinkModel {
+            max_bytes: if warm {
+                usize::MAX
+            } else {
+                crate::stripe::COLD_BYTES
+            },
             bps: self.bps() as f64,
             // A stalled link is never picked (and adds nothing to the budget).
             latency_us: if stalled {
@@ -2593,6 +2676,7 @@ fn start_aux(
                 promoted: false,
                 sock,
                 progress: Mutex::new((0, Instant::now())),
+                sent: Mutex::new(VecDeque::new()),
             };
             debug!("Wi-Fi assist: tablet connected from {peer}; measuring");
             ax.probe_bps = probe_throughput(&writer, &shared)? as u64;
