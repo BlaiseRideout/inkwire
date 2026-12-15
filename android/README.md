@@ -72,14 +72,19 @@ the touchscreen" reads the touchscreen's `/dev/input/event*` node instead, throu
 size/shape check is always on, stricter while the pen is near. Needs Shizuku installed and
 started (wireless debugging or adb), and its permission for Inkwire.
 
-Raw touch also rejects resting knuckles, which the panel reports as weak, jittery or
-flickering contacts (`KnuckleParams` in `PalmClassifier.kt`). New touches are held back
-60 ms while they're checked. A contact is dropped when it wanders back and forth without
-going anywhere, lifts within 30 ms (a flicker, not a tap), lands where other contacts were
-just rejected or flickered (a "rest zone"), or, when turned on, stays weak or small.
+Raw touch also rejects resting knuckles (`KnuckleParams` in `PalmClassifier.kt`, tuned
+from finger and knuckle captures on the MovinkPad). New touches are held back 40 ms while
+they're checked. A resting knuckle shows up as a chain of short contacts that the panel
+keeps losing and picking up a few millimetres on, so a contact is dropped when it lands
+within 60 ms and 12 mm of one that just lifted, or lifts within 40 ms itself. On the
+MovinkPad's panel a fingertip's size reads 4..7 in its first 40 ms and a knuckle's 1..3 or
+8 and up (that band is set per panel by name; other panels skip it). And a contact that
+landed less than 500 ms before the pen touched is the drawing hand: it is cancelled and stays
+rejected until it lifts. On the two captures this kept 82 of 84 finger contacts and rejected
+143 of 163 knuckle contacts before counting the pen rule, which catches most of the rest.
 Thresholds are tuned in the settings as `key=value` pairs (the line under the field shows
-those in use). "Log every contact…" writes one line per contact (size, pressure, path, net
-movement, verdict) to `Android/data/<package>/files/touchlog/` for tuning:
+those in use). "Log every contact…" writes one line per contact (size, movement, verdict) to
+`Android/data/<package>/files/touchlog/` for tuning:
 `adb pull /sdcard/Android/data/<package>/files/touchlog/`.
 
 Shizuku 13.6.0 can't start user services on some MediaTek tablets, the MovinkPad included

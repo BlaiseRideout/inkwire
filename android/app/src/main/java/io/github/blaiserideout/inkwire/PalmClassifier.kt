@@ -20,13 +20,17 @@ import kotlin.math.max
  * PALM is sticky until the contact lifts, so a palm left on the screen after the pen lifts
  * stays rejected. Otherwise the contact becomes FINGER when the window ends.
  *
- * Knuckles ([knuckle], raw touch only, where nothing else rejects them): resting knuckles
- * reach the panel as weak, jittery, flickering contacts. While [knuckleActive], a pending
- * contact is also rejected when it is noisy (wanders back and forth instead of moving or
- * staying put), weak (peak pressure under [KnuckleParams.weakPressure], when the panel
- * reports pressure), or lands in a "rest zone": a spot where other contacts were rejected or
- * flickered (lifted within [KnuckleParams.minTapMs]) a moment ago. Such a short flicker is
- * dropped rather than sent as a tap. See [KnuckleParams] for every threshold.
+ * Knuckles ([knuckle], raw touch only, where nothing else rejects them): on the MovinkPad a
+ * resting knuckle comes through as a chain of short contacts that the panel keeps dropping
+ * and picking up again a few millimetres on, or as a contact whose size is unlike a
+ * fingertip's, and the pen lands soon after it. While [knuckleActive], a pending contact is
+ * rejected when it lands within [KnuckleParams.chainMs] and [KnuckleParams.chainMm] of a
+ * contact that just lifted (a fingertip's next tap comes 100 ms or more later), when it lifts
+ * within [KnuckleParams.minTapMs] (a flicker, dropped rather than sent as a tap), or when its
+ * largest size in the window is outside [KnuckleParams.majorMin]..[KnuckleParams.majorMax]
+ * (the panel's own size units, see [update]). And [penTouched]: a contact that landed less
+ * than [KnuckleParams.penRestMs] before the pen touched is the drawing hand, rejected for
+ * good. Thresholds come from finger and knuckle captures on the MovinkPad (2026-12-15).
  *
  * The pen is only a weak hint: a contact that lands while the pen is touching gets a slightly
  * lower size threshold and a longer window. Fingers are never blocked here (the host ignores
@@ -67,32 +71,35 @@ class PalmClassifier(
         var peakPressure = -1f
         var sumPressure = 0f
         var pressureSamples = 0
-        var neighbours = 0  // other contacts that landed close by at about the same time
-        var inZone = false
+        var maxMajorRaw = -1  // largest panel size value seen in the window, -1 = not reported
+        var chained = false  // landed right where another contact had just lifted
         val net get() = hypot(x - x0, y - y0)
     }
 
-    private class Zone(var x: Float, var y: Float, var hits: Int, var firstMs: Long, var lastMs: Long)
+    private class Lift(val x: Float, val y: Float, val tMs: Long)
 
     private val contacts = HashMap<Int, Contact>()
-    private val zones = ArrayList<Zone>()
+    /** Recent lifts (raw mode), for the chain check. */
+    private val lifts = ArrayDeque<Lift>()
 
     /**
      * Feeds one sample of contact [id] and returns its classification. [majorMm]/[minorMm] are
      * the touch ellipse axes in millimetres (0 when the panel doesn't report them). [xMm]/[yMm]
-     * (NaN = unknown) and [pressure] (0..1, negative = not reported) feed the knuckle checks.
+     * (NaN = unknown), [pressure] (0..1, negative = not reported) and [majorRaw] (the panel's
+     * own ABS_MT_TOUCH_MAJOR value, negative = not reported) feed the knuckle checks.
      */
     fun update(
         id: Int, tMs: Long, majorMm: Float, minorMm: Float,
         reportedPalm: Boolean, penDown: Boolean,
-        xMm: Float = Float.NaN, yMm: Float = Float.NaN, pressure: Float = -1f,
+        xMm: Float = Float.NaN, yMm: Float = Float.NaN, pressure: Float = -1f, majorRaw: Int = -1,
     ): Kind {
-        val c = contacts.getOrPut(id) { newContact(id, tMs, penDown, xMm, yMm) }
+        val c = contacts.getOrPut(id) { newContact(tMs, penDown, xMm, yMm) }
         track(c, tMs, majorMm, minorMm, xMm, yMm, pressure)
-        if (c.kind == Kind.PALM) {
-            if (knuckleActive && c.hasPos && c.why.startsWith("knuckle")) hitZone(c.x, c.y, tMs)
-            return Kind.PALM
+        // Only the window counts: a fingertip flattens later, as it drags.
+        if (majorRaw >= 0 && c.kind == Kind.PENDING && tMs - c.startMs < window(c) && majorRaw > c.maxMajorRaw) {
+            c.maxMajorRaw = majorRaw
         }
+        if (c.kind == Kind.PALM) return Kind.PALM
         if (reportedPalm) return palm(c, "reported")
         if (!enabled) {
             c.kind = Kind.FINGER
@@ -124,12 +131,32 @@ class PalmClassifier(
             when {
                 !knuckleActive || !k.enabled || !enabled -> c.kind = Kind.FINGER
                 life < k.minTapMs -> palm(c, "knuckle:flicker")
-                else -> knuckleReason(c, life)?.let { palm(c, it) } ?: run { c.kind = Kind.FINGER }
+                else -> knuckleReason(c)?.let { palm(c, it) } ?: run { c.kind = Kind.FINGER }
             }
         }
         c.lastMs = tMs
+        if (knuckleActive && c.hasPos) {
+            lifts.addLast(Lift(c.x, c.y, tMs))
+            while (lifts.size > 16) lifts.removeFirst()
+        }
         onSummary?.invoke(summary(id, c, tMs, lifted = true))
         return c.kind
+    }
+
+    /**
+     * The pen touched down at [tMs]: contacts that landed less than [KnuckleParams.penRestMs]
+     * before are the drawing hand and become PALM for good. Returns their ids.
+     */
+    fun penTouched(tMs: Long): List<Int> {
+        if (!knuckleOn() || knuckle.penRestMs <= 0) return emptyList()
+        val out = ArrayList<Int>()
+        for ((id, c) in contacts) {
+            if (c.kind != Kind.PALM && tMs - c.startMs in 0..knuckle.penRestMs) {
+                palm(c, "knuckle:pen")
+                out += id
+            }
+        }
+        return out
     }
 
     fun kind(id: Int): Kind? = contacts[id]?.kind
@@ -139,7 +166,7 @@ class PalmClassifier(
 
     fun clear() {
         contacts.clear()
-        zones.clear()
+        lifts.clear()
     }
 
     fun windowFor(penDown: Boolean): Long {
@@ -154,19 +181,12 @@ class PalmClassifier(
 
     private fun knuckleOn() = knuckleActive && knuckle.enabled && enabled
 
-    private fun newContact(id: Int, tMs: Long, penDown: Boolean, xMm: Float, yMm: Float): Contact {
+    private fun newContact(tMs: Long, penDown: Boolean, xMm: Float, yMm: Float): Contact {
         val c = Contact(tMs, penDown)
         if (!xMm.isNaN() && knuckleOn()) {
             val k = knuckle
-            pruneZones(tMs)
-            c.inZone = zones.any { it.hits >= k.zoneHits && hypot(it.x - xMm, it.y - yMm) <= k.zoneRadiusMm }
-            for ((oid, o) in contacts) {
-                if (oid == id || !o.hasPos) continue
-                if (tMs - o.startMs <= k.clusterMs && hypot(o.x - xMm, o.y - yMm) <= k.clusterMm) {
-                    c.neighbours++
-                    o.neighbours++
-                }
-            }
+            while (lifts.isNotEmpty() && tMs - lifts.first().tMs > k.chainMs) lifts.removeFirst()
+            c.chained = lifts.any { tMs - it.tMs in 0..k.chainMs && hypot(it.x - xMm, it.y - yMm) <= k.chainMm }
         }
         return c
     }
@@ -197,55 +217,35 @@ class PalmClassifier(
     private fun palm(c: Contact, why: String): Kind {
         if (c.kind != Kind.PALM) c.why = why
         c.kind = Kind.PALM
-        if (why.startsWith("knuckle") && c.hasPos) hitZone(c.x, c.y, c.lastMs)
         return Kind.PALM
     }
 
     /** End of the pending window: FINGER unless a knuckle check rejects it. */
     private fun decide(c: Contact, tMs: Long) {
         if (knuckleOn()) {
-            val why = knuckleReason(c, tMs - c.startMs)
+            val why = knuckleReason(c)
             if (why != null) { palm(c, why); return }
         }
         c.kind = Kind.FINGER
     }
 
-    /** Why [c] looks like a knuckle after [lifeMs] of samples, or null if it looks like a finger. */
-    private fun knuckleReason(c: Contact, lifeMs: Long): String? {
+    /** Why [c] looks like a knuckle, or null if it looks like a finger. */
+    private fun knuckleReason(c: Contact): String? {
         val k = knuckle
-        if (c.inZone) return "knuckle:zone"
-        if (k.weakPressure > 0f && c.peakPressure >= 0f && c.peakPressure < k.weakPressure) return "knuckle:weak"
-        if (k.smallMajorMm > 0f && c.maxMajorMm > 0f && c.maxMajorMm < k.smallMajorMm) return "knuckle:small"
-        val jitterPath = if (c.neighbours > 0) k.jitterPathMm * k.clusterFactor else k.jitterPathMm
-        if (c.hasPos && c.path >= jitterPath && c.net < c.path * k.jitterStraightness) return "knuckle:jitter"
-        if (k.sizeSwing > 0f && c.minMajorMm < Float.MAX_VALUE && c.samples >= 3 &&
-            c.maxMajorMm >= c.minMajorMm * k.sizeSwing && lifeMs >= k.windowMs) return "knuckle:swing"
-        return null
-    }
-
-    private fun hitZone(x: Float, y: Float, tMs: Long) {
-        val k = knuckle
-        pruneZones(tMs)
-        val z = zones.firstOrNull { hypot(it.x - x, it.y - y) <= k.zoneRadiusMm }
-        if (z == null) {
-            zones += Zone(x, y, 1, tMs, tMs)
-        } else {
-            if (tMs - z.lastMs > 0 || z.hits == 0) z.hits++
-            z.x = (z.x + x) / 2f; z.y = (z.y + y) / 2f
-            z.lastMs = tMs
+        if (c.chained) return "knuckle:chain"
+        if (c.maxMajorRaw >= 0) {
+            if (k.majorMin > 0 && c.maxMajorRaw < k.majorMin) return "knuckle:small"
+            if (k.majorMax > 0 && c.maxMajorRaw > k.majorMax) return "knuckle:big"
         }
-    }
-
-    private fun pruneZones(tMs: Long) {
-        val k = knuckle
-        zones.removeAll { tMs - it.lastMs > (if (it.hits >= k.zoneHits) k.zoneHoldMs else k.zoneMemoryMs) }
+        if (k.jitterPathMm > 0f && c.hasPos && c.path >= k.jitterPathMm && c.net < c.path * k.jitterStraightness) {
+            return "knuckle:jitter"
+        }
+        return null
     }
 
     private fun window(c: Contact): Long {
         val base = if (c.nearPen) windowNearPenMs else windowMs
-        if (!knuckleOn()) return base
-        val k = knuckle
-        return max(base, if (c.neighbours > 0) k.clusterWindowMs else k.windowMs)
+        return if (knuckleOn()) max(base, knuckle.windowMs) else base
     }
 
     private fun summary(id: Int, c: Contact, tMs: Long, lifted: Boolean): String = buildString {
@@ -263,8 +263,8 @@ class PalmClassifier(
             append(" path=").append(f(c.path)).append(" net=").append(f(c.net)).append(" maxStep=").append(f(c.maxStep))
             append(" at=").append(f(c.x0)).append(',').append(f(c.y0))
         }
-        append(" neighbours=").append(c.neighbours)
-        if (c.inZone) append(" inZone")
+        if (c.maxMajorRaw >= 0) append(" panelMajor<=").append(c.maxMajorRaw)
+        if (c.chained) append(" chained")
         if (c.nearPen) append(" nearPen")
     }
 
@@ -273,77 +273,67 @@ class PalmClassifier(
 }
 
 /**
- * Knuckle rejection thresholds (raw touch). Distances in millimetres, times in milliseconds,
- * pressure 0..1 of the panel's range. A value of 0 turns its check off. Read and written as
- * "key=value" pairs ([format]/[parse]) so they can be tuned from the settings screen.
+ * Knuckle rejection thresholds (raw touch). Distances in millimetres, times in milliseconds.
+ * A value of 0 turns its check off. Read and written as "key=value" pairs ([format]/[parse])
+ * so they can be tuned from the settings screen. [majorMin]/[majorMax] are in the panel's
+ * own size units, so they are off by default and set per panel ([forPanel]).
  */
 data class KnuckleParams(
     val enabled: Boolean = true,
     /** How long a new contact is held back while the checks look at it. */
-    val windowMs: Long = 60,
+    val windowMs: Long = 40,
     /** A contact that lifts sooner than this without becoming a finger is a flicker, not a tap. */
-    val minTapMs: Long = 30,
-    /** Noisy: moved at least this far in total… */
-    val jitterPathMm: Float = 2.5f,
+    val minTapMs: Long = 40,
+    /** Chain: a contact landing this soon after another lifted… */
+    val chainMs: Long = 60,
+    /** …this close to where it lifted is the same knuckle picked up again. */
+    val chainMm: Float = 12f,
+    /** Fingertip size band in the panel's ABS_MT_TOUCH_MAJOR units (largest value in the window). */
+    val majorMin: Int = 0,
+    val majorMax: Int = 0,
+    /** Contacts that landed this long or less before the pen touched are the drawing hand. */
+    val penRestMs: Long = 500,
+    /** Noisy: moved at least this far in the window (0 = off)… */
+    val jitterPathMm: Float = 0f,
     /** …while ending up less than this fraction of it from where it started. */
     val jitterStraightness: Float = 0.5f,
-    /** Weak: peak pressure under this (only when the panel reports pressure). 0 = off. */
-    val weakPressure: Float = 0f,
-    /** Small: contact never wider than this. 0 = off. */
-    val smallMajorMm: Float = 0f,
-    /** Unstable: biggest touch size at least this many times the smallest. 0 = off. */
-    val sizeSwing: Float = 0f,
-    /** Rest zone: rejected contacts and flickers this close together count as one spot… */
-    val zoneRadiusMm: Float = 12f,
-    /** …and the spot rejects new contacts once it has this many… */
-    val zoneHits: Int = 2,
-    /** …within this time of each other… */
-    val zoneMemoryMs: Long = 600,
-    /** …until it has been quiet this long. */
-    val zoneHoldMs: Long = 500,
-    /** Contacts landing within [clusterMs] and [clusterMm] of each other (knuckles in a row)… */
-    val clusterMs: Long = 150,
-    val clusterMm: Float = 35f,
-    /** …are watched for [clusterWindowMs] and need only [clusterFactor] of the jitter path. */
-    val clusterWindowMs: Long = 90,
-    val clusterFactor: Float = 0.6f,
 ) {
     fun format(): String = listOf(
         "on" to (if (enabled) "1" else "0"), "window" to windowMs, "minTap" to minTapMs,
-        "jitterPath" to jitterPathMm, "straight" to jitterStraightness, "weak" to weakPressure,
-        "small" to smallMajorMm, "swing" to sizeSwing, "zoneRadius" to zoneRadiusMm, "zoneHits" to zoneHits,
-        "zoneMemory" to zoneMemoryMs, "zoneHold" to zoneHoldMs, "clusterMs" to clusterMs,
-        "clusterMm" to clusterMm, "clusterWindow" to clusterWindowMs, "clusterFactor" to clusterFactor,
+        "chainMs" to chainMs, "chainMm" to chainMm, "majorMin" to majorMin, "majorMax" to majorMax,
+        "penRest" to penRestMs, "jitterPath" to jitterPathMm, "straight" to jitterStraightness,
     ).joinToString(" ") { (k, v) -> "$k=$v" }
 
     companion object {
+        /**
+         * Defaults for a touchscreen, by its evdev name: the size band where it is known.
+         * MovinkPad 11 (Novatek): fingertips read 4..7 in their first 40 ms, knuckles 1..3 or 8+.
+         */
+        fun forPanel(name: String): KnuckleParams = when (name) {
+            "NVTCapacitiveTouchScreen" -> KnuckleParams(majorMin = 4, majorMax = 7)
+            else -> KnuckleParams()
+        }
+
         /** Applies "key=value" pairs (spaces or commas between) over [base]; unknown keys are listed in the error. */
         fun parse(text: String, base: KnuckleParams = KnuckleParams()): Pair<KnuckleParams, String> {
             var p = base
             val bad = ArrayList<String>()
             for (tok in text.split(' ', ',', '\n', '\t').filter { it.isNotBlank() }) {
                 val kv = tok.split('=', limit = 2)
-                val v = kv.getOrNull(1)?.trim()
-                val fv = v?.toFloatOrNull()
+                val fv = kv.getOrNull(1)?.trim()?.toFloatOrNull()
                 if (fv == null) { bad += tok; continue }
                 val lv = fv.toLong()
                 p = when (kv[0].trim()) {
                     "on" -> p.copy(enabled = fv != 0f)
                     "window" -> p.copy(windowMs = lv)
                     "minTap" -> p.copy(minTapMs = lv)
+                    "chainMs" -> p.copy(chainMs = lv)
+                    "chainMm" -> p.copy(chainMm = fv)
+                    "majorMin" -> p.copy(majorMin = fv.toInt())
+                    "majorMax" -> p.copy(majorMax = fv.toInt())
+                    "penRest" -> p.copy(penRestMs = lv)
                     "jitterPath" -> p.copy(jitterPathMm = fv)
                     "straight" -> p.copy(jitterStraightness = fv)
-                    "weak" -> p.copy(weakPressure = fv)
-                    "small" -> p.copy(smallMajorMm = fv)
-                    "swing" -> p.copy(sizeSwing = fv)
-                    "zoneRadius" -> p.copy(zoneRadiusMm = fv)
-                    "zoneHits" -> p.copy(zoneHits = fv.toInt())
-                    "zoneMemory" -> p.copy(zoneMemoryMs = lv)
-                    "zoneHold" -> p.copy(zoneHoldMs = lv)
-                    "clusterMs" -> p.copy(clusterMs = lv)
-                    "clusterMm" -> p.copy(clusterMm = fv)
-                    "clusterWindow" -> p.copy(clusterWindowMs = lv)
-                    "clusterFactor" -> p.copy(clusterFactor = fv)
                     else -> { bad += tok; p }
                 }
             }

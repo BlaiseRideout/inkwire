@@ -104,7 +104,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         input = InputCapture(bridge)
         input.palm.enabled = prefs.getBoolean(KEY_PALM, true)
         applyKnuckleSettings()
-        rawTouch = RawTouch(this, { i, a -> rawAxes[i] = a }, ::onRawFrame, ::onRawState)
+        rawTouch = RawTouch(this, { i, name, a ->
+            rawAxes[i] = a
+            if (rawPanel != name) { rawPanel = name; applyKnuckleSettings() }
+        }, ::onRawFrame, ::onRawState)
         input.pxPerMm = resources.displayMetrics.xdpi / 25.4f
         input.onFourFingerHold = { runOnUiThread { if (ui == Ui.CONNECTED) setUi(Ui.MENU) } }
         bridge.setLowLatency(prefs.getBoolean(KEY_LOW_LATENCY, true))
@@ -294,6 +297,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 x = p[0], y = p[1],
                 pressure = if (pr > 0) (c[i + RawTouchFrame.PRESSURE] - a.pressure.min).toFloat() / pr else 1f,
                 hasPressure = pr > 0,
+                majorRaw = if (a.major.max > a.major.min) c[i + RawTouchFrame.MAJOR] else -1,
                 // Touch size is in the same units as position (Linux multitouch protocol).
                 majorPx = c[i + RawTouchFrame.MAJOR] * sx,
                 minorPx = c[i + RawTouchFrame.MINOR] * sx,
@@ -308,12 +312,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     // ---------------- knuckle rejection (raw touch) ----------------
 
     private var contactLog: java.io.Writer? = null
+    /** The raw touchscreen's evdev name: picks the knuckle defaults for its panel. */
+    private var rawPanel = ""
+    private var knuckleNote: TextView? = null
 
     /** Knuckle rejection on/off and thresholds from the settings; returns the parse error, if any. */
     private fun applyKnuckleSettings(): String {
-        val (p, err) = KnuckleParams.parse(prefs.getString(KEY_KNUCKLE_TUNING, "") ?: "")
+        val (p, err) = KnuckleParams.parse(prefs.getString(KEY_KNUCKLE_TUNING, "") ?: "", KnuckleParams.forPanel(rawPanel))
         input.palm.knuckle = p.copy(enabled = prefs.getBoolean(KEY_KNUCKLE, true) && p.enabled)
         setContactLog(prefs.getBoolean(KEY_TOUCH_LOG, false))
+        knuckleNote?.text = err.ifEmpty { "In use: " + input.palm.knuckle.format() }
         return err
     }
 
@@ -329,16 +337,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val field = android.widget.EditText(this).apply {
             setTextColor(Color.WHITE)
             textSize = 13f
-            hint = "Knuckle thresholds, e.g. window=60 jitterPath=2.5 (empty = defaults)"
+            hint = "Knuckle thresholds, e.g. chainMs=60 majorMax=7 (empty = defaults)"
             setHintTextColor(0xFF777777.toInt())
             setText(prefs.getString(KEY_KNUCKLE_TUNING, ""))
             isSingleLine = true
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
         }
+        knuckleNote = note
         fun save() {
             prefs.edit().putString(KEY_KNUCKLE_TUNING, field.text.toString().trim()).apply()
-            val err = applyKnuckleSettings()
-            note.text = err.ifEmpty { "In use: " + input.palm.knuckle.format() }
+            applyKnuckleSettings()
         }
         field.setOnEditorActionListener { _, _, _ -> save(); false }
         field.setOnFocusChangeListener { _, focused -> if (!focused) save() }
