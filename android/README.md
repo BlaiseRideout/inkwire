@@ -72,6 +72,16 @@ the touchscreen" reads the touchscreen's `/dev/input/event*` node instead, throu
 size/shape check is always on, stricter while the pen is near. Needs Shizuku installed and
 started (wireless debugging or adb), and its permission for Inkwire.
 
+Raw touch also rejects resting knuckles, which the panel reports as weak, jittery or
+flickering contacts (`KnuckleParams` in `PalmClassifier.kt`). New touches are held back
+60 ms while they're checked. A contact is dropped when it wanders back and forth without
+going anywhere, lifts within 30 ms (a flicker, not a tap), lands where other contacts were
+just rejected or flickered (a "rest zone"), or, when turned on, stays weak or small.
+Thresholds are tuned in the settings as `key=value` pairs (the line under the field shows
+those in use). "Log every contact…" writes one line per contact (size, pressure, path, net
+movement, verdict) to `Android/data/<package>/files/touchlog/` for tuning:
+`adb pull /sdcard/Android/data/<package>/files/touchlog/`.
+
 Shizuku 13.6.0 can't start user services on some MediaTek tablets, the MovinkPad included
 (the helper crashes in `LoadedApk.makeApplicationInner`; Shizuku issue #1198; 13.5.4 works).
 If the helper hasn't connected after 5 s, Inkwire runs `RawTouchService` in its own process
