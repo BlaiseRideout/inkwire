@@ -65,6 +65,7 @@ class InputCapture(private val bridge: NativeBridge) {
             cancelFingers(nowUs())
             resetTouchState()
             field = on
+            palm.knuckleActive = on
         }
 
     /**
@@ -82,6 +83,8 @@ class InputCapture(private val bridge: NativeBridge) {
     class RawContact(
         val id: Int, val down: Boolean, val x: Float, val y: Float,
         val pressure: Float, val majorPx: Float, val minorPx: Float, val palm: Boolean,
+        /** False when the panel reports no pressure ([pressure] is then always 1). */
+        val hasPressure: Boolean = true,
     )
 
     private val buf: ByteBuffer = ByteBuffer.allocateDirect(12 + 16 * 20).order(ByteOrder.LITTLE_ENDIAN)
@@ -540,7 +543,10 @@ class InputCapture(private val bridge: NativeBridge) {
                 loggedPenPalmFlag = true
                 Log.i(TAG, "touchscreen flags contacts as palms while the pen is near; using our own check")
             }
-            val kind = palm.update(id, tMs, mm(c.majorPx), mm(c.minorPx), firmwarePalm, nearPen)
+            val kind = if (lifting) palm.lift(id, tMs) else palm.update(
+                id, tMs, mm(c.majorPx), mm(c.minorPx), firmwarePalm, nearPen,
+                mm(c.x), mm(c.y), if (c.hasPressure) c.pressure else -1f,
+            )
             if (BuildConfig.DEBUG && (rawLogged[id] != kind || lifting)) {
                 // Debug builds: one line per contact state change, to see where touches go.
                 Log.i(TAG, "raw contact $id ${if (lifting) "up" else "down"} $kind penNear=$nearPen " +

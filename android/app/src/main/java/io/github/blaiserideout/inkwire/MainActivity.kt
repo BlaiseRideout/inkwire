@@ -103,6 +103,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         )
         input = InputCapture(bridge)
         input.palm.enabled = prefs.getBoolean(KEY_PALM, true)
+        applyKnuckleSettings()
         rawTouch = RawTouch(this, { i, a -> rawAxes[i] = a }, ::onRawFrame, ::onRawState)
         input.pxPerMm = resources.displayMetrics.xdpi / 25.4f
         input.onFourFingerHold = { runOnUiThread { if (ui == Ui.CONNECTED) setUi(Ui.MENU) } }
@@ -292,6 +293,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 down = c[i + RawTouchFrame.DOWN] != 0,
                 x = p[0], y = p[1],
                 pressure = if (pr > 0) (c[i + RawTouchFrame.PRESSURE] - a.pressure.min).toFloat() / pr else 1f,
+                hasPressure = pr > 0,
                 // Touch size is in the same units as position (Linux multitouch protocol).
                 majorPx = c[i + RawTouchFrame.MAJOR] * sx,
                 minorPx = c[i + RawTouchFrame.MINOR] * sx,
@@ -301,6 +303,84 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         calibration?.onRawTouch(timeUs, out)
         input.onRawContacts(timeUs, out)
+    }
+
+    // ---------------- knuckle rejection (raw touch) ----------------
+
+    private var contactLog: java.io.Writer? = null
+
+    /** Knuckle rejection on/off and thresholds from the settings; returns the parse error, if any. */
+    private fun applyKnuckleSettings(): String {
+        val (p, err) = KnuckleParams.parse(prefs.getString(KEY_KNUCKLE_TUNING, "") ?: "")
+        input.palm.knuckle = p.copy(enabled = prefs.getBoolean(KEY_KNUCKLE, true) && p.enabled)
+        setContactLog(prefs.getBoolean(KEY_TOUCH_LOG, false))
+        return err
+    }
+
+    private fun addKnuckleSettings() {
+        settings.addView(toggle("Raw touch: ignore resting knuckles (weak, jittery or flickering contacts; " +
+            "new touches wait ${KnuckleParams().windowMs} ms to be checked)", KEY_KNUCKLE, true) {
+            applyKnuckleSettings()
+        })
+        val note = TextView(this).apply {
+            setTextColor(0xFF999999.toInt())
+            setPadding(48, 0, 0, 8)
+        }
+        val field = android.widget.EditText(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            hint = "Knuckle thresholds, e.g. window=60 jitterPath=2.5 (empty = defaults)"
+            setHintTextColor(0xFF777777.toInt())
+            setText(prefs.getString(KEY_KNUCKLE_TUNING, ""))
+            isSingleLine = true
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+        }
+        fun save() {
+            prefs.edit().putString(KEY_KNUCKLE_TUNING, field.text.toString().trim()).apply()
+            val err = applyKnuckleSettings()
+            note.text = err.ifEmpty { "In use: " + input.palm.knuckle.format() }
+        }
+        field.setOnEditorActionListener { _, _, _ -> save(); false }
+        field.setOnFocusChangeListener { _, focused -> if (!focused) save() }
+        note.text = "In use: " + input.palm.knuckle.format()
+        field.setPadding(48, 8, 8, 8)
+        settings.addView(field)
+        settings.addView(note)
+        settings.addView(toggle("Raw touch: log every contact's size, pressure and movement to " +
+            "Android/data/$packageName/files/touchlog/ (for tuning)", KEY_TOUCH_LOG, false) {
+            setContactLog(it)
+        })
+    }
+
+    private fun setContactLog(on: Boolean) {
+        if (!on) {
+            closeContactLog()
+            return
+        }
+        if (contactLog != null) return
+        val w = try {
+            val dir = getExternalFilesDir("touchlog") ?: return
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+            java.io.File(dir, "contacts-$stamp.txt").bufferedWriter()
+        } catch (e: Exception) {
+            android.util.Log.w("inkwire", "can't open the contact log", e)
+            return
+        }
+        contactLog = w
+        w.write("# ${input.palm.knuckle.format()}\n")
+        input.palm.onSummary = { line ->
+            android.util.Log.i("inkwire", line)
+            try {
+                w.write("${SystemClock.uptimeMillis()} $line\n")
+                w.flush()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun closeContactLog() {
+        input.palm.onSummary = null
+        try { contactLog?.close() } catch (_: Exception) {}
+        contactLog = null
     }
 
     // ---------------- calibration ----------------
@@ -514,6 +594,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             visibility = View.GONE
         }
         settings.addView(rawStatus)
+        addKnuckleSettings()
         grabToggle = toggle("Pass every key of a Bluetooth or USB keyboard and mouse to the computer, " +
             "Super, Home and Alt+Tab included (needs Shizuku; the tablet gets them back in the menu)", KEY_GRAB_KEYS, false) {
             updateKeyboardMouse()
@@ -731,6 +812,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         contentResolver.unregisterContentObserver(refreshSettingObserver)
         (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(inputDeviceListener)
         rawTouch.destroy()
+        closeContactLog()
         connections.shutdown()
         bridge.destroy()
         super.onDestroy()
@@ -933,6 +1015,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_HOST = "host_id"
         private const val KEY_PALM = "palm_size_check"
         private const val KEY_RAW_TOUCH = "raw_touch"
+        private const val KEY_KNUCKLE = "knuckle_rejection"
+        private const val KEY_KNUCKLE_TUNING = "knuckle_tuning"
+        private const val KEY_TOUCH_LOG = "touch_contact_log"
         private const val KEY_GRAB_KEYS = "grab_keyboard_mouse"
         private const val GRAB_BROKEN = "Doesn't work with Shizuku 13.6 on this tablet (13.5.4 works)"
         private const val KEY_CORRECT = "apply_calibration"
