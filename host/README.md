@@ -73,10 +73,14 @@ sudo install -Dm644 data/90-inkwire-input.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 ```
 
-The second rule gives each Inkwire device its own libinput device group.
-Without it libinput may pair the virtual pen with the virtual touchscreen and
-drop every touch while the pen is in range ("touch arbitration"); Inkwire's
-own palm rejection on the tablet already handles that.
+The second rule sets the Inkwire devices' libinput device groups. libinput
+pairs a pen with the first touchscreen it sees and drops touches near the pen
+while it's in range ("touch arbitration"), which covers almost the whole
+tablet screen. The host makes an idle "Inkwire Pen Arbitration Decoy"
+touchscreen that the rule puts in the pen's group, so the pen pairs with it
+instead and touches get through during hover; Inkwire's palm rejection on the
+tablet already handles palms. Re-run `./install.sh --uinput` after updating to
+get the new rule.
 
 ## Run
 

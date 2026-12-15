@@ -15,11 +15,16 @@ use evdev::{
 };
 use std::collections::{BTreeSet, HashMap};
 
-// The udev rule in data/90-inkwire-input.rules gives each device its own
-// LIBINPUT_DEVICE_GROUP: libinput treats a pen and a touchscreen in one group
-// as one tablet and turns the touchscreen off while the pen is in range
-// ("touch arbitration"), which dropped touches during hover. (No `phys`:
-// evdev 0.13's UI_SET_PHYS ioctl has the wrong size and fails with EINVAL.)
+// libinput "touch arbitration": a tablet pairs with the first touchscreen it
+// sees (any device group) and drops that touchscreen's touches in a
+// 200x250 mm box around the pen while it's in range (all of them when tilt X
+// is exactly 0), which is nearly the whole tablet screen. Only a touchscreen
+// in the pen's own device group replaces that pairing, so the host makes an
+// idle decoy touchscreen, and the udev rule in data/90-inkwire-input.rules
+// puts it in the pen's group and every other device in a group of its own.
+// The real touchscreen is then never arbitrated; the tablet does palm
+// rejection. (No `phys`: evdev 0.13's UI_SET_PHYS ioctl has the wrong size
+// and fails with EINVAL.)
 pub const VENDOR: u16 = 0x1209; // pid.codes open-source vendor id
 pub const PRODUCT_PEN: u16 = 0x494b;
 pub const PRODUCT_TOUCH: u16 = 0x494c;
@@ -33,6 +38,8 @@ pub const PRODUCT_KEYBOARD: u16 = 0x494f;
 pub const KEYBOARD_NAME: &str = "Inkwire Keyboard";
 pub const PRODUCT_MOUSE: u16 = 0x4950;
 pub const MOUSE_NAME: &str = "Inkwire Mouse";
+pub const PRODUCT_DECOY: u16 = 0x4951;
+pub const DECOY_NAME: &str = "Inkwire Pen Arbitration Decoy";
 
 /// Key codes the keyboard device can send: the `KEY_*` range below the
 /// buttons, and the extended keys after them (`KEY_OK` .. `KEY_KBD_LCD_MENU5`).
@@ -116,6 +123,8 @@ fn ev_key(code: KeyCode, v: bool) -> InputEvent {
 
 pub struct Injector {
     pen: VirtualDevice,
+    /// Never sends anything; see the comment at the top.
+    _decoy: VirtualDevice,
     touch: VirtualDevice,
     keys: VirtualDevice,
     pointer: VirtualDevice,
@@ -191,6 +200,20 @@ impl Injector {
 
         let mut touch_keys = AttributeSet::<KeyCode>::new();
         touch_keys.insert(KeyCode::BTN_TOUCH);
+        // Made before the real touchscreen so it's the first one libinput
+        // sees even if the udev rule is missing.
+        let decoy = VirtualDevice::builder()?
+            .name(DECOY_NAME)
+            .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_DECOY, 1))
+            .with_properties(&direct)?
+            .with_keys(&touch_keys)?
+            .with_absolute_axis(&abs(Abs::ABS_X, 0, xmax, rx))?
+            .with_absolute_axis(&abs(Abs::ABS_Y, 0, ymax, ry))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_SLOT, 0, 1, 0))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_TRACKING_ID, 0, 65535, 0))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_POSITION_X, 0, xmax, rx))?
+            .with_absolute_axis(&abs(Abs::ABS_MT_POSITION_Y, 0, ymax, ry))?
+            .build()?;
         let touch = VirtualDevice::builder()?
             .name(TOUCH_NAME)
             .input_id(InputId::new(BusType::BUS_VIRTUAL, VENDOR, PRODUCT_TOUCH, 1))
@@ -285,6 +308,7 @@ impl Injector {
 
         Ok(Injector {
             pen,
+            _decoy: decoy,
             touch,
             keys,
             pointer,
