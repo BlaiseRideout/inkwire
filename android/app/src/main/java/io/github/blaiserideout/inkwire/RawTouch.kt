@@ -28,7 +28,7 @@ import rikka.shizuku.Shizuku
  */
 class RawTouch(
     private val context: Context,
-    private val onDevice: (index: Int, axes: EvdevInfo.TouchAxes) -> Unit,
+    private val onDevice: (index: Int, name: String, axes: EvdevInfo.TouchAxes) -> Unit,
     private val onFrame: (index: Int, timeUs: Long, contacts: IntArray) -> Unit,
     private val onState: (running: Boolean, message: String) -> Unit,
 ) {
@@ -77,7 +77,7 @@ class RawTouch(
         override fun onDevice(index: Int, name: String, axes: IntArray) {
             val a = EvdevInfo.TouchAxes.unpack(axes) ?: return
             Log.i(TAG, "raw touch: $name $a")
-            main.post { this@RawTouch.onDevice(index, a) }
+            main.post { this@RawTouch.onDevice(index, name, a) }
         }
         override fun onFrame(index: Int, timeUs: Long, contacts: IntArray) {
             main.post { if (wanted) this@RawTouch.onFrame(index, timeUs, contacts) }

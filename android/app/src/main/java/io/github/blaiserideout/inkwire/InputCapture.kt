@@ -85,6 +85,8 @@ class InputCapture(private val bridge: NativeBridge) {
         val pressure: Float, val majorPx: Float, val minorPx: Float, val palm: Boolean,
         /** False when the panel reports no pressure ([pressure] is then always 1). */
         val hasPressure: Boolean = true,
+        /** The panel's own ABS_MT_TOUCH_MAJOR value (-1 = not reported), for the knuckle size band. */
+        val majorRaw: Int = -1,
     )
 
     private val buf: ByteBuffer = ByteBuffer.allocateDirect(12 + 16 * 20).order(ByteOrder.LITTLE_ENDIAN)
@@ -170,12 +172,14 @@ class InputCapture(private val bridge: NativeBridge) {
         penTool = if (ev.getToolType(i) == MotionEvent.TOOL_TYPE_ERASER) Proto.PEN_TOOL_ERASER else Proto.PEN_TOOL_PEN
         val action = ev.actionMasked
         val isPenAction = ev.actionIndex == i
+        val wasTouching = penTouching
         when (action) {
             MotionEvent.ACTION_DOWN -> penTouching = true
             MotionEvent.ACTION_POINTER_DOWN -> if (isPenAction) penTouching = true
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> penTouching = false
             MotionEvent.ACTION_POINTER_UP -> if (isPenAction) penTouching = false
         }
+        if (penTouching && !wasTouching && rawMode) rejectRestingHand(ev.eventTime, eventTimeUs(ev))
         if (action == MotionEvent.ACTION_HOVER_EXIT) {
             handler.postDelayed(penOutOfRange, 40)
             return
@@ -463,6 +467,18 @@ class InputCapture(private val bridge: NativeBridge) {
         lastFingerEventMs.clear()
     }
 
+    /**
+     * The pen just touched: contacts that landed shortly before are the hand resting on the
+     * screen (knuckles), not fingers. They are cancelled and stay rejected until they lift.
+     */
+    private fun rejectRestingHand(tMs: Long, tUs: Long) {
+        val ids = palm.penTouched(tMs)
+        val rows = ids.filter { activeFingers.remove(it) }.mapNotNull { id ->
+            lastSample[id]?.let { Row(id, Proto.TOUCH_CANCELLED, it) }
+        }
+        sendRows(tUs, rows)
+    }
+
     /** Lifts everything the computer has down (fingers cancelled, pen out of range). */
     fun releaseAll() {
         keyboardMouse.releaseAll()
@@ -545,7 +561,7 @@ class InputCapture(private val bridge: NativeBridge) {
             }
             val kind = if (lifting) palm.lift(id, tMs) else palm.update(
                 id, tMs, mm(c.majorPx), mm(c.minorPx), firmwarePalm, nearPen,
-                mm(c.x), mm(c.y), if (c.hasPressure) c.pressure else -1f,
+                mm(c.x), mm(c.y), if (c.hasPressure) c.pressure else -1f, c.majorRaw,
             )
             if (BuildConfig.DEBUG && (rawLogged[id] != kind || lifting)) {
                 // Debug builds: one line per contact state change, to see where touches go.
