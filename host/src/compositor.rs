@@ -262,10 +262,7 @@ mod sway {
                     Some(crate::settings::Position::BelowRight) => {
                         below_main(&others, w, BelowAlign::Right)
                     }
-                    None => (
-                        others.iter().map(|o| o.x + o.w).max().unwrap_or(0),
-                        0,
-                    ),
+                    None => (others.iter().map(|o| o.x + o.w).max().unwrap_or(0), 0),
                 }
             }
         };

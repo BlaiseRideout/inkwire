@@ -238,8 +238,14 @@ mod tests {
         assert_eq!(parse_position("below-left"), Some(Position::BelowLeft));
         assert_eq!(parse_position("below-center"), Some(Position::BelowCenter));
         assert_eq!(parse_position(" below-right "), Some(Position::BelowRight));
-        assert_eq!(parse_position("2920,1540"), Some(Position::Exact(2920, 1540)));
-        assert_eq!(parse_position("2920x1540"), Some(Position::Exact(2920, 1540)));
+        assert_eq!(
+            parse_position("2920,1540"),
+            Some(Position::Exact(2920, 1540))
+        );
+        assert_eq!(
+            parse_position("2920x1540"),
+            Some(Position::Exact(2920, 1540))
+        );
         assert_eq!(parse_position("-100,200"), Some(Position::Exact(-100, 200)));
         assert_eq!(parse_position("invalid"), None);
     }
