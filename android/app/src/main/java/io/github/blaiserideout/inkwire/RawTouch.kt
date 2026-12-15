@@ -49,6 +49,13 @@ class RawTouch(
     private var bound = false
     /** The in-app shell-backed service, when Shizuku's helper couldn't start. */
     private var fallback: RawTouchService? = null
+    /**
+     * Shizuku's helper couldn't start (the Shizuku 13.6 bug), so the keyboard and mouse grab
+     * can't work. Stays set until the helper does connect. [onHelperBroken] hears changes.
+     */
+    var helperBroken = false
+        private set
+    var onHelperBroken: ((Boolean) -> Unit)? = null
     private val helperTimeout = Runnable {
         if (service == null && (wanted || penWanted || grabWanted)) {
             startFallback("Shizuku's helper didn't start within ${HELPER_TIMEOUT_MS / 1000} s")
@@ -110,6 +117,7 @@ class RawTouch(
                 if (binder !== f.asBinder()) { stopService(f); fallback = null }
             }
             use(IRawTouchService.Stub.asInterface(binder))
+            setHelperBroken(false)
         }
         override fun onServiceDisconnected(name: ComponentName?) {
             service = null
@@ -155,6 +163,13 @@ class RawTouch(
         val f = RawTouchService(ShizukuShell)
         fallback = f
         use(f)
+        setHelperBroken(true)
+    }
+
+    private fun setHelperBroken(broken: Boolean) {
+        if (broken == helperBroken) return
+        helperBroken = broken
+        onHelperBroken?.invoke(broken)
     }
 
     private fun stopService(s: IRawTouchService) {
@@ -307,9 +322,7 @@ class RawTouch(
         private const val PERMISSION_REQUEST = 4711
         private const val SERVICE_VERSION = 3
         private const val HELPER_TIMEOUT_MS = 5000L
-        private const val DEGRADED = "Reading the touchscreen through a Shizuku shell: Shizuku's " +
-            "helper service can't start here (a Shizuku 13.6 bug on some MediaTek tablets; 13.5.4 " +
-            "works). Raw touch works; capturing a Bluetooth/USB keyboard and mouse doesn't."
+        private const val DEGRADED = "Reading the touchscreen through a Shizuku shell (Shizuku 13.6 bug)"
     }
 
     /** Shizuku shell processes (Shizuku.newProcess, private since API 13: by reflection). */

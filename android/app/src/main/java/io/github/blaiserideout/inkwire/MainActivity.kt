@@ -63,6 +63,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var rawTouch: RawTouch
     private lateinit var rawStatus: TextView
     private lateinit var grabStatus: TextView
+    private lateinit var grabToggle: CheckBox
     private val rawAxes = HashMap<Int, EvdevInfo.TouchAxes>()
     private var rawPenAxes: EvdevInfo.PenAxes? = null
     private var rawPenStatus = "starting…"
@@ -161,8 +162,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun showGrabStatus(msg: String) {
+        if (rawTouch.helperBroken) {
+            // Shizuku 13.6 bug: the grab can't work, so the setting is off and says why.
+            grabStatus.text = GRAB_BROKEN
+            grabStatus.visibility = View.VISIBLE
+            return
+        }
         grabStatus.text = msg
         grabStatus.visibility = if (msg.isEmpty() || !prefs.getBoolean(KEY_GRAB_KEYS, false)) View.GONE else View.VISIBLE
+    }
+
+    private fun onHelperBroken(broken: Boolean) {
+        grabToggle.isEnabled = !broken
+        showGrabStatus("")
+        updateKeyboardMouse()
     }
 
     /** A Bluetooth or USB mouse or touchpad is connected. */
@@ -181,7 +194,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun updateKeyboardMouse() {
         val active = input.forwarding && hasWindowFocus()
         if (!active) input.keyboardMouse.releaseAll()
-        rawTouch.setGrab(active && prefs.getBoolean(KEY_GRAB_KEYS, false), { id, name, attached ->
+        rawTouch.setGrab(active && !rawTouch.helperBroken && prefs.getBoolean(KEY_GRAB_KEYS, false), { id, name, attached ->
             if (!attached) input.keyboardMouse.onEvdevGone(id)
             showGrabStatus(if (attached) "Passing through $name" else "Let go of $name")
         }, { id, t, events ->
@@ -501,16 +514,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             visibility = View.GONE
         }
         settings.addView(rawStatus)
-        settings.addView(toggle("Pass every key of a Bluetooth or USB keyboard and mouse to the computer, " +
+        grabToggle = toggle("Pass every key of a Bluetooth or USB keyboard and mouse to the computer, " +
             "Super, Home and Alt+Tab included (needs Shizuku; the tablet gets them back in the menu)", KEY_GRAB_KEYS, false) {
             updateKeyboardMouse()
-        })
+        }
+        grabToggle.isEnabled = !rawTouch.helperBroken
+        settings.addView(grabToggle)
         grabStatus = TextView(this).apply {
             setTextColor(0xFF999999.toInt())
             setPadding(48, 0, 0, 8)
             visibility = View.GONE
         }
         settings.addView(grabStatus)
+        showGrabStatus("")
+        rawTouch.onHelperBroken = ::onHelperBroken
         settings.addView(button("Calibrate touch and pen…").apply {
             textSize = 16f
             setOnClickListener { openCalibration() }
@@ -917,6 +934,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_PALM = "palm_size_check"
         private const val KEY_RAW_TOUCH = "raw_touch"
         private const val KEY_GRAB_KEYS = "grab_keyboard_mouse"
+        private const val GRAB_BROKEN = "Doesn't work with Shizuku 13.6 on this tablet (13.5.4 works)"
         private const val KEY_CORRECT = "apply_calibration"
         private const val KEY_LOW_LATENCY = "low_latency"
         private const val KEY_QUALITY = "prefer_quality"
