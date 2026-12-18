@@ -64,7 +64,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var rawStatus: TextView
     private lateinit var grabStatus: TextView
     private lateinit var grabToggle: CheckBox
-    private lateinit var palmToggle: CheckBox
     private lateinit var rawToggle: CheckBox
     private lateinit var recordToggle: CheckBox
     /** Knuckle rejection and contact logging: only apply in raw touch mode. */
@@ -107,7 +106,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             ::onConfigure, ::onStatus, ::onEnded, ::onRefresh, ::onPreset,
         )
         input = InputCapture(bridge)
-        input.palm.enabled = prefs.getBoolean(KEY_PALM, true)
+        // The size check runs only in raw touch mode: otherwise the tablet's own palm
+        // rejection (Wacom's) has already filtered the touches, and does it well.
+        input.palm.enabled = false
         applyKnuckleSettings()
         rawTouch = RawTouch(this, { i, name, a ->
             rawAxes[i] = a
@@ -182,8 +183,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     /**
      * Shows only the settings that can do something now. The ones that need Shizuku appear
      * while it runs (or while turned on, so they can say why they don't work and be turned
-     * off); knuckle and contact-log settings only in raw touch mode; the size check only
-     * outside it (raw touch always does its own).
+     * off); knuckle and contact-log settings only in raw touch mode.
      */
     private fun updateSettingsVisibility() {
         if (!::rawToggle.isInitialized) return
@@ -192,7 +192,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val raw = prefs.getBoolean(KEY_RAW_TOUCH, false)
         val grab = prefs.getBoolean(KEY_GRAB_KEYS, false)
         show(rawToggle, shizuku || raw)
-        show(palmToggle, !raw)
         for (v in rawOnlyViews) show(v, raw)
         show(recordToggle, shizuku || prefs.getBoolean(KEY_RECORD, false))
         show(grabToggle, (shizuku && !rawTouch.helperBroken) || grab)
@@ -267,7 +266,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val mode = running && prefs.getBoolean(KEY_RAW_TOUCH, false)
         input.rawMode = mode
         android.util.Log.i("inkwire", "raw touch: running=$running mode=$mode ${message.ifEmpty { "ok" }}")
-        input.palm.enabled = prefs.getBoolean(KEY_PALM, true) || mode
+        input.palm.enabled = mode
         rawStatus.text = message
         rawStatus.visibility = if (message.isEmpty() || !prefs.getBoolean(KEY_RAW_TOUCH, false)) View.GONE else View.VISIBLE
         calibration?.refreshRawLine()
@@ -679,10 +678,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         settings.addView(toggle("Use Wi-Fi alongside USB (sharper sooner, keeps going if the cable drops)", KEY_WIFI_ASSIST, true) {
             statusText.text = "Restart the app to apply"
         })
-        palmToggle = toggle("Extra palm rejection by contact size (on top of the tablet's own)", KEY_PALM, true) {
-            input.palm.enabled = it || input.rawMode
-        }
-        settings.addView(palmToggle)
         rawToggle = toggle("Read touch straight from the touchscreen, also while the pen hovers " +
             "(needs Shizuku; Inkwire then does all palm rejection)", KEY_RAW_TOUCH, false) {
             rawTouch.setEnabled(rawWanted())
@@ -1116,7 +1111,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_WIFI = "allow_wifi"
         private const val KEY_WIFI_ASSIST = "wifi_assist"
         private const val KEY_HOST = "host_id"
-        private const val KEY_PALM = "palm_size_check"
         private const val KEY_RAW_TOUCH = "raw_touch"
         private const val KEY_KNUCKLE = "knuckle_rejection"
         private const val KEY_KNUCKLE_TUNING = "knuckle_tuning"
