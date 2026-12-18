@@ -41,7 +41,6 @@ struct App {
     ANativeWindow *window = nullptr;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     std::unique_ptr<SwapchainTarget> swap;
-    bool low_latency = true;
 };
 
 App *from(jlong h) { return reinterpret_cast<App *>(h); }
@@ -194,8 +193,8 @@ JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeS
         return;
     }
     a->swap = std::make_unique<SwapchainTarget>();
-    if (!a->swap->create(&a->ctx, a->surface,
-                         a->low_latency ? PresentPreference::LowLatency : PresentPreference::Vsync)) {
+    // Mailbox where offered: the newest frame wins at each vsync without tearing.
+    if (!a->swap->create(&a->ctx, a->surface, PresentPreference::LowLatency)) {
         destroy_surface_locked(a);
         return;
     }
@@ -398,11 +397,6 @@ JNIEXPORT jboolean JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nat
     // run_primary returns, under mu.
     std::lock_guard<std::mutex> lock(a->mu);
     return a->session && a->session->send(uint16_t(type), p, uint32_t(len));
-}
-
-JNIEXPORT void JNICALL Java_io_github_blaiserideout_inkwire_NativeBridge_nativeSetLowLatency(JNIEnv *, jobject, jlong h,
-                                                                                             jboolean on) {
-    from(h)->low_latency = on;
 }
 
 }  // extern "C"

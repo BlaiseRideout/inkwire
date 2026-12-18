@@ -31,6 +31,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import rikka.shizuku.Shizuku
 
 /**
  * The whole app: a full-screen Vulkan surface showing the desktop, plus an overlay for
@@ -41,8 +42,8 @@ import java.nio.ByteOrder
  *    "Reconnecting…" and keep accepting connections for the 30 s grace period.
  *  - Replug / better link: the host opens a new stream; it takes over without a waiting screen.
  *  - Tablet sleeps: DEVICE_EVENT 1 (2 on wake); the stream stays open if Android allows.
- *  - Ending on purpose: Back or a four-finger hold opens the menu; "Hold to end session"
- *    must be held through a 3 s countdown, then BYE reason 1 is sent.
+ *  - Ending on purpose: Back or a four-finger hold opens the menu (a tap outside it closes
+ *    it); "Hold to end session" must be held through a 3 s countdown, then BYE reason 1 is sent.
  */
 class MainActivity : Activity(), SurfaceHolder.Callback {
     private enum class Ui { WAITING, CONNECTED, MENU, RECONNECTING, ENDED, HOST_ASLEEP }
@@ -54,7 +55,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var statusText: TextView
     private lateinit var settings: LinearLayout
     private lateinit var holdButton: TextView
-    private lateinit var resumeButton: TextView
     private lateinit var qualityToggle: CheckBox
     private lateinit var wifiToggle: CheckBox
     private lateinit var hostList: LinearLayout
@@ -64,6 +64,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var rawStatus: TextView
     private lateinit var grabStatus: TextView
     private lateinit var grabToggle: CheckBox
+    private lateinit var rawToggle: CheckBox
+    private lateinit var recordToggle: CheckBox
+    /** Knuckle rejection and contact logging: only apply in raw touch mode. */
+    private val rawOnlyViews = ArrayList<View>()
     private val rawAxes = HashMap<Int, EvdevInfo.TouchAxes>()
     private var rawPenAxes: EvdevInfo.PenAxes? = null
     private var rawPenStatus = "starting…"
@@ -102,7 +106,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             ::onConfigure, ::onStatus, ::onEnded, ::onRefresh, ::onPreset,
         )
         input = InputCapture(bridge)
-        input.palm.enabled = prefs.getBoolean(KEY_PALM, true)
+        // The size check runs only in raw touch mode: otherwise the tablet's own palm
+        // rejection (Wacom's) has already filtered the touches, and does it well.
+        input.palm.enabled = false
         applyKnuckleSettings()
         rawTouch = RawTouch(this, { i, name, a ->
             rawAxes[i] = a
@@ -111,7 +117,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }, ::onRawFrame, ::onRawState)
         input.pxPerMm = resources.displayMetrics.xdpi / 25.4f
         input.onFourFingerHold = { runOnUiThread { if (ui == Ui.CONNECTED) setUi(Ui.MENU) } }
-        bridge.setLowLatency(prefs.getBoolean(KEY_LOW_LATENCY, true))
 
         surfaceView = InkSurfaceView(this).also { it.input = input }
         surfaceView.onPointerCaptureLost = { input.keyboardMouse.releaseAll() }
@@ -126,11 +131,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             setOnClickListener { if (ui == Ui.MENU) setUi(Ui.CONNECTED) }
         }
         root.addView(menuScrim, FrameLayout.LayoutParams(-1, -1))
-        // The settings list is taller than a landscape screen: let it scroll.
-        root.addView(android.widget.ScrollView(this).apply {
+        // The settings fit a landscape screen; scrolling is only a fallback for small ones.
+        // The box never spans the screen: a tap beside it closes the menu (see MenuLayout).
+        val menuBox = android.widget.ScrollView(this).apply {
             isFillViewport = false
-            addView(buildOverlay())
-        }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            addView(buildOverlay(), FrameLayout.LayoutParams(-1, -2))
+        }
+        root.addView(menuBox, FrameLayout.LayoutParams(
+            MenuLayout.boxWidthPx(resources.displayMetrics.widthPixels, resources.displayMetrics.density), -2, Gravity.CENTER))
+        root.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+            val w = MenuLayout.boxWidthPx(r - l, resources.displayMetrics.density)
+            val lp = menuBox.layoutParams
+            if (lp.width != w) { lp.width = w; menuBox.post { menuBox.layoutParams = lp } }
+        }
         statsText = TextView(this).apply {
             typeface = android.graphics.Typeface.MONOSPACE
             textSize = 12f
@@ -157,6 +170,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (prefs.getBoolean(KEY_RECORD, false)) setRecording(true)
         (getSystemService(Context.INPUT_SERVICE) as InputManager).registerInputDeviceListener(inputDeviceListener, handler)
         loadCorrections()
+        Shizuku.addBinderReceivedListenerSticky(shizukuUp)
+        Shizuku.addBinderDeadListener(shizukuDown)
+        updateSettingsVisibility()
+    }
+
+    // ---------------- settings visibility ----------------
+
+    private val shizukuUp = Shizuku.OnBinderReceivedListener { handler.post(::updateSettingsVisibility) }
+    private val shizukuDown = Shizuku.OnBinderDeadListener { handler.post(::updateSettingsVisibility) }
+
+    /**
+     * Shows only the settings that can do something now. The ones that need Shizuku appear
+     * while it runs (or while turned on, so they can say why they don't work and be turned
+     * off); knuckle and contact-log settings only in raw touch mode.
+     */
+    private fun updateSettingsVisibility() {
+        if (!::rawToggle.isInitialized) return
+        fun show(v: View, on: Boolean) { v.visibility = if (on) View.VISIBLE else View.GONE }
+        val shizuku = try { Shizuku.pingBinder() } catch (_: Exception) { false }
+        val raw = prefs.getBoolean(KEY_RAW_TOUCH, false)
+        val grab = prefs.getBoolean(KEY_GRAB_KEYS, false)
+        show(rawToggle, shizuku || raw)
+        for (v in rawOnlyViews) show(v, raw)
+        show(recordToggle, shizuku || prefs.getBoolean(KEY_RECORD, false))
+        show(grabToggle, (shizuku && !rawTouch.helperBroken) || grab)
+        showGrabStatus(grabStatus.text.toString().takeIf { it != GRAB_BROKEN }.orEmpty())
+        show(rawStatus, raw && rawStatus.text.isNotEmpty())
     }
 
     // ---------------- keyboard and mouse ----------------
@@ -169,9 +209,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun showGrabStatus(msg: String) {
         if (rawTouch.helperBroken) {
-            // Shizuku 13.6 bug: the grab can't work, so the setting is off and says why.
+            // Shizuku 13.6 bug: the grab can't work, so the setting is off and, if it was
+            // turned on, says why (otherwise it's hidden).
             grabStatus.text = GRAB_BROKEN
-            grabStatus.visibility = View.VISIBLE
+            grabStatus.visibility = if (prefs.getBoolean(KEY_GRAB_KEYS, false)) View.VISIBLE else View.GONE
             return
         }
         grabStatus.text = msg
@@ -181,6 +222,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun onHelperBroken(broken: Boolean) {
         grabToggle.isEnabled = !broken
         showGrabStatus("")
+        updateSettingsVisibility()
         updateKeyboardMouse()
     }
 
@@ -224,7 +266,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val mode = running && prefs.getBoolean(KEY_RAW_TOUCH, false)
         input.rawMode = mode
         android.util.Log.i("inkwire", "raw touch: running=$running mode=$mode ${message.ifEmpty { "ok" }}")
-        input.palm.enabled = prefs.getBoolean(KEY_PALM, true) || mode
+        input.palm.enabled = mode
         rawStatus.text = message
         rawStatus.visibility = if (message.isEmpty() || !prefs.getBoolean(KEY_RAW_TOUCH, false)) View.GONE else View.VISIBLE
         calibration?.refreshRawLine()
@@ -366,10 +408,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun addKnuckleSettings() {
-        settings.addView(toggle("Raw touch: ignore resting knuckles (weak, jittery or flickering contacts; " +
+        rawOnlyViews += toggle("Raw touch: ignore resting knuckles (weak, jittery or flickering contacts; " +
             "new touches wait ${KnuckleParams().windowMs} ms to be checked)", KEY_KNUCKLE, true) {
             applyKnuckleSettings()
-        })
+        }
         val note = TextView(this).apply {
             setTextColor(0xFF999999.toInt())
             setPadding(48, 0, 0, 8)
@@ -392,17 +434,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         field.setOnFocusChangeListener { _, focused -> if (!focused) save() }
         note.text = "In use: " + input.palm.knuckle.format()
         field.setPadding(48, 8, 8, 8)
-        settings.addView(field)
-        settings.addView(note)
-        settings.addView(toggle("Record touch sessions for tuning palm rejection: the touchscreen's raw contacts " +
+        rawOnlyViews += field
+        rawOnlyViews += note
+        recordToggle = toggle("Record touch sessions for tuning palm rejection: the touchscreen's raw contacts " +
             "next to what the tablet delivered (needs Shizuku; draw as usual, then turn off). Saved to " +
             "Android/data/$packageName/files/touchlog/", KEY_RECORD, false) {
             setRecording(it)
-        })
-        settings.addView(toggle("Raw touch: log every contact's size, pressure and movement to " +
+            updateSettingsVisibility()
+        }
+        rawOnlyViews += toggle("Raw touch: log every contact's size, pressure and movement to " +
             "Android/data/$packageName/files/touchlog/ (for tuning)", KEY_TOUCH_LOG, false) {
             setContactLog(it)
-        })
+        }
+        for (v in rawOnlyViews) settings.addView(v)
+        settings.addView(recordToggle)
     }
 
     private fun setContactLog(on: Boolean) {
@@ -459,6 +504,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             "raw touch".takeIf { java.io.File(calibrationDir(), "finger-raw.map").exists() },
         )
         if (::correctToggle.isInitialized) {
+            correctToggle.visibility = if (have.isEmpty()) View.GONE else View.VISIBLE
             correctToggle.text = "Correct positions with the saved calibration (" +
                 (if (have.isEmpty()) "none saved yet" else have.joinToString(", ")) + ")"
         }
@@ -611,9 +657,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         overlay.addView(statusText)
 
         holdButton = button("Hold to end session").apply { setOnTouchListener(HoldToEnd()) }
-        resumeButton = button("Back to drawing").apply { setOnClickListener { setUi(Ui.CONNECTED) } }
         overlay.addView(holdButton)
-        overlay.addView(resumeButton)
 
         settings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         settings.addView(TextView(this).apply {
@@ -634,13 +678,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         settings.addView(toggle("Use Wi-Fi alongside USB (sharper sooner, keeps going if the cable drops)", KEY_WIFI_ASSIST, true) {
             statusText.text = "Restart the app to apply"
         })
-        settings.addView(toggle("Extra palm rejection by contact size (on top of the tablet's own)", KEY_PALM, true) {
-            input.palm.enabled = it || input.rawMode
-        })
-        settings.addView(toggle("Read touch straight from the touchscreen, also while the pen hovers " +
+        rawToggle = toggle("Read touch straight from the touchscreen, also while the pen hovers " +
             "(needs Shizuku; Inkwire then does all palm rejection)", KEY_RAW_TOUCH, false) {
             rawTouch.setEnabled(rawWanted())
-        })
+            updateSettingsVisibility()
+        }
+        settings.addView(rawToggle)
         rawStatus = TextView(this).apply {
             setTextColor(0xFF999999.toInt())
             setPadding(48, 0, 0, 8)
@@ -651,6 +694,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         grabToggle = toggle("Pass every key of a Bluetooth or USB keyboard and mouse to the computer, " +
             "Super, Home and Alt+Tab included (needs Shizuku; the tablet gets them back in the menu)", KEY_GRAB_KEYS, false) {
             updateKeyboardMouse()
+            updateSettingsVisibility()
         }
         grabToggle.isEnabled = !rawTouch.helperBroken
         settings.addView(grabToggle)
@@ -670,7 +714,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             loadCorrections()
         }
         settings.addView(correctToggle)
-        settings.addView(toggle("Lowest latency presentation", KEY_LOW_LATENCY, true) { bridge.setLowLatency(it) })
         settings.addView(toggle("Show debug stats", KEY_STATS, false) { showStats(it) })
         overlay.addView(settings)
         return overlay
@@ -741,7 +784,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         // Reconnecting and the menu sit over the last frame, dimmed; idle states are opaque.
         overlay.setBackgroundColor(if (state == Ui.RECONNECTING || menu) 0xB0000000.toInt() else 0xEE202020.toInt())
         holdButton.visibility = if (menu) View.VISIBLE else View.GONE
-        resumeButton.visibility = if (menu) View.VISIBLE else View.GONE
         holdButton.text = "Hold to end session"
         settings.visibility = if (state == Ui.RECONNECTING) View.GONE else View.VISIBLE
         statusText.text = message ?: when (state) {
@@ -865,6 +907,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         contentResolver.unregisterContentObserver(refreshSettingObserver)
         (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(inputDeviceListener)
         setRecording(false)
+        Shizuku.removeBinderReceivedListener(shizukuUp)
+        Shizuku.removeBinderDeadListener(shizukuDown)
         rawTouch.destroy()
         closeContactLog()
         connections.shutdown()
@@ -1067,7 +1111,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_WIFI = "allow_wifi"
         private const val KEY_WIFI_ASSIST = "wifi_assist"
         private const val KEY_HOST = "host_id"
-        private const val KEY_PALM = "palm_size_check"
         private const val KEY_RAW_TOUCH = "raw_touch"
         private const val KEY_KNUCKLE = "knuckle_rejection"
         private const val KEY_KNUCKLE_TUNING = "knuckle_tuning"
@@ -1076,7 +1119,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_GRAB_KEYS = "grab_keyboard_mouse"
         private const val GRAB_BROKEN = "Doesn't work with Shizuku 13.6 on this tablet (13.5.4 works)"
         private const val KEY_CORRECT = "apply_calibration"
-        private const val KEY_LOW_LATENCY = "low_latency"
         private const val KEY_QUALITY = "prefer_quality"
         private const val KEY_STATS = "show_stats"
         private const val STATS_INTERVAL_MS = 500L
