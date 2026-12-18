@@ -87,6 +87,13 @@ those in use). "Log every contact…" writes one line per contact (size, movemen
 `Android/data/<package>/files/touchlog/` for tuning:
 `adb pull /sdcard/Android/data/<package>/files/touchlog/`.
 
+To tune against the tablet's own (Wacom) palm rejection, turn on "Record touch sessions…"
+with raw touch off and draw as usual, then turn it off. Inkwire reads the raw touchscreen
+alongside and writes both streams to `files/touchlog/session-*.txt`. `android/tools/touchsession.py`
+labels each raw contact by what the tablet did with it (delivered as a finger, flagged as a
+palm, or dropped) and scores the knuckle rules against those labels (`--params` to try
+other thresholds, `--csv` for a per-contact table).
+
 Shizuku 13.6.0 can't start user services on some MediaTek tablets, the MovinkPad included
 (the helper crashes in `LoadedApk.makeApplicationInner`; Shizuku issue #1198; 13.5.4 works).
 If the helper hasn't connected after 5 s, Inkwire runs `RawTouchService` in its own process

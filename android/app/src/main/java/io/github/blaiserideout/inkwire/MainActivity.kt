@@ -107,6 +107,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         rawTouch = RawTouch(this, { i, name, a ->
             rawAxes[i] = a
             if (rawPanel != name) { rawPanel = name; applyKnuckleSettings() }
+            recorder?.marker("axes $i \"$name\" $a")
         }, ::onRawFrame, ::onRawState)
         input.pxPerMm = resources.displayMetrics.xdpi / 25.4f
         input.onFourFingerHold = { runOnUiThread { if (ui == Ui.CONNECTED) setUi(Ui.MENU) } }
@@ -152,7 +153,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         setUi(Ui.WAITING, if (bridge.ok) null else "Vulkan is not available on this device")
         listen()
         showHosts(discovery.current, pickedHost())
-        rawTouch.setEnabled(prefs.getBoolean(KEY_RAW_TOUCH, false))
+        rawTouch.setEnabled(rawWanted())
+        if (prefs.getBoolean(KEY_RECORD, false)) setRecording(true)
         (getSystemService(Context.INPUT_SERVICE) as InputManager).registerInputDeviceListener(inputDeviceListener, handler)
         loadCorrections()
     }
@@ -290,6 +292,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 (c[i + RawTouchFrame.X] - a.x.min).toFloat() / (a.x.max - a.x.min).coerceAtLeast(1),
                 (c[i + RawTouchFrame.Y] - a.y.min).toFloat() / (a.y.max - a.y.min).coerceAtLeast(1),
             )
+            recorder?.raw(index, timeUs, c, i, p[0], p[1])
             val pr = a.pressure.max - a.pressure.min
             out += InputCapture.RawContact(
                 id = (index shl 12) or (c[i + RawTouchFrame.ID] and 0xfff),
@@ -307,6 +310,43 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         calibration?.onRawTouch(timeUs, out)
         input.onRawContacts(timeUs, out)
+    }
+
+    // ---------------- touch session recording ----------------
+
+    private var recorder: TouchRecorder? = null
+
+    /** The raw stream runs for raw touch mode, and also while a session is being recorded. */
+    private fun rawWanted() = prefs.getBoolean(KEY_RAW_TOUCH, false) || prefs.getBoolean(KEY_RECORD, false)
+
+    private fun setRecording(on: Boolean) {
+        if (!on) {
+            recorder?.close()
+            recorder?.let { android.util.Log.i("inkwire", "touch recording saved: ${it.path}") }
+            recorder = null
+            input.onAndroidEvent = null
+            input.onForwarding = null
+        } else if (recorder == null) {
+            val dir = getExternalFilesDir("touchlog") ?: return
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+            val r = TouchRecorder(java.io.File(dir, "session-$stamp.txt"))
+            val d = currentDisplay()
+            val size = android.graphics.Point()
+            @Suppress("DEPRECATION") d.getRealSize(size)
+            val header = buildString {
+                append("inkwire touch session v1\n")
+                append("display ${size.x}x${size.y} rotation ${d.rotation} view ${surfaceView.width}x${surfaceView.height} ")
+                append("pxPerMm ${"%.3f".format(input.pxPerMm)}\n")
+                append("rawTouchMode ${prefs.getBoolean(KEY_RAW_TOUCH, false)} panel \"$rawPanel\"\n")
+                for ((i, a) in rawAxes) append("axes $i $a\n")
+                append("knuckle ${input.palm.knuckle.format()}")
+            }
+            if (!r.open(header)) return
+            recorder = r
+            input.onAndroidEvent = { r.android(it) }
+            input.onForwarding = { r.marker(if (it) "forwarding on" else "forwarding off") }
+        }
+        rawTouch.setEnabled(rawWanted())
     }
 
     // ---------------- knuckle rejection (raw touch) ----------------
@@ -354,6 +394,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         field.setPadding(48, 8, 8, 8)
         settings.addView(field)
         settings.addView(note)
+        settings.addView(toggle("Record touch sessions for tuning palm rejection: the touchscreen's raw contacts " +
+            "next to what the tablet delivered (needs Shizuku; draw as usual, then turn off). Saved to " +
+            "Android/data/$packageName/files/touchlog/", KEY_RECORD, false) {
+            setRecording(it)
+        })
         settings.addView(toggle("Raw touch: log every contact's size, pressure and movement to " +
             "Android/data/$packageName/files/touchlog/ (for tuning)", KEY_TOUCH_LOG, false) {
             setContactLog(it)
@@ -478,7 +523,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 })
             } else {
                 rawTouch.setPenListener(null, null, null)
-                rawTouch.setEnabled(prefs.getBoolean(KEY_RAW_TOUCH, false))
+                rawTouch.setEnabled(rawWanted())
             }
         }
 
@@ -594,7 +639,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         })
         settings.addView(toggle("Read touch straight from the touchscreen, also while the pen hovers " +
             "(needs Shizuku; Inkwire then does all palm rejection)", KEY_RAW_TOUCH, false) {
-            rawTouch.setEnabled(it)
+            rawTouch.setEnabled(rawWanted())
         })
         rawStatus = TextView(this).apply {
             setTextColor(0xFF999999.toInt())
@@ -819,6 +864,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         contentResolver.unregisterContentObserver(refreshSettingObserver)
         (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(inputDeviceListener)
+        setRecording(false)
         rawTouch.destroy()
         closeContactLog()
         connections.shutdown()
@@ -1026,6 +1072,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val KEY_KNUCKLE = "knuckle_rejection"
         private const val KEY_KNUCKLE_TUNING = "knuckle_tuning"
         private const val KEY_TOUCH_LOG = "touch_contact_log"
+        private const val KEY_RECORD = "record_touch_session"
         private const val KEY_GRAB_KEYS = "grab_keyboard_mouse"
         private const val GRAB_BROKEN = "Doesn't work with Shizuku 13.6 on this tablet (13.5.4 works)"
         private const val KEY_CORRECT = "apply_calibration"
