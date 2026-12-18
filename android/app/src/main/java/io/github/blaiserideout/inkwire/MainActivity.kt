@@ -131,10 +131,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         root.addView(menuScrim, FrameLayout.LayoutParams(-1, -1))
         // The settings fit a landscape screen; scrolling is only a fallback for small ones.
-        root.addView(android.widget.ScrollView(this).apply {
+        // The box never spans the screen: a tap beside it closes the menu (see MenuLayout).
+        val menuBox = android.widget.ScrollView(this).apply {
             isFillViewport = false
-            addView(buildOverlay())
-        }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            addView(buildOverlay(), FrameLayout.LayoutParams(-1, -2))
+        }
+        root.addView(menuBox, FrameLayout.LayoutParams(
+            MenuLayout.boxWidthPx(resources.displayMetrics.widthPixels, resources.displayMetrics.density), -2, Gravity.CENTER))
+        root.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+            val w = MenuLayout.boxWidthPx(r - l, resources.displayMetrics.density)
+            val lp = menuBox.layoutParams
+            if (lp.width != w) { lp.width = w; menuBox.post { menuBox.layoutParams = lp } }
+        }
         statsText = TextView(this).apply {
             typeface = android.graphics.Typeface.MONOSPACE
             textSize = 12f
