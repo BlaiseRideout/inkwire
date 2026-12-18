@@ -51,8 +51,10 @@ class InputCapture(private val bridge: NativeBridge) {
         set(on) {
             if (field == on) return
             field = on
+            onForwarding?.invoke(on)
             if (!on) releaseAll() else awaitDown = true
         }
+    var onForwarding: ((Boolean) -> Unit)? = null
     /** Fingers still down from before forwarding resumed are skipped until all lift. */
     private var awaitDown = false
     /**
@@ -147,7 +149,11 @@ class InputCapture(private val bridge: NativeBridge) {
         return (y - (viewHeight - streamHeight * s) / 2f) / s
     }
 
+    /** Sees every pointer event first, as Android delivered it (touch session recording). */
+    var onAndroidEvent: ((MotionEvent) -> Unit)? = null
+
     fun onMotionEvent(ev: MotionEvent): Boolean {
+        onAndroidEvent?.invoke(ev)
         if (!forwarding) return true  // swallowed: the menu or an idle screen is up
         if (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE) {
             return keyboardMouse.onMouseEvent(ev, captured = false)
