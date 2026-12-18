@@ -72,7 +72,6 @@ class NativeBridge(
     fun reportRefresh(mhz: Int) = post { nativeReportRefresh(handle, mhz) }
     /** 0 = prefer responsiveness, 1 = prefer quality. Sent to the host (PREFERENCES). */
     fun setPreset(preset: Int) = post { nativeSetPreset(handle, preset) }
-    fun setLowLatency(on: Boolean) { if (ok) nativeSetLowLatency(handle, on) }
 
     fun destroy() {
         sender.shutdownNow()
@@ -109,7 +108,6 @@ class NativeBridge(
     private external fun nativeReportRefresh(handle: Long, mhz: Int)
     private external fun nativeSetPreset(handle: Long, preset: Int)
     private external fun nativeSetDisplayModes(handle: Long, refreshMhz: IntArray)
-    private external fun nativeSetLowLatency(handle: Long, on: Boolean)
 
     companion object {
         init { System.loadLibrary("inkwire") }
