@@ -97,6 +97,12 @@ pub fn tablet_apps() -> Vec<String> {
 
 /// Pen tap with the barrel button held on the tray, a bar or another shell
 /// surface = right click (Hyprland). `barrel_right_click = off` turns it off.
+/// Keep window animations on the tablet monitor (`tablet_animations = on`).
+/// Off by default: see `compositor::hypr::no_animations_on`.
+pub fn tablet_animations() -> bool {
+    flag("tablet_animations").unwrap_or(false)
+}
+
 pub fn barrel_right_click() -> bool {
     get("barrel_right_click").is_none_or(|v| v.trim() != "off")
 }

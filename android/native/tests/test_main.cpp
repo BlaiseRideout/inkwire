@@ -702,6 +702,38 @@ static void test_tile_codec() {
                            w * 4));
     CHECK(out[4 * 50 + 1] == rgb[3 * 50 + 1]);
 #endif
+    // GDIFF (planes G, R-G, B-G): exact, raw and compressed, packed RGB and RGBX.
+    {
+        const size_t n = size_t(w) * h;
+        std::vector<uint8_t> planes(n * 3);
+        for (size_t i = 0; i < n; i++) {
+            planes[i] = rgb[i * 3 + 1];
+            planes[n + i] = uint8_t(rgb[i * 3] - rgb[i * 3 + 1]);
+            planes[2 * n + i] = uint8_t(rgb[i * 3 + 2] - rgb[i * 3 + 1]);
+        }
+        std::vector<uint8_t> back(n * 3);
+        CHECK(decode_tile_rgb(INKW_ENC_RAW, INKW_FMT_GDIFF, planes.data(), planes.size(), w, h,
+                              uint32_t(planes.size()), back.data()));
+        CHECK(back == rgb);
+        std::fill(out.begin(), out.end(), 0);
+        CHECK(decode_tile_rgbx(INKW_ENC_RAW, INKW_FMT_GDIFF, planes.data(), planes.size(), w, h,
+                               uint32_t(planes.size()), out.data(), w * 4));
+        bool ok = true;
+        for (size_t i = 0; i < n; i++)
+            ok &= out[i * 4] == rgb[i * 3] && out[i * 4 + 1] == rgb[i * 3 + 1] && out[i * 4 + 2] == rgb[i * 3 + 2];
+        CHECK(ok);
+#if INKWIRE_WITH_ZSTD
+        std::vector<uint8_t> zp(ZSTD_compressBound(planes.size()));
+        zp.resize(ZSTD_compress(zp.data(), zp.size(), planes.data(), planes.size(), 1));
+        std::fill(back.begin(), back.end(), 0);
+        CHECK(decode_tile_rgb(INKW_ENC_ZSTD, INKW_FMT_GDIFF, zp.data(), zp.size(), w, h, uint32_t(planes.size()),
+                              back.data()));
+        CHECK(back == rgb);
+#endif
+        CHECK(supported_tile_codecs() & INKW_CODEC_TILE_GDIFF);
+        CHECK(!decode_tile_rgb(INKW_ENC_RAW, 7, planes.data(), planes.size(), w, h, uint32_t(planes.size()),
+                               back.data()));
+    }
     // Malformed: wrong raw_len and truncated LZ4 must fail, not crash.
     CHECK(!decode_tile_rgbx(INKW_ENC_RAW, INKW_FMT_RGB888, rgb.data(), rgb.size(), w, h, 12, out.data(), w * 4));
     CHECK(!decode_tile_rgbx(INKW_ENC_LZ4, INKW_FMT_RGB888, lz.data() + sizeof(inkw_tile), 3, w, h,

@@ -4,10 +4,15 @@
 //! until it fits:
 //!
 //! 1. full-resolution LZ4 (the default);
-//! 2. half-resolution LZ4 (`HALF_TILE`, see [`crate::half`]) for clusters that
+//! 2. full-resolution dense lossless ([`crate::pack`]: zstd, and the GDIFF
+//!    format for gray UI text), if the device decodes it;
+//! 3. half-resolution LZ4 (`HALF_TILE`, see [`crate::half`]) for clusters that
 //!    just changed (a dialog opening): sharp text after a 2x upscale, refined
-//!    to full resolution within a few frames;
-//! 3. PyroWave for clusters that keep changing across consecutive frames
+//!    to full resolution within a few frames. Blocks of a half-res cluster
+//!    that pack well losslessly (text, flat UI) go back to full resolution
+//!    with whatever budget the step down left over, so text in a dialog
+//!    stays sharp while a picture inside it goes half-res;
+//! 4. PyroWave for clusters that keep changing across consecutive frames
 //!    (a brush stroke, video, an animation), one rectangle each (whole
 //!    regions suit the wavelet better than separate tiles). A half-res
 //!    cluster still far over budget falls to PyroWave too.
@@ -19,6 +24,7 @@
 
 use crate::capture::{Frame, GpuFrame, PixelFormat, Rect};
 use crate::half::{self, HalfHeader};
+use crate::pack::Packer;
 use crate::proto::{ENC_LZ4, FMT_RGB888, TileHeader};
 use crate::pyrowave::{self, EncoderCache, Planes};
 use rayon::prelude::*;
@@ -165,25 +171,42 @@ struct TierIn {
 /// costliest first and only while the frame is over `budget`:
 ///
 /// 1. moving clusters go PyroWave (they would never stay sharp anyway);
-/// 2. fresh clusters (and moving ones, without PyroWave) go half-res if
-///    that's smaller (`half(k)` makes cluster k's half-res updates and
-///    returns their size, or `None` if there is no half-res tier);
-/// 3. clusters still full-res go PyroWave;
-/// 4. half-res clusters go PyroWave too while the frame is more than
+/// 2. any cluster goes dense lossless if that's smaller
+///    (`alt(k, Alt::Dense)` makes cluster k's dense updates and returns
+///    their size, or `None` if the device has no dense packing);
+/// 3. fresh clusters (and moving ones, without PyroWave) go half-res if
+///    that's smaller (`alt(k, Alt::Half)`, likewise);
+/// 4. clusters still full-res go PyroWave;
+/// 5. half-res clusters go PyroWave too while the frame is more than
 ///    `HALF_SLACK` over.
 ///
-/// Returns (half-res, PyroWave, bytes of everything not PyroWave).
+/// Returns the tiers and the bytes of everything not PyroWave.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Alt {
+    Dense,
+    Half,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Tiers {
+    dense: Vec<usize>,
+    half: Vec<usize>,
+    pyro: Vec<usize>,
+    rest: usize,
+}
+
 fn choose_tiers(
     c: &[TierIn],
     budget: usize,
     has_pyro: bool,
-    mut half: impl FnMut(usize) -> Option<usize>,
-) -> (Vec<usize>, Vec<usize>, usize) {
+    mut alt: impl FnMut(usize, Alt) -> Option<usize>,
+) -> Tiers {
     let mut order: Vec<usize> = (0..c.len()).collect();
     order.sort_by_key(|k| std::cmp::Reverse(c[*k].cost));
     let mut cost: Vec<usize> = c.iter().map(|t| t.cost).collect();
     let mut rest: usize = cost.iter().sum();
-    let (mut half_k, mut pyro_k): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+    let (mut dense_k, mut half_k, mut pyro_k): (Vec<usize>, Vec<usize>, Vec<usize>) =
+        (vec![], vec![], vec![]);
     // Each PyroWave rectangle gets at least 16 KiB.
     let total = |rest: usize, pyro: &Vec<usize>| rest + pyro.len() * 16 * 1024;
     if has_pyro {
@@ -201,15 +224,31 @@ fn choose_tiers(
         if total(rest, &pyro_k) <= budget {
             break;
         }
+        if pyro_k.contains(&k) {
+            continue;
+        }
+        if let Some(d) = alt(k, Alt::Dense)
+            && d < cost[k]
+        {
+            rest = rest - cost[k] + d;
+            cost[k] = d;
+            dense_k.push(k);
+        }
+    }
+    for &k in &order {
+        if total(rest, &pyro_k) <= budget {
+            break;
+        }
         if !c[k].big || pyro_k.contains(&k) {
             continue;
         }
-        if let Some(h) = half(k)
+        if let Some(h) = alt(k, Alt::Half)
             && h < cost[k]
         {
             rest = rest - cost[k] + h;
             cost[k] = h;
             half_k.push(k);
+            dense_k.retain(|d| *d != k);
         }
     }
     if has_pyro {
@@ -220,6 +259,7 @@ fn choose_tiers(
             if c[k].big && !half_k.contains(&k) && !pyro_k.contains(&k) {
                 rest -= cost[k];
                 pyro_k.push(k);
+                dense_k.retain(|d| *d != k);
             }
         }
         for &k in &order {
@@ -233,7 +273,12 @@ fn choose_tiers(
             }
         }
     }
-    (half_k, pyro_k, rest)
+    Tiers {
+        dense: dense_k,
+        half: half_k,
+        pyro: pyro_k,
+        rest,
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -271,6 +316,8 @@ pub struct Encoder {
     streak: Vec<u8>,
     /// The device decodes `HALF_TILE` (§5.10).
     half: bool,
+    /// Dense lossless packing the device decodes (zstd, GDIFF).
+    pack: Packer,
     /// Per tile: how many near-match COPYs (see `APPROX_MEAN`) its device
     /// pixels went through since they were last sent; each can be off by
     /// up to half a pixel, so this caps how far they drift.
@@ -318,7 +365,17 @@ const MOVING_FRACTION: f64 = 0.25;
 const HALF_SLACK: f64 = 1.5;
 /// Tile rows one `HALF_TILE` spans (when the runs line up): taller blocks
 /// carry relatively less apron.
-const HALF_ROWS: u32 = 4;
+const HALF_ROWS: u32 = 2;
+/// Rows per dense lossless block.
+const DENSE_ROWS: u32 = 4;
+/// …and at most this many tiles wide: small enough that text blocks can go
+/// back to full res apart from a picture next to them (4b).
+const HALF_COLS: u32 = 4;
+/// Half-res blocks whose lossless version costs at most this many times as
+/// much may go back to full res (4b): text and UI are about 1-2x, pictures
+/// 3-4x (where half-res loses little anyway).
+const PROMOTE_MAX_RATIO: f64 = 2.5;
+
 /// At most this many PyroWave rectangles per frame.
 const MAX_CLUSTERS: usize = 4;
 /// Merge two clusters when their joint bounding box wastes at most this
@@ -372,6 +429,7 @@ impl Encoder {
             age: vec![0; n],
             streak: vec![0; n],
             half: false,
+            pack: Packer::default(),
             drift: vec![0; n],
             lost: vec![false; n],
             last_shift: None,
@@ -404,6 +462,12 @@ impl Encoder {
     /// Whether the device takes `HALF_TILE` (CONFIGURE codec `TILE_HALF`).
     pub fn set_half(&mut self, on: bool) {
         self.half = on;
+    }
+
+    /// Dense lossless packing the device decodes (CONFIGURE codecs
+    /// `TILE_ZSTD`, `TILE_GDIFF`).
+    pub fn set_pack(&mut self, pack: Packer) {
+        self.pack = pack;
     }
 
     pub fn has_pyro(&self) -> bool {
@@ -640,7 +704,7 @@ impl Encoder {
         let runs = self.runs_by(|i| changed[i].then_some(label[i]));
         let plain: Vec<(u32, u32, u32)> = runs.iter().map(|r| (r.0, r.1, r.2)).collect();
         let mut per: Vec<Vec<Update>> = (0..boxes.len()).map(|_| vec![]).collect();
-        for (u, run) in self.compress_runs(&plain).into_iter().zip(&runs) {
+        for (u, run) in self.compress_runs(&plain, false).into_iter().zip(&runs) {
             per[run.3 as usize].push(u);
         }
         stats.lossless_us = crate::proto::now_us() - tl;
@@ -649,14 +713,15 @@ impl Encoder {
         let lossless: usize = cost.iter().sum();
 
         // 4. Over budget → step the costliest clusters down a tier until the
-        // rest fits: fresh ones to half-res LZ4, moving ones to PyroWave;
-        // half-res ones too if the frame is still far over (HALF_SLACK).
+        // rest fits: to dense lossless, fresh ones to half-res, moving ones
+        // to PyroWave; half-res ones too if the frame is still far over
+        // (HALF_SLACK).
         let mut pyro_k: Vec<usize> = vec![];
         let mut half_k: Vec<usize> = vec![];
         let tp = crate::proto::now_us();
         let mut half_us = 0;
         let has_pyro = self.pyro.is_some();
-        if lossless > budget && (has_pyro || self.half) {
+        if lossless > budget && (has_pyro || self.half || self.pack.any()) {
             let n_tiles = (self.cols * self.rows) as f64;
             let clusters: Vec<TierIn> = (0..boxes.len())
                 .map(|k| {
@@ -675,20 +740,26 @@ impl Encoder {
                 })
                 .collect();
             let th = crate::proto::now_us();
-            let mut half_up: Vec<Option<Vec<Update>>> = (0..boxes.len()).map(|_| None).collect();
-            let rest;
-            (half_k, pyro_k, rest) = choose_tiers(&clusters, budget, has_pyro, |k| {
-                if !self.half {
-                    return None;
-                }
-                let h = self.half_runs(&self.runs(|i| changed[i] && label[i] == k as u16));
-                let n = size(&h);
-                half_up[k] = Some(h);
+            let mut alt_up: Vec<[Option<Vec<Update>>; 2]> =
+                (0..boxes.len()).map(|_| [None, None]).collect();
+            let tiers = choose_tiers(&clusters, budget, has_pyro, |k, a| {
+                let runs = self.runs(|i| changed[i] && label[i] == k as u16);
+                let u = match a {
+                    Alt::Dense if self.pack.any() => self.dense_runs(&runs),
+                    Alt::Half if self.half => self.half_runs(&runs),
+                    _ => return None,
+                };
+                let n = size(&u);
+                alt_up[k][a as usize] = Some(u);
                 Some(n)
             });
-            for &k in &half_k {
-                per[k] = half_up[k].take().expect("half-res updates were made");
-                cost[k] = size(&per[k]);
+            let rest = tiers.rest;
+            (half_k, pyro_k) = (tiers.half, tiers.pyro);
+            for (ks, a) in [(&tiers.dense, Alt::Dense), (&half_k, Alt::Half)] {
+                for &k in ks {
+                    per[k] = alt_up[k][a as usize].take().expect("updates were made");
+                    cost[k] = size(&per[k]);
+                }
             }
             half_us = crate::proto::now_us() - th;
             stats.lossless_us += half_us;
@@ -737,9 +808,8 @@ impl Encoder {
                             if done.contains(&k) {
                                 // A band of it was already encoded: send the
                                 // whole region losslessly instead.
-                                per[k] = self.compress_runs(
-                                    &self.runs(|i| changed[i] && label[i] == k as u16),
-                                );
+                                per[k] = self
+                                    .dense_runs(&self.runs(|i| changed[i] && label[i] == k as u16));
                                 cost[k] = size(&per[k]);
                                 stats.pyro_bytes = 0;
                             }
@@ -763,16 +833,37 @@ impl Encoder {
             }
         }
         stats.pyro_us = crate::proto::now_us() - tp - half_us;
+
+        // 4b. Text stays sharp: with the budget the half-res step left over,
+        // send the half-res blocks that pack best losslessly (text, flat UI
+        // cost little more than their half-res version; pictures cost 3-4x)
+        // at full resolution instead.
+        if !half_k.is_empty() {
+            let th = crate::proto::now_us();
+            let used: usize = per.iter().map(|u| size(u)).sum::<usize>()
+                + copy.as_ref().map_or(0, |c| c.wire_len());
+            if used < budget {
+                self.promote_text(&mut per, &half_k, budget - used);
+            }
+            stats.lossless_us += crate::proto::now_us() - th;
+        }
         for (i, ch) in changed.iter().enumerate() {
-            let k = label[i] as usize;
-            if *ch && half_k.contains(&k) {
-                self.lossy[i] = true;
-            } else if *ch && !pyro_k.contains(&k) {
+            if *ch && !pyro_k.contains(&(label[i] as usize)) {
                 self.lossy[i] = false;
             }
         }
-        stats.half_bytes = half_k.iter().map(|k| cost[*k]).sum();
-        stats.lossless_bytes = cost.iter().sum::<usize>() - stats.half_bytes;
+        stats.half_bytes = 0;
+        stats.lossless_bytes = 0;
+        for u in per.iter().flatten() {
+            match u {
+                Update::Half { hdr, .. } => {
+                    stats.half_bytes += u.wire_len();
+                    self.mark_rect_lossy(hdr.rect());
+                }
+                Update::Tile { .. } => stats.lossless_bytes += u.wire_len(),
+                _ => {}
+            }
+        }
         let mut updates: Vec<Update> = copy.into_iter().chain(per.into_iter().flatten()).collect();
 
         // 5. Refinement of settled lossy tiles with what's left of the budget.
@@ -812,7 +903,7 @@ impl Encoder {
         let mut out = vec![];
         let mut used = 0;
         'batches: for chunk in runs.chunks(batch) {
-            for (u, run) in self.compress_runs(chunk).into_iter().zip(chunk) {
+            for (u, run) in self.compress_runs(chunk, true).into_iter().zip(chunk) {
                 let n = u.wire_len();
                 if used + n > budget && !out.is_empty() {
                     break 'batches;
@@ -933,9 +1024,12 @@ impl Encoder {
         }
     }
 
-    fn compress_runs(&self, runs: &[(u32, u32, u32)]) -> Vec<Update> {
+    /// One TILE per run; `dense`: packed with [`Packer`] (smaller, slower)
+    /// if the device decodes it, else plain LZ4.
+    fn compress_runs(&self, runs: &[(u32, u32, u32)], dense: bool) -> Vec<Update> {
         let (w, h, t) = (self.width, self.height, self.tile);
         let shadow = &self.shadow;
+        let pack = dense.then_some(self.pack).filter(|p| p.any());
         let one = |&(r, c, n): &(u32, u32, u32)| {
             let x = c * t;
             let y = r * t;
@@ -945,16 +1039,19 @@ impl Encoder {
             // Per-thread scratch: the gathered rows, the compressor's
             // output and its hash table are reused rather than allocated
             // (and zeroed) for every run.
-            let data = LZ4_SCRATCH.with_borrow_mut(|(raw, out, table)| {
+            let (encoding, format, data) = LZ4_SCRATCH.with_borrow_mut(|(raw, out, table)| {
                 raw.clear();
                 for yy in y..y + rh {
                     let o = ((yy * w + x) * 3) as usize;
                     raw.extend_from_slice(&shadow[o..o + (rw * 3) as usize]);
                 }
+                if let Some(p) = pack {
+                    return p.pack(raw);
+                }
                 out.resize(lz4_flex::block::get_maximum_output_size(raw_len), 0);
                 let n = lz4_flex::block::compress_into_with_table(raw, out, table)
                     .expect("output sized for the worst case");
-                out[..n].to_vec()
+                (ENC_LZ4, FMT_RGB888, out[..n].to_vec())
             });
             Update::Tile {
                 hdr: TileHeader {
@@ -962,8 +1059,8 @@ impl Encoder {
                     y: y as u16,
                     w: rw as u16,
                     h: rh as u16,
-                    encoding: ENC_LZ4,
-                    format: FMT_RGB888,
+                    encoding,
+                    format,
                     raw_len: raw_len as u32,
                 },
                 data,
@@ -977,39 +1074,128 @@ impl Encoder {
         }
     }
 
-    /// `HALF_TILE`s for tile runs `(row, first col, len)`: runs with the same
-    /// columns in consecutive rows are merged into blocks of up to
-    /// `HALF_ROWS` rows (less apron per pixel), then each block is box-filtered
-    /// to half resolution, with its apron, and LZ4-compressed.
-    fn half_runs(&self, runs: &[(u32, u32, u32)]) -> Vec<Update> {
+    /// Mark the tiles of `r` (tile-aligned) lossy.
+    fn mark_rect_lossy(&mut self, r: Rect) {
+        let t = self.tile;
+        for row in r.y / t..(r.y + r.h).div_ceil(t) {
+            for col in r.x / t..(r.x + r.w).div_ceil(t) {
+                self.lossy[(row * self.cols + col) as usize] = true;
+            }
+        }
+    }
+
+    /// Step 4b of [`Encoder::send_changed`]: swap half-res blocks of the
+    /// clusters `half_k` for full-res lossless TILEs, cheapest relative to
+    /// their half-res size first (text and flat UI: about 1-2x; pictures
+    /// and noise: 3-4x), while the extra bytes fit in `slack`.
+    fn promote_text(&self, per: &mut [Vec<Update>], half_k: &[usize], slack: usize) {
+        // (cluster, index in per[k], half-res bytes, rect)
+        let blocks: Vec<(usize, usize, usize, Rect)> = half_k
+            .iter()
+            .flat_map(|&k| {
+                per[k].iter().enumerate().filter_map(move |(j, u)| match u {
+                    Update::Half { hdr, .. } => Some((k, j, u.wire_len(), hdr.rect())),
+                    _ => None,
+                })
+            })
+            .collect();
+        // One TILE per block (not one per tile row: fewer headers, and the
+        // compressor sees the whole block).
+        let (shadow, width, pack) = (&self.shadow, self.width, self.pack);
+        let full: Vec<Option<Update>> = blocks
+            .par_iter()
+            .map(|&(_, _, _, r)| Some(pack_rect(shadow, width, pack, r)))
+            .collect();
+        let mut order: Vec<(f64, usize)> = full
+            .iter()
+            .enumerate()
+            .filter_map(|(b, u)| {
+                u.as_ref()
+                    .map(|u| (u.wire_len() as f64 / blocks[b].2 as f64, b))
+            })
+            .filter(|(ratio, _)| *ratio <= PROMOTE_MAX_RATIO)
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut slack = slack as i64;
+        let mut full = full;
+        for (_, b) in order {
+            let (k, j, hb, _) = blocks[b];
+            let u = full[b].take().expect("block was packed");
+            let extra = u.wire_len() as i64 - hb as i64;
+            if extra > slack {
+                continue;
+            }
+            slack -= extra;
+            per[k][j] = u;
+        }
+    }
+
+    /// Tile runs `(row, first col, len)` cut to at most `cols` tiles wide,
+    /// then runs with the same columns in consecutive rows merged into
+    /// blocks of at most `rows` rows.
+    fn blocks(&self, runs: &[(u32, u32, u32)], cols: u32, rows: u32) -> Vec<Rect> {
         let (w, h, t) = (self.width, self.height, self.tile);
         let mut blocks: Vec<(u32, u32, u32, u32)> = vec![]; // row, col, len, rows
-        for &(r, c, n) in runs {
+        let runs = runs.iter().flat_map(|&(r, c, n)| {
+            (c..c + n)
+                .step_by(cols as usize)
+                .map(move |c0| (r, c0, cols.min(c + n - c0)))
+        });
+        for (r, c, n) in runs {
             match blocks
                 .iter_mut()
-                .find(|b| b.1 == c && b.2 == n && b.0 + b.3 == r && b.3 < HALF_ROWS)
+                .find(|b| b.1 == c && b.2 == n && b.0 + b.3 == r && b.3 < rows)
             {
                 Some(b) => b.3 += 1,
                 None => blocks.push((r, c, n, 1)),
             }
         }
+        blocks
+            .into_iter()
+            .map(|(r, c, n, rows)| {
+                let (x, y) = (c * t, r * t);
+                Rect {
+                    x,
+                    y,
+                    w: (n * t).min(w - x),
+                    h: (rows * t).min(h - y),
+                }
+            })
+            .collect()
+    }
+
+    /// Dense lossless TILEs ([`Packer`]) for tile runs: blocks of up to
+    /// `DENSE_ROWS` rows (zstd finds more to reuse in a taller block).
+    fn dense_runs(&self, runs: &[(u32, u32, u32)]) -> Vec<Update> {
+        let blocks = self.blocks(runs, self.max_run, DENSE_ROWS);
+        let (shadow, width, pack) = (&self.shadow, self.width, self.pack);
+        blocks
+            .par_iter()
+            .map(|&r| pack_rect(shadow, width, pack, r))
+            .collect()
+    }
+
+    /// `HALF_TILE`s for tile runs `(row, first col, len)`: runs with the same
+    /// columns in consecutive rows are merged into blocks of up to
+    /// `HALF_ROWS` rows (less apron per pixel), then each block is box-filtered
+    /// to half resolution, with its apron, and LZ4-compressed.
+    fn half_runs(&self, runs: &[(u32, u32, u32)]) -> Vec<Update> {
+        let (w, h) = (self.width, self.height);
+        let blocks = self.blocks(runs, HALF_COLS, HALF_ROWS);
         let shadow = &self.shadow;
-        let one = |&(r, c, n, rows): &(u32, u32, u32, u32)| {
-            let (x, y) = (c * t, r * t);
-            let rect = Rect {
-                x,
-                y,
-                w: (n * t).min(w - x),
-                h: (rows * t).min(h - y),
-            };
+        let pack = self.pack;
+        let one = |&rect: &Rect| {
             let s = half::carried(rect, w, h);
             let raw_len = (s.w * s.h * 3) as usize;
-            let data = LZ4_SCRATCH.with_borrow_mut(|(raw, out, table)| {
+            let (encoding, format, data) = LZ4_SCRATCH.with_borrow_mut(|(raw, out, table)| {
                 half::downscale(shadow, w, h, s, raw);
+                if pack.any() {
+                    return pack.pack(raw);
+                }
                 out.resize(lz4_flex::block::get_maximum_output_size(raw_len), 0);
                 let n = lz4_flex::block::compress_into_with_table(raw, out, table)
                     .expect("output sized for the worst case");
-                out[..n].to_vec()
+                (ENC_LZ4, FMT_RGB888, out[..n].to_vec())
             });
             Update::Half {
                 hdr: HalfHeader {
@@ -1017,8 +1203,8 @@ impl Encoder {
                     y: rect.y as u16,
                     w: rect.w as u16,
                     h: rect.h as u16,
-                    encoding: ENC_LZ4,
-                    format: FMT_RGB888,
+                    encoding,
+                    format,
                     sx: s.x as u16,
                     sy: s.y as u16,
                     sw: s.w as u16,
@@ -1596,6 +1782,32 @@ impl Encoder {
 
 /// Sum of absolute differences of `a` and `b`, or None once past `limit`
 /// (checked every 8 pixels, so most wrong offsets stop early).
+/// One lossless TILE for `r`, packed densely if the device can take it.
+fn pack_rect(shadow: &[u8], width: u32, pack: Packer, r: Rect) -> Update {
+    let mut raw = Vec::with_capacity((r.w * r.h * 3) as usize);
+    for yy in r.y..r.y + r.h {
+        let o = ((yy * width + r.x) * 3) as usize;
+        raw.extend_from_slice(&shadow[o..o + (r.w * 3) as usize]);
+    }
+    let (encoding, format, data) = if pack.any() {
+        pack.pack(&raw)
+    } else {
+        (ENC_LZ4, FMT_RGB888, lz4_flex::block::compress(&raw))
+    };
+    Update::Tile {
+        hdr: TileHeader {
+            x: r.x as u16,
+            y: r.y as u16,
+            w: r.w as u16,
+            h: r.h as u16,
+            encoding,
+            format,
+            raw_len: raw.len() as u32,
+        },
+        data,
+    }
+}
+
 fn sad_within(a: &[u8], b: &[u8], limit: u32) -> Option<u32> {
     let mut s = 0u32;
     for (x, y) in a.chunks(24).zip(b.chunks(24)) {
@@ -1769,7 +1981,9 @@ mod tests {
         for u in u {
             match u {
                 Update::Tile { hdr, data } => {
-                    let raw = lz4_flex::block::decompress(data, hdr.raw_len as usize).unwrap();
+                    let raw =
+                        crate::pack::unpack(hdr.encoding, hdr.format, data, hdr.raw_len as usize)
+                            .unwrap();
                     for (i, row) in raw.chunks(hdr.w as usize * 3).enumerate() {
                         fb[(hdr.y as usize + i) * stride + hdr.x as usize * 3..][..row.len()]
                             .copy_from_slice(row);
@@ -1788,7 +2002,9 @@ mod tests {
                     }
                 }
                 Update::Half { hdr, data } => {
-                    let half = lz4_flex::block::decompress(data, hdr.raw_len as usize).unwrap();
+                    let half =
+                        crate::pack::unpack(hdr.encoding, hdr.format, data, hdr.raw_len as usize)
+                            .unwrap();
                     let px = half::upscale(hdr, &half);
                     for (i, row) in px.chunks(hdr.w as usize * 3).enumerate() {
                         fb[(hdr.y as usize + i) * stride + hdr.x as usize * 3..][..row.len()]
@@ -1804,44 +2020,90 @@ mod tests {
         TierIn { cost, big, moving }
     }
 
+    /// (half-res, PyroWave, rest) of [`choose_tiers`].
+    fn ct(
+        c: &[TierIn],
+        budget: usize,
+        pyro: bool,
+        alt: impl FnMut(usize, Alt) -> Option<usize>,
+    ) -> (Vec<usize>, Vec<usize>, usize) {
+        let t = choose_tiers(c, budget, pyro, alt);
+        (t.half, t.pyro, t.rest)
+    }
+
+    #[test]
+    fn dense_lossless_comes_before_half_res() {
+        let c = [tier(300_000, true, false), tier(90_000, false, false)];
+        // Dense packing makes it fit: no lossy tier at all (the small
+        // cluster goes dense too, the dialog alone isn't enough).
+        let t = choose_tiers(&c, 200_000, true, |k, a| match a {
+            Alt::Dense => Some(c[k].cost / 2),
+            Alt::Half => panic!("fits densely"),
+        });
+        assert_eq!(t.dense, vec![0, 1]);
+        assert!(t.half.is_empty() && t.pyro.is_empty());
+        assert_eq!(t.rest, 150_000 + 45_000);
+        // Dense isn't enough: the dialog goes half-res (from its dense size).
+        let t = choose_tiers(&c, 100_000, true, |k, a| match a {
+            Alt::Dense => Some(c[k].cost * 2 / 3),
+            Alt::Half => Some(c[k].cost / 4),
+        });
+        assert_eq!((t.dense, t.half, t.pyro), (vec![1], vec![0], vec![]));
+        assert_eq!(t.rest, 75_000 + 60_000);
+        // Moving content still goes straight to PyroWave.
+        let c = [tier(300_000, true, true)];
+        let t = choose_tiers(&c, 200_000, true, |_, _| panic!("motion"));
+        assert_eq!(t.pyro, vec![0]);
+    }
+
     #[test]
     fn tiers_full_then_half_then_pyrowave() {
         // Fits: nothing steps down.
         let c = [tier(100, true, false), tier(50, true, true)];
         assert_eq!(
-            choose_tiers(&c, 200, true, |_| Some(10)),
+            ct(&c, 200, true, |_, a| (a == Alt::Half).then_some(10)),
             (vec![], vec![], 150)
         );
         // A fresh dialog over budget goes half-res, even with PyroWave.
         let c = [tier(300_000, true, false)];
         assert_eq!(
-            choose_tiers(&c, 200_000, true, |_| Some(120_000)),
+            ct(&c, 200_000, true, |_, a| (a == Alt::Half)
+                .then_some(120_000)),
             (vec![0], vec![], 120_000)
         );
         // Moving content goes PyroWave, and is never made half-res first.
         let c = [tier(300_000, true, true)];
-        let (h, p, rest) = choose_tiers(&c, 200_000, true, |_| panic!("no half-res for motion"));
+        let (h, p, rest) = ct(&c, 200_000, true, |_, a| {
+            assert_eq!(a, Alt::Dense, "no half-res for motion");
+            None
+        });
         assert_eq!((h, p, rest), (vec![], vec![0], 0));
         // Without PyroWave, moving content goes half-res too.
         assert_eq!(
-            choose_tiers(&c, 200_000, false, |_| Some(120_000)),
+            ct(&c, 200_000, false, |_, a| (a == Alt::Half)
+                .then_some(120_000)),
             (vec![0], vec![], 120_000)
         );
         // Half-res still far over budget (> HALF_SLACK) → PyroWave after all;
         // within the slack it stays half-res.
         let c = [tier(1_000_000, true, false)];
         assert_eq!(
-            choose_tiers(&c, 200_000, true, |_| Some(400_000)).1,
+            ct(&c, 200_000, true, |_, a| (a == Alt::Half)
+                .then_some(400_000))
+            .1,
             vec![0]
         );
         assert_eq!(
-            choose_tiers(&c, 200_000, true, |_| Some(290_000)).0,
+            ct(&c, 200_000, true, |_, a| (a == Alt::Half)
+                .then_some(290_000))
+            .0,
             vec![0]
         );
         // Half-res that doesn't save anything isn't used; small clusters stay.
         let c = [tier(300_000, true, false), tier(5_000, false, false)];
         assert_eq!(
-            choose_tiers(&c, 200_000, true, |_| Some(400_000)),
+            ct(&c, 200_000, true, |_, a| (a == Alt::Half)
+                .then_some(400_000)),
             (vec![], vec![0], 5_000)
         );
         // Moving content steps down first: if that's enough, the fresh
@@ -1852,9 +2114,13 @@ mod tests {
             tier(250_000, true, true),
             tier(40_000, true, false),
         ];
-        let (h, p, _) = choose_tiers(&c, 220_000, true, |k| Some(c[k].cost / 3));
+        let (h, p, _) = ct(&c, 220_000, true, |k, a| {
+            (a == Alt::Half).then_some(c[k].cost / 3)
+        });
         assert_eq!((h, p), (vec![], vec![1]));
-        let (h, p, _) = choose_tiers(&c, 120_000, true, |k| Some(c[k].cost / 3));
+        let (h, p, _) = ct(&c, 120_000, true, |k, a| {
+            (a == Alt::Half).then_some(c[k].cost / 3)
+        });
         assert_eq!((h, p), (vec![0], vec![1]));
     }
 
@@ -1923,6 +2189,124 @@ mod tests {
         assert!(fb == shadow, "refinement leaves the exact picture");
     }
 
+    const ALL_PACKING: Packer = Packer {
+        zstd: true,
+        gdiff: true,
+    };
+
+    /// A gray dialog at `d` with a noisy picture (a canvas preview) in its
+    /// right part from column `pic_x`.
+    fn dialog_with_picture(img: &mut [u8], w: u32, d: Rect, pic_x: u32) {
+        for y in d.y..d.y + d.h {
+            for x in d.x..d.x + d.w {
+                let px = if x >= pic_x {
+                    // A painting: smooth colour with grain.
+                    let mut z = (x as u64) << 32 | y as u64;
+                    z = (z ^ (z >> 31)).wrapping_mul(0x9e3779b97f4a7c15);
+                    z ^= z >> 29;
+                    let g = (z % 24) as u8;
+                    let base = ((x / 3 + y / 2) % 200) as u8;
+                    [base + g, base / 2 + g, 230 - base + g]
+                } else {
+                    let v = dialog_px(x, y);
+                    [v, v, v]
+                };
+                img[((y * w + x) * 4) as usize..][..3].copy_from_slice(&px);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_packing_keeps_a_dialog_lossless() {
+        let (w, h) = (640u32, 448u32);
+        let d = Rect {
+            x: 64,
+            y: 64,
+            w: 448,
+            h: 320,
+        };
+        let run = |pack: Packer, budget: usize| {
+            let mut enc = Encoder::new(w, h, 64, None, true);
+            enc.set_half(true);
+            enc.set_pack(pack);
+            let mut img = vec![255u8; (w * h * 4) as usize];
+            let mut fb = vec![0u8; (w * h * 3) as usize];
+            let (u, ..) = enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+            apply(&mut fb, w, &u);
+            dialog_with_picture(&mut img, w, d, u32::MAX);
+            let (u, _, st) = enc.encode(&frame(&img, w, h, vec![d]), budget);
+            apply(&mut fb, w, &u);
+            (st, enc.lossy_tiles(), fb == enc.shadow())
+        };
+        let (plain, ..) = run(Packer::default(), usize::MAX);
+        let (dense, ..) = run(ALL_PACKING, plain.lossless_bytes - 1);
+        assert!(dense.half_bytes == 0 && dense.lossless_bytes * 2 < plain.lossless_bytes);
+        // A budget plain LZ4 doesn't fit but dense packing does: the
+        // dialog arrives exact, with no half-res step.
+        let budget = (plain.lossless_bytes + dense.lossless_bytes) / 2;
+        let (st, lossy, exact) = run(ALL_PACKING, budget);
+        assert_eq!((st.half_bytes, lossy), (0, 0), "{st:?}");
+        assert!(exact);
+        // Without packing the same budget takes the half-res step.
+        let (st, lossy, exact) = run(Packer::default(), budget);
+        assert!(st.half_bytes > 0 && lossy > 0 && !exact, "{st:?}");
+    }
+
+    #[test]
+    fn text_blocks_of_a_half_res_change_go_back_to_full_res() {
+        let (w, h) = (640u32, 448u32);
+        let d = Rect {
+            x: 64,
+            y: 64,
+            w: 512,
+            h: 320,
+        };
+        let pic_x = 64 + 320; // columns 6..9 of the tile grid: picture
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        enc.set_half(true);
+        enc.set_pack(ALL_PACKING);
+        let mut img = vec![255u8; (w * h * 4) as usize];
+        let mut fb = vec![0u8; (w * h * 3) as usize];
+        let (u, ..) = enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        apply(&mut fb, w, &u);
+        dialog_with_picture(&mut img, w, d, pic_x);
+        // Over budget even densely packed (the picture costs most), but
+        // half-res leaves room to spare.
+        let budget = 26_000;
+        let (u, _, st) = enc.encode(&frame(&img, w, h, vec![d]), budget);
+        assert!(st.half_bytes > 0 && st.lossless_bytes > 0, "{st:?}");
+        let used: usize = u.iter().map(|u| u.wire_len()).sum();
+        assert!(used <= budget, "{used} > {budget}");
+        // Text tiles are exact; picture tiles went half-res.
+        apply(&mut fb, w, &u);
+        let shadow = enc.shadow().to_vec();
+        let tile_exact = |c: u32, r: u32| {
+            (r * 64..r * 64 + 64).all(|y| {
+                let o = ((y * w + c * 64) * 3) as usize;
+                fb[o..o + 64 * 3] == shadow[o..o + 64 * 3]
+            })
+        };
+        let (mut text_exact, mut pic_exact) = (0, 0);
+        for r in 1..6 {
+            for c in 1..9 {
+                if c < 6 {
+                    text_exact += tile_exact(c, r) as u32;
+                } else {
+                    pic_exact += tile_exact(c, r) as u32;
+                }
+            }
+        }
+        // Columns 1-4 are whole text blocks; column 5 shares a block with
+        // the picture.
+        assert!(text_exact >= 20, "{text_exact} of 25 text tiles exact");
+        assert_eq!(pic_exact, 0);
+        // Refinement makes the rest exact.
+        let r = enc.idle_refinement(usize::MAX);
+        apply(&mut fb, w, &r);
+        assert_eq!(enc.lossy_tiles(), 0);
+        assert!(fb == enc.shadow());
+    }
+
     /// Striped frames (§8.3): half-res works the same with `pieces` set, and
     /// a half-res part that missed its deadline (marked lost by the session)
     /// is re-sent whole, at once, then refined to the exact picture.
@@ -1976,9 +2360,26 @@ mod tests {
         }));
         let (r, st) = enc.resend_lost(12_000);
         assert!(st.changed_tiles > 0);
+        // All of it at once (half-res or, now that it's small, full-res).
+        let covered = |x: u32, y: u32| {
+            r.iter().any(|u| {
+                let q = match u {
+                    Update::Half { hdr, .. } => hdr.rect(),
+                    Update::Tile { hdr, .. } => Rect {
+                        x: hdr.x as u32,
+                        y: hdr.y as u32,
+                        w: hdr.w as u32,
+                        h: hdr.h as u32,
+                    },
+                    _ => return false,
+                };
+                x >= q.x && y >= q.y && x < q.x + q.w && y < q.y + q.h
+            })
+        };
         assert!(
-            r.iter()
-                .any(|u| matches!(u, Update::Half { hdr, .. } if hdr.rect() == lost))
+            (lost.y..lost.y + lost.h)
+                .step_by(64)
+                .all(|y| (lost.x..lost.x + lost.w).step_by(64).all(|x| covered(x, y)))
         );
         apply(&mut fb, w, &r);
         apply(&mut fb, w, &enc.idle_refinement(usize::MAX));

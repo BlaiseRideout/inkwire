@@ -12,6 +12,7 @@ pub mod gpucapture;
 pub mod half;
 pub mod idlewatch;
 pub mod input;
+pub mod pack;
 pub mod prompt;
 pub mod proto;
 pub mod pyrowave;

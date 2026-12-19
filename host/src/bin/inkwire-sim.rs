@@ -39,6 +39,9 @@ struct Args {
     /// Advertise no HALF_TILE support (§5.10).
     #[arg(long)]
     no_half: bool,
+    /// Don't advertise TILE_ZSTD and TILE_GDIFF (dense packing).
+    #[arg(long)]
+    no_dense: bool,
     #[arg(long)]
     pyrowave_lib: Option<String>,
     /// Write the framebuffer here (PNG) on every FULL frame and at exit.
@@ -576,6 +579,9 @@ fn main() -> Result<()> {
         let mut codecs = codec::TILE_RAW | codec::TILE_LZ4;
         if !a.no_half {
             codecs |= codec::TILE_HALF;
+        }
+        if !a.no_dense {
+            codecs |= codec::TILE_ZSTD | codec::TILE_GDIFF;
         }
         if decoder.is_some() {
             codecs |= codec::PYROWAVE_420 | codec::PYROWAVE_444;
@@ -1281,11 +1287,7 @@ fn pong(ping: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn decode_tile(t: &TileHeader, data: &[u8]) -> Result<Vec<u8>> {
-    Ok(match t.encoding {
-        proto::ENC_RAW => data.to_vec(),
-        proto::ENC_LZ4 => lz4_flex::block::decompress(data, t.raw_len as usize)?,
-        e => bail!("unsupported tile encoding {e}"),
-    })
+    inkwire_host::pack::unpack(t.encoding, t.format, data, t.raw_len as usize)
 }
 
 /// Apply (or drop) queued refinement whose base frame has been read

@@ -270,6 +270,7 @@ size, 2 = unsupported codec, 3 = other).
 | 3 | `PYROWAVE_420` | `PYROWAVE` with 4:2:0 chroma |
 | 4 | `PYROWAVE_444` | `PYROWAVE` with 4:4:4 chroma |
 | 5 | `TILE_HALF` | `HALF_TILE` (§5.10), with any tile encoding the device supports |
+| 6 | `TILE_GDIFF` | `TILE` and `HALF_TILE` with format 1 (`GDIFF`, §5.3) |
 
 `TILE_RAW` and `TILE_LZ4` are mandatory for devices.
 
@@ -388,9 +389,13 @@ re-sends the same area as lossless `TILE`s once it stops changing
 When a frame's changes don't fit the link's per-frame budget as full-res
 lossless tiles, the host (non-normative) steps the costliest regions down a
 tier until it fits: regions that kept changing over the previous frames go
-`PYROWAVE`; regions that just changed (a dialog opening) go `HALF_TILE`, which
-keeps text readable until refinement lands a few frames later; a `HALF_TILE`
-region still far over budget goes `PYROWAVE` too.
+`PYROWAVE`; others go full-res lossless packed harder (zstd, and `GDIFF`
+where it's smaller, if the device has them: about half the size of LZ4 RGB
+for UI and text); regions that just changed (a dialog opening) and still
+don't fit go `HALF_TILE`, which keeps text readable until refinement lands a
+few frames later; a `HALF_TILE` region still far over budget goes `PYROWAVE`
+too. Blocks of a `HALF_TILE` region that pack well losslessly (text, flat UI)
+go back to full-res `TILE`s with whatever budget the step down left over.
 
 ### 5.2 `FRAME_BEGIN` (H→D)
 
@@ -419,10 +424,17 @@ older pixels over them (the per-cell rule in §8).
 | 4 | u16 | `w` |
 | 6 | u16 | `h` |
 | 8 | u8 | `encoding` — 0 raw, 1 LZ4, 2 zstd |
-| 9 | u8 | `format` — 0 = `RGB888` (bytes R,G,B), rows tightly packed, top to bottom |
+| 9 | u8 | `format` — 0 = `RGB888` (bytes R,G,B), rows tightly packed, top to bottom; 1 = `GDIFF` (below, only with `TILE_GDIFF`) |
 | 10 | u16 | reserved, 0 |
 | 12 | u32 | `raw_len` — decompressed size, must equal `w*h*3` |
 | 16 | … | data (`length - 16` bytes) |
+
+`GDIFF` is three planes of `w*h` bytes each, pixels in the same order as
+`RGB888`: G, then R−G, then B−G (each mod 256). The device adds G back
+(R = plane1 + G, B = plane2 + G, mod 256). UI text with grayscale
+antialiasing has R = G = B, so two of the planes are all zero and the tile
+packs to about half its `RGB888` size; the host (non-normative) packs a tile
+both ways and sends the smaller.
 
 LZ4 is the plain LZ4 **block** format (no frame header), as produced by
 `LZ4_compress_default` / `lz4_flex::compress`. The host usually sends
@@ -552,14 +564,14 @@ rectangle. Half pixel (u, v) of the grid stands for stream pixels
 | 4 | u16 | `w` |
 | 6 | u16 | `h` |
 | 8 | u8 | `encoding` — as `TILE` (§5.3) |
-| 9 | u8 | `format` — 0 = `RGB888` |
+| 9 | u8 | `format` — as `TILE` (§5.3) |
 | 10 | u16 | reserved, 0 |
 | 12 | u16 | `sx` — carried block in the half-res grid |
 | 14 | u16 | `sy` |
 | 16 | u16 | `sw` |
 | 18 | u16 | `sh` |
 | 20 | u32 | `raw_len` — must equal `sw*sh*3` |
-| 24 | … | data: the block's `sw`×`sh` half pixels, rows top to bottom |
+| 24 | … | data: the block's `sw`×`sh` half pixels, rows top to bottom (planes, for `GDIFF`) |
 
 The block lies inside the half-res grid and covers every half pixel under the
 rectangle (`sx ≤ ⌊x/2⌋`, `⌊(x+w−1)/2⌋ < sx+sw`, likewise vertically); a

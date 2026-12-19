@@ -71,6 +71,8 @@ pub mod codec {
     pub const PYROWAVE_444: u32 = 1 << 4;
     /// `HALF_TILE` (§5.10): half-res lossless blocks the device upscales.
     pub const TILE_HALF: u32 = 1 << 5;
+    /// The `GDIFF` tile format (§5.3): planes of G, R−G, B−G.
+    pub const TILE_GDIFF: u32 = 1 << 6;
 }
 
 pub mod input_caps {
@@ -100,6 +102,8 @@ pub const ENC_RAW: u8 = 0;
 pub const ENC_LZ4: u8 = 1;
 pub const ENC_ZSTD: u8 = 2;
 pub const FMT_RGB888: u8 = 0;
+/// Planes G, R−G, B−G (mod 256), `w*h` bytes each (§5.3).
+pub const FMT_GDIFF: u8 = 1;
 pub const FRAME_FULL: u16 = 1;
 
 pub const TOUCH_LIFTED: u8 = 0;

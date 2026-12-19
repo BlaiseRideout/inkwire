@@ -79,6 +79,10 @@ struct Args {
     /// first; they go full-res if they fit, else PyroWave.
     #[arg(long)]
     no_half: bool,
+    /// Send changes too big for plain LZ4 with LZ4's plain RGB only: no
+    /// zstd, no GDIFF planes (more of them then go half-res or PyroWave).
+    #[arg(long)]
+    no_dense: bool,
     /// Path to libpyrowave-shared.so.
     #[arg(long)]
     pyrowave_lib: Option<String>,
@@ -202,7 +206,7 @@ fn parse_pos(s: &str) -> Result<(i32, i32), String> {
 /// the feature off). `half = off` = `--no-half`, `cursor = on` = `--cursor`.
 /// A flag given on the command line wins; one not given takes the file's
 /// value, else the default.
-fn config_flags(a: &mut Args) -> [(&'static str, &mut bool, bool); 13] {
+fn config_flags(a: &mut Args) -> [(&'static str, &mut bool, bool); 14] {
     [
         ("discovery", &mut a.no_discovery, true),
         ("wifi_assist", &mut a.no_wifi_assist, true),
@@ -210,6 +214,7 @@ fn config_flags(a: &mut Args) -> [(&'static str, &mut bool, bool); 13] {
         ("wlr_screencopy", &mut a.wlr_screencopy, false),
         ("pyrowave", &mut a.no_pyrowave, true),
         ("half", &mut a.no_half, true),
+        ("dense", &mut a.no_dense, true),
         ("input", &mut a.no_input, true),
         ("touch_gestures", &mut a.touch_gestures, false),
         ("tap_click", &mut a.no_tap_click, true),
@@ -254,6 +259,7 @@ fn main() -> Result<()> {
         link_mbps: a.link_mbps,
         pyrowave: !a.no_pyrowave,
         half: !a.no_half,
+        dense: !a.no_dense,
         pyrowave_lib: a.pyrowave_lib.clone(),
         chroma: if a.chroma420 {
             inkwire_host::chroma::Mode::Fixed420

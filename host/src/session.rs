@@ -35,6 +35,9 @@ pub struct Options {
     pub pyrowave: bool,
     /// Half-res lossless tier for big fresh changes (§5.10), if the device has it.
     pub half: bool,
+    /// Dense lossless packing (zstd, GDIFF; §5.3) for changes too big for
+    /// plain LZ4, if the device has it.
+    pub dense: bool,
     pub pyrowave_lib: Option<String>,
     /// PyroWave chroma: chosen while running, or fixed.
     pub chroma: crate::chroma::Mode,
@@ -494,6 +497,14 @@ pub fn run(
     d.enc.set_half(half);
     if half {
         codecs |= codec::TILE_HALF;
+    }
+    let pack = dense_packer(opts.dense, dev.codecs);
+    d.enc.set_pack(pack);
+    if pack.zstd {
+        codecs |= codec::TILE_ZSTD;
+    }
+    if pack.gdiff {
+        codecs |= codec::TILE_GDIFF;
     }
     if d.enc.has_pyro() {
         codecs |= if chroma_ctl.switches() {
@@ -1375,6 +1386,14 @@ pub fn run(
 
 /// The rate to stream at: the tablet's native target (`modes[0]`, its
 /// current display setting), or the highest mode under `--refresh`.
+/// What dense packing to use: what the device decodes, unless turned off.
+fn dense_packer(on: bool, device_codecs: u32) -> crate::pack::Packer {
+    crate::pack::Packer {
+        zstd: on && device_codecs & codec::TILE_ZSTD != 0,
+        gdiff: on && device_codecs & codec::TILE_GDIFF != 0,
+    }
+}
+
 fn target_refresh(modes: &[u32], max_mhz: u32) -> u32 {
     let cap = max_mhz.saturating_add(500);
     match modes.first() {

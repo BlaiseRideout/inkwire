@@ -19,7 +19,7 @@
 namespace inkwire {
 
 uint32_t supported_tile_codecs() {
-    uint32_t m = INKW_CODEC_TILE_RAW;
+    uint32_t m = INKW_CODEC_TILE_RAW | INKW_CODEC_TILE_GDIFF;
 #if INKWIRE_WITH_LZ4
     m |= INKW_CODEC_TILE_LZ4;
 #endif
@@ -47,10 +47,42 @@ static void rgb_to_rgbx_row(const uint8_t *src, uint8_t *dst, uint32_t w) {
     }
 }
 
+/* GDIFF planes (G, R-G, B-G; n bytes each) -> packed RGB888. */
+static void gdiff_to_rgb(const uint8_t *planes, size_t n, uint8_t *dst) {
+    const uint8_t *g = planes, *r = planes + n, *b = planes + 2 * n;
+    size_t i = 0;
+#if defined(__ARM_NEON)
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t gv = vld1q_u8(g + i);
+        uint8x16x3_t rgb = {{vaddq_u8(vld1q_u8(r + i), gv), gv, vaddq_u8(vld1q_u8(b + i), gv)}};
+        vst3q_u8(dst + i * 3, rgb);
+    }
+#endif
+    for (; i < n; i++) {
+        dst[i * 3 + 0] = uint8_t(r[i] + g[i]);
+        dst[i * 3 + 1] = g[i];
+        dst[i * 3 + 2] = uint8_t(b[i] + g[i]);
+    }
+}
+
+static bool decode_rgb888(uint8_t encoding, const uint8_t *src, size_t src_len, uint32_t raw_len, uint8_t *dst);
+
 bool decode_tile_rgb(uint8_t encoding, uint8_t format, const uint8_t *src, size_t src_len, uint32_t w, uint32_t h,
                      uint32_t raw_len, uint8_t *dst) {
-    if (format != INKW_FMT_RGB888) return false;
     if (size_t(w) * h * 3 != raw_len) return false;
+    if (format == INKW_FMT_GDIFF) {
+        thread_local std::vector<uint8_t> planes;
+        planes.resize(raw_len);
+        if (!decode_rgb888(encoding, src, src_len, raw_len, planes.data())) return false;
+        gdiff_to_rgb(planes.data(), size_t(w) * h, dst);
+        return true;
+    }
+    if (format != INKW_FMT_RGB888) return false;
+    return decode_rgb888(encoding, src, src_len, raw_len, dst);
+}
+
+/* Decompress raw_len bytes (any format) into dst. */
+static bool decode_rgb888(uint8_t encoding, const uint8_t *src, size_t src_len, uint32_t raw_len, uint8_t *dst) {
     switch (encoding) {
     case INKW_ENC_RAW:
         if (src_len != raw_len) return false;
@@ -112,8 +144,15 @@ void upscale_half_rgb(const inkw_half_tile &h, const uint8_t *half, uint8_t *out
 
 bool decode_tile_rgbx(uint8_t encoding, uint8_t format, const uint8_t *src, size_t src_len, uint32_t w,
                       uint32_t h, uint32_t raw_len, uint8_t *dst, size_t dst_stride) {
-    if (format != INKW_FMT_RGB888) return false;
     if (size_t(w) * h * 3 != raw_len) return false;
+    if (format == INKW_FMT_GDIFF) {
+        thread_local std::vector<uint8_t> rgb;
+        rgb.resize(raw_len);
+        if (!decode_tile_rgb(encoding, format, src, src_len, w, h, raw_len, rgb.data())) return false;
+        for (uint32_t y = 0; y < h; y++) rgb_to_rgbx_row(rgb.data() + size_t(y) * w * 3, dst + y * dst_stride, w);
+        return true;
+    }
+    if (format != INKW_FMT_RGB888) return false;
 
     const uint8_t *rgb = nullptr;
     thread_local std::vector<uint8_t> tmp;

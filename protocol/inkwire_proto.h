@@ -63,6 +63,7 @@ enum inkw_codec_bits {
     INKW_CODEC_PYROWAVE_420 = 1u << 3,
     INKW_CODEC_PYROWAVE_444 = 1u << 4,
     INKW_CODEC_TILE_HALF = 1u << 5, /* HALF_TILE (PROTOCOL.md 5.10) */
+    INKW_CODEC_TILE_GDIFF = 1u << 6, /* INKW_FMT_GDIFF tiles (PROTOCOL.md 5.3) */
 };
 
 enum inkw_input_caps {
@@ -78,7 +79,8 @@ enum inkw_input_caps {
 };
 
 enum inkw_tile_encoding { INKW_ENC_RAW = 0, INKW_ENC_LZ4 = 1, INKW_ENC_ZSTD = 2 };
-enum inkw_tile_format { INKW_FMT_RGB888 = 0 };
+/* GDIFF: planes G, R-G, B-G (mod 256), w*h bytes each; raw_len = w*h*3. */
+enum inkw_tile_format { INKW_FMT_RGB888 = 0, INKW_FMT_GDIFF = 1 };
 enum inkw_frame_flags { INKW_FRAME_FULL = 1u << 0 };
 
 enum inkw_pen_tool { INKW_PEN_TOOL_NONE = 0, INKW_PEN_TOOL_PEN = 1, INKW_PEN_TOOL_ERASER = 2 };

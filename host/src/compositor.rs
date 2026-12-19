@@ -655,6 +655,27 @@ mod hypr {
         }
     }
 
+    /// Window animations off for windows on the tablet monitor's workspaces
+    /// (`tablet_animations = on` in host.conf keeps them). A dialog's
+    /// pop-in and fade change all of it on every frame for a few hundred ms:
+    /// the encoder sees content that keeps changing and sends it as lossy
+    /// PyroWave, text and all, then refines it once it settles. Without the
+    /// animation it arrives in one frame, which goes lossless or half-res.
+    /// The rule matches only that monitor (gone with it), and is applied
+    /// again after a config reload like the monitor rule.
+    fn no_animations_on(monitor: &str) {
+        let sel = format!("m[{monitor}]");
+        let lua = format!(
+            "hl.window_rule({{ name = {}, match = {{ workspace = {} }}, no_anim = true }})",
+            lua_str(&format!("inkwire-no-anim-{monitor}")),
+            lua_str(&sel)
+        );
+        match eval_or_keyword(&lua, &format!("windowrulev2 noanim,onworkspace:{sel}")) {
+            Ok(()) => info!("window animations off on {monitor}"),
+            Err(e) => warn!("could not turn window animations off on {monitor}: {e:#}"),
+        }
+    }
+
     fn monitor_id(name: &str) -> Option<i64> {
         monitors().ok()?.into_iter().find(|m| m["name"] == name)?["id"].as_i64()
     }
@@ -811,6 +832,9 @@ mod hypr {
                         spec.scale
                     );
                     adopt_tablet_apps(&name);
+                    if !crate::settings::tablet_animations() {
+                        no_animations_on(&name);
+                    }
                     return Ok(());
                 }
                 std::thread::sleep(Duration::from_millis(50));

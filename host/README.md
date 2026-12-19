@@ -107,6 +107,14 @@ and new ones (set `tablet_apps = krita, clipstudio, ...` in
 `~/.config/inkwire/host.conf` to change the list, or `tablet_apps = none`). The pen, touch and
 pointer devices are mapped to it automatically.
 
+Window animations are off for windows on the tablet monitor while it exists
+(a `no_anim` window rule matching the `m[INKWIRE-1]` workspaces; your
+other monitors keep theirs). A dialog's pop-in and fade change all of it on
+every frame for a few hundred milliseconds, which the encoder can only
+send as lossy PyroWave until it settles; without the animation the dialog
+arrives in one frame, lossless if it fits. `tablet_animations = on` in
+host.conf keeps them.
+
 Holding the pen's lower side button turns the pen into the eraser tool, the
 same as flipping a pen to its eraser end, so Clip Studio Paint, Krita and other
 apps erase with it without per-app button settings. `eraser_button = 2` or `3`
@@ -196,16 +204,26 @@ the cap, for comparison. Half-res blocks (below) are striped like any
 other update; one that misses its deadline is re-sent at once, like a
 PyroWave part.
 
-### Half-res tier
+### Dense lossless and half-res tiers
 
 When a big change doesn't fit the link as full-res LZ4 in one frame, the
-host doesn't go straight to PyroWave. A region that just changed (a dialog
+host doesn't go straight to PyroWave. First it packs it harder, still full
+resolution and lossless: zstd instead of LZ4, and the `GDIFF` format (planes
+G, R−G, B−G, PROTOCOL.md §5.3) where that's smaller. A gray UI with
+grayscale-antialiased text packs to under half its LZ4 size this way;
+subpixel-antialiased text, with its coloured fringes, gains less (about
+20%). `--no-dense` (`dense = off`) turns this off; refinement uses it too.
+
+If that still doesn't fit, a region that just changed (a dialog
 opening in Clip Studio Paint) goes as lossless **half-resolution** blocks
 (`HALF_TILE`, PROTOCOL.md §5.10) that the tablet upscales with a sharp
 integer Lanczos-3 filter, then refines to full resolution like PyroWave
 areas. Only regions that kept changing over the previous two frames (brush
 strokes, video, animations) go PyroWave. A half-res region that would still
 leave the frame more than 1.5× over budget falls to PyroWave too.
+Blocks of 4×2 tiles whose full-res version costs little more than their
+half-res one (text and flat UI, as opposed to a picture inside the dialog)
+are sent full-res after all, with whatever budget the step down left over.
 `--no-half` turns the tier off.
 
 ## Disconnects, sleep and ending a session
@@ -290,6 +308,7 @@ set there, as `on` or `off`:
 | Key | Flag | Default |
 |---|---|---|
 | `half` | `--no-half` = `half = off` | on |
+| `dense` | `--no-dense` | on |
 | `pyrowave` | `--no-pyrowave` | on |
 | `wifi_assist` | `--no-wifi-assist` | on |
 | `discovery` | `--no-discovery` | on |
@@ -303,7 +322,8 @@ set there, as `on` or `off`:
 | `once` | `--once` | off |
 | `stats` | `--stats` | off |
 
-A flag given on the command line wins over the file. The file is read when
+`tablet_animations = on` (no flag) keeps window animations on the tablet
+monitor under Hyprland (see Run). A flag given on the command line wins over the file. The file is read when
 the host starts.
 
 ## Test without a tablet

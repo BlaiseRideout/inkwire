@@ -16,7 +16,8 @@ wire protocol.
 ## How a frame gets to the screen
 
 1. The session thread reads a `FRAME_BEGIN` and its updates from the link (AOA, adb or Wi-Fi fd).
-2. `TILE`s are decompressed (LZ4/zstd) straight into a mapped staging buffer as RGBX.
+2. `TILE`s are decompressed (LZ4/zstd) straight into a mapped staging buffer as RGBX
+   (`GDIFF` tiles, planes G, R−G, B−G, are turned back into RGB on the way).
    `PYROWAVE` rects are decoded on the GPU by PyroWave into Y/Cb/Cr planes, then a compute
    pass writes RGB into the canvas. `HALF_TILE` blocks are decompressed into staging at half
    resolution and upscaled 2x into the canvas by a compute shader (`upscale_half.comp`, integer
