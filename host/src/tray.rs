@@ -422,7 +422,7 @@ mod tests {
         for size in super::ICON_SIZES {
             let icon = super::glyph(size, 1.0);
             let (mut left, mut right, mut top, mut bottom) = (size, 0, size, 0);
-            for (i, pixel) in icon.data.chunks_exact(4).enumerate() {
+            for (i, pixel) in icon.data.as_chunks::<4>().0.iter().enumerate() {
                 if pixel[0] != 0 {
                     let (x, y) = (i as i32 % size, i as i32 / size);
                     left = left.min(x);

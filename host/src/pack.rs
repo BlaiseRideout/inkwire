@@ -64,7 +64,7 @@ pub fn to_gdiff(rgb: &[u8], out: &mut Vec<u8>) {
     out.resize(n * 3, 0);
     let (g, rest) = out.split_at_mut(n);
     let (r, b) = rest.split_at_mut(n);
-    for (i, p) in rgb.chunks_exact(3).enumerate() {
+    for (i, p) in rgb.as_chunks::<3>().0.iter().enumerate() {
         g[i] = p[1];
         r[i] = p[0].wrapping_sub(p[1]);
         b[i] = p[2].wrapping_sub(p[1]);
@@ -76,7 +76,7 @@ pub fn from_gdiff(planes: &[u8], rgb: &mut [u8]) {
     let n = planes.len() / 3;
     let (g, rest) = planes.split_at(n);
     let (r, b) = rest.split_at(n);
-    for (i, p) in rgb.chunks_exact_mut(3).enumerate().take(n) {
+    for (i, p) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate().take(n) {
         p[0] = r[i].wrapping_add(g[i]);
         p[1] = g[i];
         p[2] = b[i].wrapping_add(g[i]);
@@ -115,7 +115,7 @@ mod tests {
     fn gdiff_round_trips_and_gray_packs_small() {
         let mut rgb = vec![0u8; 64 * 64 * 3];
         let mut s = 7u32;
-        for p in rgb.chunks_exact_mut(3) {
+        for p in rgb.as_chunks_mut::<3>().0.iter_mut() {
             s = s.wrapping_mul(1103515245).wrapping_add(12345);
             let v = (s >> 16) as u8;
             p.copy_from_slice(&[v, v.wrapping_add((s >> 30) as u8), v]);
