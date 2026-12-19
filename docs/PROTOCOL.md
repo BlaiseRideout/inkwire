@@ -394,8 +394,12 @@ where it's smaller, if the device has them: about half the size of LZ4 RGB
 for UI and text); regions that just changed (a dialog opening) and still
 don't fit go `HALF_TILE`, which keeps text readable until refinement lands a
 few frames later; a `HALF_TILE` region still far over budget goes `PYROWAVE`
-too. Blocks of a `HALF_TILE` region that pack well losslessly (text, flat UI)
-go back to full-res `TILE`s with whatever budget the step down left over.
+too. Text comes first: tiles that pack small (text and flat UI, at most 0.8
+bytes per pixel as LZ4, where pictures take 1.3 and up) go lossless before
+anything else steps down, if they take at most 80% of the budget, and only
+the rest goes through the tiers. If the text alone is too big, blocks of a
+`HALF_TILE` region that pack well losslessly still go back to full-res
+`TILE`s with whatever budget the step down left over.
 
 ### 5.2 `FRAME_BEGIN` (H→D)
 

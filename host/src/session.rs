@@ -1351,14 +1351,16 @@ pub fn run(
         acc.pyro_us += st.pyro_us;
         acc.pyro += (st.pyro_bytes > 0) as u64;
         acc.half += (st.half_bytes > 0) as u64;
+        acc.text_first += (st.text_bytes > 0) as u64;
         acc.copies += (st.copied_px > 0) as u64;
         acc.send_us += proto::now_us() - capture_us - st.encode_us;
         acc.queued_us += proto::now_us() - capture_us;
         debug!(
-            "frame {frame_id}: {} updates, {} B, tiles {} half {} pyro {} refine {} enc {}us (pan {} lz4 {} pyro {})",
+            "frame {frame_id}: {} updates, {} B, tiles {} text {} half {} pyro {} refine {} enc {}us (pan {} lz4 {} pyro {})",
             updates.len(),
             bytes,
             st.changed_tiles,
+            st.text_bytes,
             st.half_bytes,
             st.pyro_bytes,
             st.refine_bytes,
@@ -1633,6 +1635,8 @@ struct Acc {
     pyro: u64,
     /// Frames with half-res blocks (§5.10).
     half: u64,
+    /// Over-budget frames whose text and UI tiles went lossless first.
+    text_first: u64,
     /// Frames that moved content with COPY (pan/scroll).
     copies: u64,
     /// Frames split across USB and Wi-Fi, and their Wi-Fi data bytes.
@@ -1751,6 +1755,10 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
             acc.half,
             acc.frames,
             acc.half as f64 * 100.0 / n as f64
+        ),
+        format!(
+            "Text kept lossless in {} over-budget frames",
+            acc.text_first
         ),
         format!("Lossless pans {}", acc.copies),
         format!("Tiles to refine {}", cx.lossy),

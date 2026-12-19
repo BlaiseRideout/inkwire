@@ -214,6 +214,13 @@ grayscale-antialiased text packs to under half its LZ4 size this way;
 subpixel-antialiased text, with its coloured fringes, gains less (about
 20%). `--no-dense` (`dense = off`) turns this off; refinement uses it too.
 
+Text is kept lossless first: tiles that pack small (text and flat UI; at
+most 0.8 bytes per pixel as LZ4, where paintings take 1.3 and up) go
+full-res lossless before anything steps down, as long as they take at most
+80% of the budget, and only the other tiles (a canvas preview inside a
+dialog, say) go through the tiers below. `--stats` counts the frames where
+this happened.
+
 If that still doesn't fit, a region that just changed (a dialog
 opening in Clip Studio Paint) goes as lossless **half-resolution** blocks
 (`HALF_TILE`, PROTOCOL.md §5.10) that the tablet upscales with a sharp

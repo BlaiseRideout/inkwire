@@ -287,6 +287,9 @@ pub struct EncodeStats {
     pub lossless_bytes: usize,
     /// Sent as half-resolution `HALF_TILE`s.
     pub half_bytes: usize,
+    /// Text and UI tiles sent lossless ahead of the rest (part of
+    /// `lossless_bytes`; see `Encoder::send_changed`).
+    pub text_bytes: usize,
     pub pyro_bytes: usize,
     pub refine_bytes: usize,
     /// Pixels moved with COPY (pan/scroll detection).
@@ -366,6 +369,12 @@ const HALF_SLACK: f64 = 1.5;
 /// Tile rows one `HALF_TILE` spans (when the runs line up): taller blocks
 /// carry relatively less apron.
 const HALF_ROWS: u32 = 2;
+/// Tiles packing to at most this many LZ4 bytes per pixel count as text or
+/// flat UI, and go lossless before the rest of an over-budget change.
+const TEXT_LZ4_BPP: f64 = 0.8;
+/// …if they take at most this share of the budget; else the tiers decide
+/// for everything (a screenful of text).
+const TEXT_MAX_SHARE: f64 = 0.8;
 /// Rows per dense lossless block.
 const DENSE_ROWS: u32 = 4;
 /// …and at most this many tiles wide: small enough that text blocks can go
@@ -687,7 +696,99 @@ impl Encoder {
     /// (whose pixels are in the shadow; `gpu` holds the same picture if
     /// given), after `copy`, plus refinement with what's left of `budget`.
     /// `moving`: tiles that kept changing over the frames before.
+    /// Steps 3-5 for the changed tiles, text first: when the change can't
+    /// all go full-res lossless, text and UI tiles (see [`Encoder::text_tiles`])
+    /// go lossless before anything else, and the rest of the budget is for
+    /// the other tiles' tiers ([`Encoder::send_tiers`]). If even the text
+    /// doesn't fit (`TEXT_MAX_SHARE` of the budget), the tiers decide for
+    /// all of it, keeping what text they can (step 4b).
     fn send_changed(
+        &mut self,
+        changed: &[bool],
+        moving: &[bool],
+        gpu: Option<GpuFrame>,
+        budget: usize,
+        copy: Option<Update>,
+        stats: &mut EncodeStats,
+    ) -> Vec<Update> {
+        let lossy_tiers = self.half || self.pyro.is_some();
+        let n = changed.iter().filter(|c| **c).count();
+        let raw = n * (self.tile * self.tile * 3) as usize;
+        if !lossy_tiers || raw <= budget {
+            return self.send_tiers(changed, moving, gpu, budget, copy, stats);
+        }
+        let t0 = crate::proto::now_us();
+        let (text, lz4_total) = self.text_tiles(changed, moving);
+        let copy_len = copy.as_ref().map_or(0, |c| c.wire_len());
+        let n_text = text.iter().filter(|t| **t).count();
+        if lz4_total + copy_len <= budget || n_text == 0 || n_text == n {
+            stats.lossless_us += crate::proto::now_us() - t0;
+            return self.send_tiers(changed, moving, gpu, budget, copy, stats);
+        }
+        let runs = self.runs(|i| text[i]);
+        let text_up = if self.pack.any() {
+            self.dense_runs(&runs)
+        } else {
+            self.compress_runs(&runs, false)
+        };
+        let text_cost: usize = text_up.iter().map(|u| u.wire_len()).sum();
+        if (text_cost + copy_len) as f64 > budget as f64 * TEXT_MAX_SHARE {
+            stats.lossless_us += crate::proto::now_us() - t0;
+            return self.send_tiers(changed, moving, gpu, budget, copy, stats);
+        }
+        let text_us = crate::proto::now_us() - t0;
+        let rest: Vec<bool> = changed.iter().zip(&text).map(|(c, t)| *c && !t).collect();
+        let mut updates = self.send_tiers(&rest, moving, gpu, budget - text_cost, copy, stats);
+        for (i, t) in text.iter().enumerate() {
+            if *t {
+                self.lossy[i] = false;
+            }
+        }
+        stats.lossless_bytes += text_cost;
+        stats.text_bytes = text_cost;
+        stats.lossless_us += text_us;
+        updates.extend(text_up);
+        updates
+    }
+
+    /// Changed tiles that look like text or flat UI: not moving, and packing
+    /// to at most `TEXT_LZ4_BPP` bytes per pixel with LZ4 (text and UI
+    /// measured 0.02-0.75, paintings 1.3 and up, noise 3). Also returns
+    /// the LZ4 bytes of all changed tiles, which bounds the lossless cost.
+    fn text_tiles(&self, changed: &[bool], moving: &[bool]) -> (Vec<bool>, usize) {
+        let (w, h, t, cols) = (self.width, self.height, self.tile, self.cols);
+        let shadow = &self.shadow;
+        let sizes: Vec<(usize, usize, f64)> = changed
+            .par_iter()
+            .enumerate()
+            .filter(|(_, c)| **c)
+            .map(|(i, _)| {
+                let (x, y) = ((i as u32 % cols) * t, (i as u32 / cols) * t);
+                let (tw, th) = (t.min(w - x), t.min(h - y));
+                let n: usize = LZ4_SCRATCH.with_borrow_mut(|(raw, out, table)| {
+                    raw.clear();
+                    for yy in y..y + th {
+                        let o = ((yy * w + x) * 3) as usize;
+                        raw.extend_from_slice(&shadow[o..o + (tw * 3) as usize]);
+                    }
+                    out.resize(lz4_flex::block::get_maximum_output_size(raw.len()), 0);
+                    lz4_flex::block::compress_into_with_table(raw, out, table)
+                        .expect("output sized for the worst case")
+                });
+                (i, n, (tw * th) as f64)
+            })
+            .collect();
+        let mut text = vec![false; changed.len()];
+        let mut total = 0;
+        for (i, n, px) in sizes {
+            total += n;
+            text[i] = !moving[i] && (n as f64) <= TEXT_LZ4_BPP * px;
+        }
+        (text, total)
+    }
+
+    /// Steps 3-5 of encoding `changed` tiles: clusters, tiers, refinement.
+    fn send_tiers(
         &mut self,
         changed: &[bool],
         moving: &[bool],
@@ -2305,6 +2406,48 @@ mod tests {
         apply(&mut fb, w, &r);
         assert_eq!(enc.lossy_tiles(), 0);
         assert!(fb == enc.shadow());
+    }
+
+    /// However tight the budget, text tiles of a change go lossless first
+    /// and only the picture next to them steps down; packed or not.
+    #[test]
+    fn text_goes_lossless_first_when_the_picture_is_over_budget() {
+        let (w, h) = (640u32, 448u32);
+        let d = Rect {
+            x: 64,
+            y: 64,
+            w: 512,
+            h: 320,
+        };
+        for pack in [Packer::default(), ALL_PACKING] {
+            let mut enc = Encoder::new(w, h, 64, None, true);
+            enc.set_half(true);
+            enc.set_pack(pack);
+            let mut img = vec![255u8; (w * h * 4) as usize];
+            let mut fb = vec![0u8; (w * h * 3) as usize];
+            let (u, ..) = enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+            apply(&mut fb, w, &u);
+            dialog_with_picture(&mut img, w, d, 64 + 320);
+            // Room for the text (about 15 KB as LZ4) but far below even the
+            // picture's half-res size (about 57 KB).
+            let (u, _, st) = enc.encode(&frame(&img, w, h, vec![d]), 20_000);
+            assert!(st.text_bytes > 0 && st.half_bytes > 0, "{pack:?} {st:?}");
+            apply(&mut fb, w, &u);
+            let shadow = enc.shadow().to_vec();
+            for r in 1..6u32 {
+                for c in 1..9u32 {
+                    let exact = (r * 64..r * 64 + 64).all(|y| {
+                        let o = ((y * w + c * 64) * 3) as usize;
+                        fb[o..o + 64 * 3] == shadow[o..o + 64 * 3]
+                    });
+                    assert_eq!(exact, c < 6, "{pack:?} tile {c},{r}");
+                }
+            }
+            assert_eq!(enc.lossy_tiles(), 5 * 3);
+            let r = enc.idle_refinement(usize::MAX);
+            apply(&mut fb, w, &r);
+            assert!(fb == enc.shadow());
+        }
     }
 
     /// Striped frames (§8.3): half-res works the same with `pieces` set, and
