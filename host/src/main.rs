@@ -198,9 +198,41 @@ fn parse_pos(s: &str) -> Result<(i32, i32), String> {
     ))
 }
 
+/// The on/off flags, settable in host.conf too: (key, flag, the flag turns
+/// the feature off). `half = off` = `--no-half`, `cursor = on` = `--cursor`.
+/// A flag given on the command line wins; one not given takes the file's
+/// value, else the default.
+fn config_flags(a: &mut Args) -> [(&'static str, &mut bool, bool); 13] {
+    [
+        ("discovery", &mut a.no_discovery, true),
+        ("wifi_assist", &mut a.no_wifi_assist, true),
+        ("cursor", &mut a.cursor, false),
+        ("wlr_screencopy", &mut a.wlr_screencopy, false),
+        ("pyrowave", &mut a.no_pyrowave, true),
+        ("half", &mut a.no_half, true),
+        ("input", &mut a.no_input, true),
+        ("touch_gestures", &mut a.touch_gestures, false),
+        ("tap_click", &mut a.no_tap_click, true),
+        ("tray", &mut a.no_tray, true),
+        ("prompt", &mut a.no_prompt, true),
+        ("once", &mut a.once, false),
+        ("stats", &mut a.stats, false),
+    ]
+}
+
+fn apply_config_flags(a: &mut Args, setting: impl Fn(&str) -> Option<bool>) {
+    for (key, flag, negated) in config_flags(a) {
+        if !*flag && let Some(on) = setting(key) {
+            *flag = on != negated;
+        }
+    }
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let a = Args::parse();
+    let mut a = Args::parse();
+    apply_config_flags(&mut a, inkwire_host::settings::flag);
+    let a = a;
     if let Some(v) = a.autostart {
         return inkwire_host::autostart::set(matches!(v, OnOff::On));
     }
@@ -639,4 +671,49 @@ fn new_session_id() -> [u8; 16] {
         let _ = f.read_exact(&mut id);
     }
     id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_sets_flags_the_command_line_left_alone() {
+        let conf = |k: &str| match k {
+            "half" => Some(false),
+            "cursor" => Some(true),
+            "pyrowave" => Some(true),
+            "tray" => Some(false),
+            _ => None,
+        };
+        let mut a = Args::parse_from(["inkwire-host"]);
+        apply_config_flags(&mut a, conf);
+        assert!(a.no_half && a.cursor && !a.no_pyrowave && a.no_tray && !a.once);
+        // On the command line, a flag wins over the file.
+        let mut a = Args::parse_from(["inkwire-host", "--no-pyrowave"]);
+        apply_config_flags(&mut a, conf);
+        assert!(a.no_pyrowave);
+        // Every on/off flag of Args is in the table (a new one must be
+        // added there), named after its key.
+        use clap::CommandFactory;
+        let mut want: Vec<String> = Args::command()
+            .get_arguments()
+            .filter(|x| matches!(x.get_action(), clap::ArgAction::SetTrue) && !x.is_hide_set())
+            .map(|x| x.get_id().to_string())
+            .collect();
+        let mut a = Args::parse_from(["inkwire-host"]);
+        let mut have: Vec<String> = config_flags(&mut a)
+            .into_iter()
+            .map(|(k, _, neg)| {
+                if neg {
+                    format!("no_{k}")
+                } else {
+                    k.to_string()
+                }
+            })
+            .collect();
+        want.sort();
+        have.sort();
+        assert_eq!(want, have);
+    }
 }

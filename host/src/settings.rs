@@ -44,6 +44,26 @@ fn set(key: &str, value: &str) {
     }
 }
 
+/// An on/off feature setting, for the command line's on/off flags
+/// (`half = off` is `--no-half`, `cursor = on` is `--cursor`; see
+/// `host/README.md`). `None` if unset or unrecognized (with a warning).
+pub fn flag(key: &str) -> Option<bool> {
+    let v = get(key)?;
+    let r = parse_flag(&v);
+    if r.is_none() {
+        warn!("host.conf {key}: expected on or off, got {v:?}");
+    }
+    r
+}
+
+fn parse_flag(v: &str) -> Option<bool> {
+    match v.trim().to_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// USB serials of tablets the user chose to use in accessory mode (AOA).
 pub fn aoa_paired() -> Vec<String> {
     get("aoa_paired")
@@ -224,6 +244,15 @@ fn parse_position(v: &str) -> Option<Position> {
 mod tests {
     use super::*;
     use crate::proto::pen;
+
+    #[test]
+    fn flag_setting() {
+        assert_eq!(parse_flag("on"), Some(true));
+        assert_eq!(parse_flag(" OFF "), Some(false));
+        assert_eq!(parse_flag("yes"), Some(true));
+        assert_eq!(parse_flag("0"), Some(false));
+        assert_eq!(parse_flag("maybe"), None);
+    }
 
     #[test]
     fn eraser_button_setting() {

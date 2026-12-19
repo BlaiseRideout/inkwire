@@ -280,6 +280,32 @@ log's `encoder:` line shows the choice. `encode_threads = N` and
 `cargo test --release brush_stroke_cost -- --ignored --nocapture` measures the
 painting path.
 
+## Config file
+
+`~/.config/inkwire/host.conf` holds `key = value` lines (`#` starts a
+comment). Besides the settings described above (`position`, `tablet_apps`,
+`eraser_button`, `stripe`, `encode_threads`, …), every on/off flag can be
+set there, as `on` or `off`:
+
+| Key | Flag | Default |
+|---|---|---|
+| `half` | `--no-half` = `half = off` | on |
+| `pyrowave` | `--no-pyrowave` | on |
+| `wifi_assist` | `--no-wifi-assist` | on |
+| `discovery` | `--no-discovery` | on |
+| `input` | `--no-input` | on |
+| `tray` | `--no-tray` | on |
+| `prompt` | `--no-prompt` | on |
+| `tap_click` | `--no-tap-click` | on |
+| `cursor` | `--cursor` = `cursor = on` | off |
+| `wlr_screencopy` | `--wlr-screencopy` | off |
+| `touch_gestures` | `--touch-gestures` | off |
+| `once` | `--once` | off |
+| `stats` | `--stats` | off |
+
+A flag given on the command line wins over the file. The file is read when
+the host starts.
+
 ## Test without a tablet
 
 ```sh
