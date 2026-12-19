@@ -33,6 +33,8 @@ pub struct Options {
     /// Link throughput override in Mbit/s (default: measure).
     pub link_mbps: Option<f64>,
     pub pyrowave: bool,
+    /// Half-res lossless tier for big fresh changes (§5.10), if the device has it.
+    pub half: bool,
     pub pyrowave_lib: Option<String>,
     /// PyroWave chroma: chosen while running, or fixed.
     pub chroma: crate::chroma::Mode,
@@ -488,6 +490,11 @@ pub fn run(
         d.enc.disable_pyro();
     }
     let mut codecs = codec::TILE_LZ4 | codec::TILE_RAW;
+    let half = opts.half && dev.codecs & codec::TILE_HALF != 0;
+    d.enc.set_half(half);
+    if half {
+        codecs |= codec::TILE_HALF;
+    }
     if d.enc.has_pyro() {
         codecs |= if chroma_ctl.switches() {
             codec::PYROWAVE_420 | codec::PYROWAVE_444
@@ -794,7 +801,7 @@ pub fn run(
                 for r in &moved {
                     d.enc.mark_lost(r);
                 }
-                // The tablet never shows a late PyroWave part (§8.3), so
+                // The tablet never shows a late lossy part (§8.3), so
                 // waiting for its report only delays the re-send: send it
                 // again now, whole, with the next frame. (If this one
                 // arrived and another part missed, that's a wasted re-send.)
@@ -1251,7 +1258,8 @@ pub fn run(
                     let mut m = vec![];
                     wifi_bytes += write_update(&mut m, u).unwrap_or(0);
                     let rect = update_rect(u);
-                    if matches!(u, Update::Pyro { .. }) {
+                    // Lossy parts: the tablet never shows them late (§8.3).
+                    if matches!(u, Update::Pyro { .. } | Update::Half { .. }) {
                         pyro.push(rect);
                     }
                     ax.queue.push_urgent(auxlink::Item {
@@ -1312,7 +1320,7 @@ pub fn run(
                 q.pop_front();
             }
         }
-        let over = !full && (st.pyro_bytes > 0 || bytes as usize > budget);
+        let over = !full && (st.pyro_bytes > 0 || st.half_bytes > 0 || bytes as usize > budget);
         let bps = shared.link_bps.load(Ordering::SeqCst);
         if let Some(new) = rc.frame(Instant::now(), prefer_quality, over, bytes as usize, |m| {
             budget_at(bps, m)
@@ -1331,14 +1339,16 @@ pub fn run(
         acc.lossless_us += st.lossless_us;
         acc.pyro_us += st.pyro_us;
         acc.pyro += (st.pyro_bytes > 0) as u64;
+        acc.half += (st.half_bytes > 0) as u64;
         acc.copies += (st.copied_px > 0) as u64;
         acc.send_us += proto::now_us() - capture_us - st.encode_us;
         acc.queued_us += proto::now_us() - capture_us;
         debug!(
-            "frame {frame_id}: {} updates, {} B, tiles {} pyro {} refine {} enc {}us (pan {} lz4 {} pyro {})",
+            "frame {frame_id}: {} updates, {} B, tiles {} half {} pyro {} refine {} enc {}us (pan {} lz4 {} pyro {})",
             updates.len(),
             bytes,
             st.changed_tiles,
+            st.half_bytes,
             st.pyro_bytes,
             st.refine_bytes,
             st.encode_us,
@@ -1602,6 +1612,8 @@ struct Acc {
     /// Capture to last byte queued.
     queued_us: u64,
     pyro: u64,
+    /// Frames with half-res blocks (§5.10).
+    half: u64,
     /// Frames that moved content with COPY (pan/scroll).
     copies: u64,
     /// Frames split across USB and Wi-Fi, and their Wi-Fi data bytes.
@@ -1715,6 +1727,12 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
             acc.frames,
             acc.pyro as f64 * 100.0 / n as f64
         ),
+        format!(
+            "Half-res {} of {} frames ({:.0}%)",
+            acc.half,
+            acc.frames,
+            acc.half as f64 * 100.0 / n as f64
+        ),
         format!("Lossless pans {}", acc.copies),
         format!("Tiles to refine {}", cx.lossy),
         format!(
@@ -1774,8 +1792,8 @@ fn report(shared: &Shared, w: &Writer, ctl: &Control, acc: &mut Acc, dt: Duratio
     *acc = Acc::default();
 }
 
-/// Writes one update message (TILE, COPY or PYROWAVE) to `w`; returns its
-/// data bytes (for stats).
+/// Writes one update message (TILE, HALF_TILE, COPY or PYROWAVE) to `w`;
+/// returns its data bytes (for stats).
 fn write_update<W: Write + ?Sized>(w: &mut W, u: &Update) -> Result<u64> {
     let mut bytes = 0u64;
     match u {
@@ -1783,6 +1801,18 @@ fn write_update<W: Write + ?Sized>(w: &mut W, u: &Update) -> Result<u64> {
             let mut h = Buf::with_capacity(TileHeader::LEN);
             hdr.write(&mut h);
             w.write_all(&proto::header(msg::TILE, 0, TileHeader::LEN + data.len()))?;
+            w.write_all(&h.0)?;
+            w.write_all(data)?;
+            bytes += data.len() as u64;
+        }
+        Update::Half { hdr, data } => {
+            let mut h = Buf::with_capacity(crate::half::HalfHeader::LEN);
+            hdr.write(&mut h);
+            w.write_all(&proto::header(
+                msg::HALF_TILE,
+                0,
+                crate::half::HalfHeader::LEN + data.len(),
+            ))?;
             w.write_all(&h.0)?;
             w.write_all(data)?;
             bytes += data.len() as u64;
@@ -2205,7 +2235,7 @@ struct Striped {
     rects: Vec<Rect>,
     /// Where later COPYs moved those areas (see `follow_copy`).
     moved: Vec<Rect>,
-    /// The areas of `rects` sent as PyroWave.
+    /// The areas of `rects` sent lossy (PyroWave or half-res).
     pyro: Vec<Rect>,
 }
 
@@ -2245,6 +2275,7 @@ fn update_rect(u: &Update) -> Rect {
             h: hdr.h as u32,
         },
         Update::Pyro { rect, .. } => *rect,
+        Update::Half { hdr, .. } => hdr.rect(),
         Update::Copy { src, dx, dy } => Rect {
             x: (src.x as i64 + *dx as i64).max(0) as u32,
             y: (src.y as i64 + *dy as i64).max(0) as u32,

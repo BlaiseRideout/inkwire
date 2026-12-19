@@ -192,7 +192,21 @@ than that (one large moving area) is cut once along its longer side into a
 band per link, sized to the links' shares (25–75% in 12.5% steps, cut on a
 128 px boundary so only a few PyroWave encoder and decoder sizes are ever
 needed). `stripe_split = off` in `~/.config/inkwire/host.conf` keeps only
-the cap, for comparison.
+the cap, for comparison. Half-res blocks (below) are striped like any
+other update; one that misses its deadline is re-sent at once, like a
+PyroWave part.
+
+### Half-res tier
+
+When a big change doesn't fit the link as full-res LZ4 in one frame, the
+host doesn't go straight to PyroWave. A region that just changed (a dialog
+opening in Clip Studio Paint) goes as lossless **half-resolution** blocks
+(`HALF_TILE`, PROTOCOL.md §5.10) that the tablet upscales with a sharp
+integer Lanczos-3 filter, then refines to full resolution like PyroWave
+areas. Only regions that kept changing over the previous two frames (brush
+strokes, video, animations) go PyroWave. A half-res region that would still
+leave the frame more than 1.5× over budget falls to PyroWave too.
+`--no-half` turns the tier off.
 
 ## Disconnects, sleep and ending a session
 

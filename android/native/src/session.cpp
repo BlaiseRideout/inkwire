@@ -224,7 +224,8 @@ bool Session::handshake(FdWriter &w) {
     h.panel_height = info_.panel_height;
     h.physical_width_um = info_.physical_width_um;
     h.physical_height_um = info_.physical_height_um;
-    h.codecs = supported_tile_codecs() | (pyrowave_ ? pyrowave_->codec_bits() : 0);
+    // HALF_TILE is upscaled by the compositor's own shader: always available.
+    h.codecs = supported_tile_codecs() | INKW_CODEC_TILE_HALF | (pyrowave_ ? pyrowave_->codec_bits() : 0);
     h.input_caps = info_.input_caps;
     h.max_touch_points = info_.max_touch_points;
     h.pen_max_tilt_deg = info_.pen_max_tilt_deg;
@@ -254,7 +255,7 @@ bool Session::handle_configure(const uint8_t *p, uint32_t len) {
     std::memcpy(&c, p, sizeof(c));
     uint32_t status = 0;
     if (c.width == 0 || c.height == 0 || c.width > 16384 || c.height > 16384) status = 1;
-    uint32_t ours = supported_tile_codecs() | (pyrowave_ ? pyrowave_->codec_bits() : 0);
+    uint32_t ours = supported_tile_codecs() | INKW_CODEC_TILE_HALF | (pyrowave_ ? pyrowave_->codec_bits() : 0);
     if (c.codecs & ~ours) status = 2;
     if (status == 0) {
         std::lock_guard<std::mutex> f(frame_mu_);
@@ -566,6 +567,24 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
         }
         win_.pw_bytes += n;
     };
+    // Decodes one HALF_TILE (§5.10): its half-res block goes to staging, the
+    // GPU upscales it into the rect.
+    auto apply_half = [&](const uint8_t *p, uint32_t n) {
+        if (n < sizeof(inkw_half_tile)) return;
+        inkw_half_tile ht;
+        std::memcpy(&ht, p, sizeof(ht));
+        if (!half_tile_valid(ht, width_, height_)) {
+            MV_LOGW("bad HALF_TILE %u,%u %ux%u", ht.x, ht.y, ht.w, ht.h);
+            return;
+        }
+        uint8_t *dst = slot->alloc_half(ht.x, ht.y, ht.w, ht.h, ht.sx, ht.sy, ht.sw, ht.sh);
+        if (!dst || !decode_tile_rgb(ht.encoding, ht.format, p + sizeof(ht), n - sizeof(ht), ht.sw, ht.sh,
+                                     ht.raw_len, dst))
+            MV_LOGW("bad HALF_TILE data %u,%u %ux%u enc=%u", ht.x, ht.y, ht.w, ht.h, ht.encoding);
+        rects.insert(rects.end(), {ht.x, ht.y, ht.w, ht.h});
+        win_.half_px += uint64_t(ht.w) * ht.h;
+        win_.lossless_bytes += n;
+    };
 
     for (;;) {
         inkw_header h;
@@ -592,6 +611,9 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
         } else if (h.type == INKW_PYROWAVE && slot && h.length >= sizeof(inkw_pyrowave)) {
             apply_pyrowave(p, h.length);
             updates++;
+        } else if (h.type == INKW_HALF_TILE && slot) {
+            apply_half(p, h.length);
+            updates++;
         } else if (h.type == INKW_COPY && slot && h.length >= sizeof(inkw_copy)) {
             // Lossless pan/scroll (§5.9): move our own pixels before this frame's updates.
             inkw_copy cp;
@@ -604,7 +626,8 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
             } else {
                 MV_LOGW("COPY out of bounds %u,%u %ux%u by %d,%d", cp.src_x, cp.src_y, cp.w, cp.h, cp.dx, cp.dy);
             }
-        } else if (h.type == INKW_TILE || h.type == INKW_PYROWAVE || h.type == INKW_COPY) {
+        } else if (h.type == INKW_TILE || h.type == INKW_PYROWAVE || h.type == INKW_HALF_TILE ||
+                   h.type == INKW_COPY) {
             updates++;  // stale frame: skip
         } else if (h.type == INKW_FRAME_END) {
             break;
@@ -649,6 +672,8 @@ bool Session::read_frame(FdReader &r, const uint8_t *begin, uint32_t len, uint16
                 if (dst) std::memcpy(dst, u.data.data(), u.data.size());
                 rects.insert(rects.end(), {u.x, u.y, u.w, u.h});
                 win_.lossless_px += uint64_t(u.w) * u.h;
+            } else if (u.type == INKW_HALF_TILE) {
+                apply_half(u.data.data(), uint32_t(u.data.size()));
             } else {
                 apply_pyrowave(u.data.data(), uint32_t(u.data.size()));
             }
@@ -790,7 +815,10 @@ void Session::handle_stripe(const uint8_t *p, uint32_t len) {
             MV_LOGW("bad striped tile %u,%u %ux%u", t.x, t.y, t.w, t.h);
             return;
         }
-    } else if (ih.type == INKW_PYROWAVE && n >= sizeof(inkw_pyrowave)) {
+    } else if ((ih.type == INKW_PYROWAVE && n >= sizeof(inkw_pyrowave)) ||
+               (ih.type == INKW_HALF_TILE && n >= sizeof(inkw_half_tile))) {
+        // Decoded when its frame is applied. Late, it's dropped like a
+        // PyroWave part (lossy; the host re-sends it).
         u.data.assign(q, q + n);
     } else {
         return;
@@ -946,7 +974,7 @@ void Session::maybe_send_stats() {
     d.striped_fps = w.striped / dt;
     d.stripe_missed = w.stripe_missed;
     d.stripe_late = uint32_t(stripes_late_ - w.stripes_late0);
-    uint64_t px = w.lossless_px + w.pw_px + (rpx - w.refine_px0);
+    uint64_t px = w.lossless_px + w.pw_px + w.half_px + (rpx - w.refine_px0);
     if (px) {
         d.lossless_share = float(w.lossless_px + (rpx - w.refine_px0)) / float(px);
         d.pyrowave_share = float(w.pw_px) / float(px);

@@ -36,6 +36,9 @@ struct Args {
     /// Advertise no PyroWave support.
     #[arg(long)]
     no_pyrowave: bool,
+    /// Advertise no HALF_TILE support (§5.10).
+    #[arg(long)]
+    no_half: bool,
     #[arg(long)]
     pyrowave_lib: Option<String>,
     /// Write the framebuffer here (PNG) on every FULL frame and at exit.
@@ -354,6 +357,32 @@ fn apply_tile(fb: &mut Fb, cells: &mut Cells, frame: u32, payload: &[u8]) -> Res
     Ok(data.len() as u64)
 }
 
+/// Applies a HALF_TILE payload (§5.10): upscales the half-res block into its
+/// rectangle, which stays lossy until refined. Returns its data bytes.
+fn apply_half(fb: &mut Fb, cells: &mut Cells, frame: u32, payload: &[u8]) -> Result<u64> {
+    let mut c = Cur::new(payload);
+    let h = inkwire_host::half::HalfHeader::read(&mut c)?;
+    if !h.valid(fb.w, fb.h) {
+        bail!("bad HALF_TILE {h:?}");
+    }
+    let data = c.rest();
+    let t = TileHeader {
+        x: 0,
+        y: 0,
+        w: h.sw,
+        h: h.sh,
+        encoding: h.encoding,
+        format: h.format,
+        raw_len: h.raw_len,
+    };
+    let half = decode_tile(&t, data)?;
+    let px = inkwire_host::half::upscale(&h, &half);
+    let r = h.rect();
+    blit(fb, r.x, r.y, r.w, r.h, &px)?;
+    cells.touch(r.x, r.y, r.w, r.h, frame, true);
+    Ok(data.len() as u64)
+}
+
 /// Applies a PYROWAVE payload; returns its packet bytes.
 fn apply_pyro(
     decoder: Option<&mut pyrowave::Decoder>,
@@ -545,6 +574,9 @@ fn main() -> Result<()> {
         spawn_script(&a.script, links.clone(), sock.try_clone()?, muted.clone());
 
         let mut codecs = codec::TILE_RAW | codec::TILE_LZ4;
+        if !a.no_half {
+            codecs |= codec::TILE_HALF;
+        }
         if decoder.is_some() {
             codecs |= codec::PYROWAVE_420 | codec::PYROWAVE_444;
         }
@@ -631,6 +663,7 @@ fn main() -> Result<()> {
                         done = done.max(*at);
                         aux_b += match *ty {
                             msg::TILE => apply_tile(&mut fb, &mut cells, p.frame_id, body)?,
+                            msg::HALF_TILE => apply_half(&mut fb, &mut cells, p.frame_id, body)?,
                             msg::PYROWAVE => apply_pyro(
                                 decoder.as_mut(),
                                 &mut fb,
@@ -1108,6 +1141,9 @@ fn main() -> Result<()> {
                 }
                 msg::TILE => {
                     cur_bytes += apply_tile(&mut fb, &mut cells, cur_frame, &m.payload)?;
+                }
+                msg::HALF_TILE => {
+                    cur_bytes += apply_half(&mut fb, &mut cells, cur_frame, &m.payload)?;
                 }
                 msg::PYROWAVE => {
                     let n = apply_pyro(

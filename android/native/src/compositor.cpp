@@ -6,6 +6,7 @@
 
 #include "inkwire/log.h"
 #include "../shaders/unpack_rgb.spv.h"
+#include "../shaders/upscale_half.spv.h"
 
 namespace inkwire {
 
@@ -121,6 +122,8 @@ void Compositor::destroy() {
     timestamps_ = VK_NULL_HANDLE;
     if (unpack_pool_) vkDestroyDescriptorPool(ctx_->device, unpack_pool_, nullptr);
     if (unpack_pipeline_) vkDestroyPipeline(ctx_->device, unpack_pipeline_, nullptr);
+    if (half_pipeline_) vkDestroyPipeline(ctx_->device, half_pipeline_, nullptr);
+    half_pipeline_ = VK_NULL_HANDLE;
     if (unpack_layout_) vkDestroyPipelineLayout(ctx_->device, unpack_layout_, nullptr);
     if (unpack_set_layout_) vkDestroyDescriptorSetLayout(ctx_->device, unpack_set_layout_, nullptr);
     unpack_pool_ = VK_NULL_HANDLE;
@@ -217,27 +220,31 @@ bool Compositor::create_unpack_pipeline() {
     lci.bindingCount = 2;
     lci.pBindings = b;
     if (vkCreateDescriptorSetLayout(d, &lci, nullptr, &unpack_set_layout_) != VK_SUCCESS) return false;
-    VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
+    VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 36};  // unpack: 20, upscale: 36
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &unpack_set_layout_;
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &pr;
     if (vkCreatePipelineLayout(d, &pli, nullptr, &unpack_layout_) != VK_SUCCESS) return false;
-    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smi.codeSize = sizeof(unpack_rgb_spv);
-    smi.pCode = unpack_rgb_spv;
-    VkShaderModule mod;
-    if (vkCreateShaderModule(d, &smi, nullptr, &mod) != VK_SUCCESS) return false;
-    VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpi.stage.module = mod;
-    cpi.stage.pName = "main";
-    cpi.layout = unpack_layout_;
-    VkResult r = vkCreateComputePipelines(d, VK_NULL_HANDLE, 1, &cpi, nullptr, &unpack_pipeline_);
-    vkDestroyShaderModule(d, mod, nullptr);
-    if (r != VK_SUCCESS) return false;
+    auto make = [&](const uint32_t *code, size_t size, VkPipeline *out) {
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = size;
+        smi.pCode = code;
+        VkShaderModule mod;
+        if (vkCreateShaderModule(d, &smi, nullptr, &mod) != VK_SUCCESS) return false;
+        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = mod;
+        cpi.stage.pName = "main";
+        cpi.layout = unpack_layout_;
+        VkResult r = vkCreateComputePipelines(d, VK_NULL_HANDLE, 1, &cpi, nullptr, out);
+        vkDestroyShaderModule(d, mod, nullptr);
+        return r == VK_SUCCESS;
+    };
+    if (!make(unpack_rgb_spv, sizeof(unpack_rgb_spv), &unpack_pipeline_)) return false;
+    if (!make(upscale_half_spv, sizeof(upscale_half_spv), &half_pipeline_)) return false;
     VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSlots},
                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSlots}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -280,12 +287,26 @@ void Compositor::record_uploads(Slot &s) {
         s.set_view = canvas_.view;
     }
     VkCommandBuffer cmd = s.cmd;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, unpack_pipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, unpack_layout_, 0, 1, &s.set, 0, nullptr);
+    VkPipeline bound = VK_NULL_HANDLE;
     for (const Slot::Upload &u : s.uploads) {
-        uint32_t pc[5] = {uint32_t(u.offset), u.x, u.y, u.w, u.h};
-        vkCmdPushConstants(cmd, unpack_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
-        vkCmdDispatch(cmd, (u.w + 7) / 8, (u.h + 7) / 8, 1);
+        VkPipeline want = u.half ? half_pipeline_ : unpack_pipeline_;
+        if (want != bound) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, want);
+            bound = want;
+        }
+        if (u.half) {
+            // One invocation per half pixel under the rect, 8x8 per group.
+            uint32_t pc[9] = {uint32_t(u.offset), u.x, u.y, u.w, u.h, u.sx, u.sy, u.sw, u.sh};
+            vkCmdPushConstants(cmd, unpack_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+            uint32_t nx = ((u.x + u.w - 1) >> 1) - (u.x >> 1) + 1;
+            uint32_t ny = ((u.y + u.h - 1) >> 1) - (u.y >> 1) + 1;
+            vkCmdDispatch(cmd, (nx + 7) / 8, (ny + 7) / 8, 1);
+        } else {
+            uint32_t pc[5] = {uint32_t(u.offset), u.x, u.y, u.w, u.h};
+            vkCmdPushConstants(cmd, unpack_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+            vkCmdDispatch(cmd, (u.w + 7) / 8, (u.h + 7) / 8, 1);
+        }
     }
 }
 
@@ -348,6 +369,20 @@ uint8_t *Compositor::Slot::alloc_rgb(uint32_t x, uint32_t y, uint32_t w, uint32_
     add_damage(x, y, w, h);
     used = off + bytes;
     return static_cast<uint8_t *>(staging.mapped) + off;
+}
+
+uint8_t *Compositor::Slot::alloc_half(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t sx, uint32_t sy,
+                                      uint32_t sw, uint32_t sh) {
+    // Same staging layout as an sw x sh RGB tile; then retarget the upload.
+    uint8_t *p = alloc_rgb(x, y, sw, sh);
+    if (!p) return nullptr;
+    Upload &u = uploads.back();
+    u.w = w;
+    u.h = h;
+    u.half = true;
+    u.sx = sx, u.sy = sy, u.sw = sw, u.sh = sh;
+    damage.back() = {{int32_t(x), int32_t(y)}, {w, h}};
+    return p;
 }
 
 void Compositor::record_copy(Slot *s, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, int32_t dx, int32_t dy) {

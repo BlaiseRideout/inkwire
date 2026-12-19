@@ -75,6 +75,10 @@ struct Args {
     /// Disable PyroWave (lossless tiles only).
     #[arg(long)]
     no_pyrowave: bool,
+    /// Never send big fresh changes (a dialog opening) at half resolution
+    /// first; they go full-res if they fit, else PyroWave.
+    #[arg(long)]
+    no_half: bool,
     /// Path to libpyrowave-shared.so.
     #[arg(long)]
     pyrowave_lib: Option<String>,
@@ -217,6 +221,7 @@ fn main() -> Result<()> {
         force_wlr: a.wlr_screencopy,
         link_mbps: a.link_mbps,
         pyrowave: !a.no_pyrowave,
+        half: !a.no_half,
         pyrowave_lib: a.pyrowave_lib.clone(),
         chroma: if a.chroma420 {
             inkwire_host::chroma::Mode::Fixed420

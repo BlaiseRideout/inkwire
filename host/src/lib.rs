@@ -9,6 +9,7 @@ pub mod encoder;
 pub mod gbm;
 pub mod gestures;
 pub mod gpucapture;
+pub mod half;
 pub mod idlewatch;
 pub mod input;
 pub mod prompt;

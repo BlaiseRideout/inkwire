@@ -30,6 +30,7 @@ pub mod msg {
     pub const FRAME_ACK: u16 = 0x0014;
     pub const FILL: u16 = 0x0015;
     pub const COPY: u16 = 0x0016;
+    pub const HALF_TILE: u16 = 0x0017;
     pub const TOUCH: u16 = 0x0020;
     pub const PEN: u16 = 0x0021;
     pub const KEY: u16 = 0x0022;
@@ -68,6 +69,8 @@ pub mod codec {
     pub const TILE_ZSTD: u32 = 1 << 2;
     pub const PYROWAVE_420: u32 = 1 << 3;
     pub const PYROWAVE_444: u32 = 1 << 4;
+    /// `HALF_TILE` (§5.10): half-res lossless blocks the device upscales.
+    pub const TILE_HALF: u32 = 1 << 5;
 }
 
 pub mod input_caps {

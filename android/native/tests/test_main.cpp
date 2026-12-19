@@ -66,7 +66,8 @@ struct FakeHost {
             if (t == want) return true;
         return false;
     }
-    void hello_and_configure(uint32_t cfg, uint32_t w_, uint32_t h_) {
+    void hello_and_configure(uint32_t cfg, uint32_t w_, uint32_t h_,
+                             uint32_t codecs = INKW_CODEC_TILE_RAW | INKW_CODEC_TILE_LZ4) {
         std::vector<uint8_t> hh(sizeof(inkw_hello_host));
         inkw_hello_host h{};
         std::memcpy(h.magic, INKW_MAGIC, 4);
@@ -80,7 +81,7 @@ struct FakeHost {
         hh.push_back(0);
         hh.push_back(0);
         w.send(INKW_HELLO_HOST, hh.data(), uint32_t(hh.size()));
-        inkw_configure c{cfg, w_, h_, 90000, INKW_CODEC_TILE_RAW | INKW_CODEC_TILE_LZ4, 64, 0, 0, 300000};
+        inkw_configure c{cfg, w_, h_, 90000, codecs, 64, 0, 0, 300000};
         w.send(INKW_CONFIGURE, &c, sizeof(c));
     }
     static std::vector<uint8_t> tile_msg(uint16_t x, uint16_t y, uint16_t tw, uint16_t th, uint8_t enc,
@@ -100,6 +101,19 @@ struct FakeHost {
         std::memcpy(m.data(), &t, sizeof(t));
         m.insert(m.end(), payload.begin(), payload.end());
         return m;
+    }
+    // A frame of (type, payload) updates.
+    void send_frame_msgs(uint32_t id, uint32_t cfg, const std::vector<std::pair<uint16_t, std::vector<uint8_t>>> &ups,
+                         uint32_t aux_updates = 0, uint32_t aux_wait_us = 0) {
+        inkw_frame_begin fb{id, cfg, 0, uint32_t(ups.size()), aux_updates, aux_wait_us};
+        w.send(INKW_FRAME_BEGIN, &fb, sizeof(fb));
+        uint32_t bytes = 0;
+        for (auto &u : ups) {
+            w.send(u.first, u.second.data(), uint32_t(u.second.size()));
+            bytes += uint32_t(u.second.size());
+        }
+        inkw_frame_end fe{id, bytes};
+        w.send(INKW_FRAME_END, &fe, sizeof(fe));
     }
     void send_frame(uint32_t id, uint32_t cfg, const std::vector<std::vector<uint8_t>> &tiles,
                     uint64_t capture_us = 0, uint32_t aux_updates = 0, uint32_t aux_wait_us = 0) {
@@ -139,6 +153,145 @@ static std::vector<uint8_t> gradient_rgb(uint32_t w, uint32_t h) {
 
 static const uint8_t *px(const std::vector<uint8_t> &rgba, uint32_t W, uint32_t x, uint32_t y) {
     return &rgba[(size_t(y) * W + x) * 4];
+}
+
+
+// ---------- HALF_TILE (§5.10) helpers ----------
+// A stream-wide half-res picture (pseudo-random) and HALF_TILE messages cut
+// from it the way the host does: the rect's half pixels plus a 3-pixel apron.
+struct HalfPicture {
+    uint32_t W, H, hw, hh;
+    std::vector<uint8_t> px;
+    HalfPicture(uint32_t w, uint32_t h, uint32_t seed) : W(w), H(h), hw((w + 1) / 2), hh((h + 1) / 2) {
+        px.resize(size_t(hw) * hh * 3);
+        for (auto &b : px) {
+            seed = seed * 1103515245u + 12345u;
+            b = uint8_t(seed >> 16);
+        }
+    }
+    inkw_half_tile header(uint16_t x, uint16_t y, uint16_t w, uint16_t h) const {
+        uint32_t x0 = x / 2 > 3 ? x / 2 - 3 : 0, y0 = y / 2 > 3 ? y / 2 - 3 : 0;
+        uint32_t x1 = std::min((x + w - 1u) / 2 + 4, hw), y1 = std::min((y + h - 1u) / 2 + 4, hh);
+        return inkw_half_tile{x, y, w, h, INKW_ENC_LZ4, INKW_FMT_RGB888, 0, uint16_t(x0), uint16_t(y0),
+                              uint16_t(x1 - x0), uint16_t(y1 - y0), (x1 - x0) * (y1 - y0) * 3};
+    }
+    std::vector<uint8_t> block(const inkw_half_tile &t) const {
+        std::vector<uint8_t> b;
+        for (uint32_t v = t.sy; v < uint32_t(t.sy + t.sh); v++)
+            b.insert(b.end(), px.begin() + (size_t(v) * hw + t.sx) * 3, px.begin() + (size_t(v) * hw + t.sx + t.sw) * 3);
+        return b;
+    }
+    std::vector<uint8_t> msg(uint16_t x, uint16_t y, uint16_t w, uint16_t h) const {
+        inkw_half_tile t = header(x, y, w, h);
+        auto raw = block(t);
+        std::vector<uint8_t> z(LZ4_compressBound(int(raw.size())));
+        z.resize(size_t(LZ4_compress_default(reinterpret_cast<const char *>(raw.data()),
+                                             reinterpret_cast<char *>(z.data()), int(raw.size()), int(z.size()))));
+        std::vector<uint8_t> m(sizeof(t));
+        std::memcpy(m.data(), &t, sizeof(t));
+        m.insert(m.end(), z.begin(), z.end());
+        return m;
+    }
+    // What the device must show in the rect (the CPU reference).
+    std::vector<uint8_t> expected(uint16_t x, uint16_t y, uint16_t w, uint16_t h) const {
+        inkw_half_tile t = header(x, y, w, h);
+        auto raw = block(t);
+        std::vector<uint8_t> out(size_t(w) * h * 3);
+        upscale_half_rgb(t, raw.data(), out.data());
+        return out;
+    }
+};
+
+// Number of canvas pixels in the rect that differ from expected RGB.
+static size_t canvas_diff(const std::vector<uint8_t> &canvas, uint32_t W, uint32_t x, uint32_t y, uint32_t w,
+                          uint32_t h, const std::vector<uint8_t> &rgb) {
+    size_t bad = 0;
+    for (uint32_t yy = 0; yy < h; yy++)
+        for (uint32_t xx = 0; xx < w; xx++) {
+            const uint8_t *c = px(canvas, W, x + xx, y + yy);
+            const uint8_t *e = &rgb[(size_t(yy) * w + xx) * 3];
+            bad += c[0] != e[0] || c[1] != e[1] || c[2] != e[2];
+        }
+    return bad;
+}
+
+// The C++ reference reproduces the host's test vector (host/src/half.rs,
+// cross_language_vector): same LCG block, same rect, same FNV-1a.
+static void test_half_vector() {
+    const uint32_t sw = 37, sh = 23;
+    std::vector<uint8_t> half(size_t(sw) * sh * 3);
+    uint32_t state = 12345;
+    for (auto &b : half) {
+        state = state * 1103515245u + 12345u;
+        b = uint8_t(state >> 16);
+    }
+    inkw_half_tile t{5, 3, 66, 40, 0, 0, 0, 1, 0, sw, sh, sw * sh * 3};
+    CHECK(half_tile_valid(t, 80, 50));
+    std::vector<uint8_t> out(66 * 40 * 3);
+    upscale_half_rgb(t, half.data(), out.data());
+    uint64_t hash = 0xcbf29ce484222325ull;
+    for (uint8_t b : out) hash = (hash ^ b) * 0x100000001b3ull;
+    CHECK(hash == 0x2e442b5f971234f9ull);
+    // Validation: a block that misses the rect's last half column is refused.
+    inkw_half_tile bad = t;
+    bad.sw = 34;
+    bad.raw_len = 34 * sh * 3;
+    CHECK(!half_tile_valid(bad, 80, 50));
+    std::printf("half vector ok\n");
+}
+
+// HALF_TILE in an ordinary frame: the GPU upscale matches the reference bit
+// for bit (odd origin, clamped at the stream edges), unmasked areas untouched.
+static void test_half(VkContext &ctx) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    DeviceInfo info;
+    info.panel_width = 200;
+    info.panel_height = 130;
+    info.refresh_mhz = {90000};
+    info.name = "half";
+    info.app_version = "0.0";
+    info.idle_timeout_ms = 2000;
+    Session session(&ctx, info, {});
+    OffscreenTarget target;
+    CHECK(target.create(&ctx, 200, 130));
+    session.set_target(&target);
+    std::thread client([&] { session.run_primary(sv[0]); });
+    FakeHost host(sv[1]);
+    std::vector<uint8_t> p;
+    CHECK(host.expect(INKW_HELLO_DEVICE, p));
+    inkw_hello_device hd{};
+    std::memcpy(&hd, p.data(), sizeof(hd));
+    CHECK(hd.codecs & INKW_CODEC_TILE_HALF);
+    host.hello_and_configure(2, 200, 130, INKW_CODEC_TILE_RAW | INKW_CODEC_TILE_LZ4 | INKW_CODEC_TILE_HALF);
+    CHECK(host.expect(INKW_CONFIGURE_ACK, p));
+    inkw_configure_ack ca{};
+    std::memcpy(&ca, p.data(), sizeof(ca));
+    CHECK(ca.status == 0);
+    host.send_frame(1, 2, {FakeHost::tile_msg(0, 0, 200, 130, INKW_ENC_RAW, solid_rgb(200, 130, 9, 9, 9))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+
+    HalfPicture hp(200, 130, 77);
+    // Interior with odd origin, and one at the bottom-right edge (clamped).
+    host.send_frame_msgs(2, 2, {{INKW_HALF_TILE, hp.msg(5, 3, 93, 61)}, {INKW_HALF_TILE, hp.msg(128, 64, 72, 66)}});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    std::vector<uint8_t> canvas;
+    CHECK(session.compositor()->read_canvas(canvas));
+    CHECK(canvas_diff(canvas, 200, 5, 3, 93, 61, hp.expected(5, 3, 93, 61)) == 0);
+    CHECK(canvas_diff(canvas, 200, 128, 64, 72, 66, hp.expected(128, 64, 72, 66)) == 0);
+    CHECK(px(canvas, 200, 4, 3)[0] == 9 && px(canvas, 200, 98, 3)[0] == 9 && px(canvas, 200, 5, 64)[0] == 9);
+    // Refinement replaces it with the full-res tile.
+    host.send_frame(3, 2, {FakeHost::tile_msg(0, 0, 128, 64, INKW_ENC_LZ4, gradient_rgb(128, 64))});
+    CHECK(host.expect(INKW_FRAME_ACK, p));
+    CHECK(session.compositor()->read_canvas(canvas));
+    CHECK(canvas_diff(canvas, 200, 0, 0, 128, 64, gradient_rgb(128, 64)) == 0);
+
+    session.stop();
+    client.join();
+    target.destroy();
+    close(sv[0]);
+    close(sv[1]);
+    std::printf("half ok\n");
 }
 
 // ---------- tests ----------
@@ -482,6 +635,37 @@ static void test_striped(VkContext &ctx) {
     CHECK(late_report(l) && l.frame_id == 5 && l.applied == 0);
     CHECK(session.stripes_late() == 2 && session.stripes_late_shown() == 1);
     CHECK(pixel(5) == 51 && pixel(70) == 66);
+
+    // HALF_TILE as a striped part (§5.10, §8.3). On time: applied with the
+    // frame, bit-exact with the reference.
+    HalfPicture hp(192, 64, 5);
+    auto stripe_msg = [&](uint32_t frame, uint16_t type, const std::vector<uint8_t> &body) {
+        inkw_stripe st{frame, 4};
+        inkw_header ih{type, 0, uint32_t(body.size())};
+        std::vector<uint8_t> m(sizeof(st) + sizeof(ih));
+        std::memcpy(m.data(), &st, sizeof(st));
+        std::memcpy(m.data() + sizeof(st), &ih, sizeof(ih));
+        m.insert(m.end(), body.begin(), body.end());
+        auxhost.w.send(INKW_STRIPE, m.data(), uint32_t(m.size()));
+    };
+    stripe_msg(7, INKW_HALF_TILE, hp.msg(64, 0, 128, 64));
+    host.send_frame_msgs(7, 4, {{INKW_HALF_TILE, hp.msg(0, 0, 64, 64)}}, 1, 200000);
+    CHECK(ack(a) && a.frame_id == 7 && a.aux_missing == 0);
+    {
+        std::vector<uint8_t> canvas;
+        CHECK(session.compositor()->read_canvas(canvas));
+        CHECK(canvas_diff(canvas, 192, 0, 0, 64, 64, hp.expected(0, 0, 64, 64)) == 0);
+        CHECK(canvas_diff(canvas, 192, 64, 0, 128, 64, hp.expected(64, 0, 128, 64)) == 0);
+    }
+    // Late: a lossy part is never shown late; reported dropped, so the host
+    // re-sends it at once.
+    host.send_frame(8, 4, {FakeHost::tile_msg(0, 0, 64, 64, INKW_ENC_RAW, solid_rgb(64, 64, 81, 0, 0))}, 0, 1,
+                    20000);
+    CHECK(ack(a) && a.frame_id == 8 && a.aux_missing == 1 && (host.last_flags & INKW_ACK_REPORTS_LATE));
+    const int before = pixel(70);
+    stripe_msg(8, INKW_HALF_TILE, HalfPicture(192, 64, 6).msg(64, 0, 128, 64));
+    CHECK(late_report(l) && l.frame_id == 8 && l.applied == 0);
+    CHECK(pixel(5) == 81 && pixel(70) == before);
 
     session.stop();
     client.join();
@@ -1120,6 +1304,7 @@ static void test_async_present(VkContext &ctx) {
 
 int main() {
     test_tile_codec();
+    test_half_vector();
     test_pyrowave_mask();
     VkContext ctx;
     if (!ctx.init({}, false)) {
@@ -1132,6 +1317,7 @@ int main() {
     test_dual_link(ctx);
     test_aux_dialled(ctx);
     test_striped(ctx);
+    test_half(ctx);
     test_async_present(ctx);
 #if INKWIRE_WITH_PYROWAVE
     // PyroWave's own C test crashes on lavapipe (software Vulkan), so the

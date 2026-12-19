@@ -73,6 +73,43 @@ bool decode_tile_rgb(uint8_t encoding, uint8_t format, const uint8_t *src, size_
     }
 }
 
+bool half_tile_valid(const inkw_half_tile &h, uint32_t width, uint32_t height) {
+    const uint32_t x = h.x, y = h.y, w = h.w, hh = h.h, sx = h.sx, sy = h.sy, sw = h.sw, sh = h.sh;
+    return w && hh && x + w <= width && y + hh <= height && sx + sw <= (width + 1) / 2 &&
+           sy + sh <= (height + 1) / 2 && sx <= x / 2 && sy <= y / 2 && (x + w - 1) / 2 < sx + sw &&
+           (y + hh - 1) / 2 < sy + sh && uint64_t(h.raw_len) == uint64_t(sw) * sh * 3;
+}
+
+void upscale_half_rgb(const inkw_half_tile &h, const uint8_t *half, uint8_t *out) {
+    static const int W[6] = INKW_HALF_WEIGHTS;
+    auto tap = [](uint32_t p, int k, uint32_t lo, uint32_t n) {
+        int64_t i = p / 2;
+        int64_t u = (p & 1) ? i + k - 2 : i + 2 - k;
+        if (u < int64_t(lo)) u = lo;
+        if (u > int64_t(lo + n - 1)) u = lo + n - 1;
+        return uint32_t(u - lo);
+    };
+    for (uint32_t oy = 0; oy < h.h; oy++) {
+        uint32_t rows[6];
+        for (int k = 0; k < 6; k++) rows[k] = tap(h.y + oy, k, h.sy, h.sh);
+        for (uint32_t ox = 0; ox < h.w; ox++) {
+            uint32_t cols[6];
+            for (int k = 0; k < 6; k++) cols[k] = tap(h.x + ox, k, h.sx, h.sw);
+            for (int c = 0; c < 3; c++) {
+                int32_t acc = 0;
+                for (int ky = 0; ky < 6; ky++) {
+                    const uint8_t *row = half + size_t(rows[ky]) * h.sw * 3;
+                    int32_t hs = 0;
+                    for (int kx = 0; kx < 6; kx++) hs += W[kx] * row[cols[kx] * 3 + c];
+                    acc += W[ky] * hs;
+                }
+                int32_t v = (acc + 32768) >> 16;
+                out[(size_t(oy) * h.w + ox) * 3 + c] = uint8_t(v < 0 ? 0 : v > 255 ? 255 : v);
+            }
+        }
+    }
+}
+
 bool decode_tile_rgbx(uint8_t encoding, uint8_t format, const uint8_t *src, size_t src_len, uint32_t w,
                       uint32_t h, uint32_t raw_len, uint8_t *dst, size_t dst_stride) {
     if (format != INKW_FMT_RGB888) return false;

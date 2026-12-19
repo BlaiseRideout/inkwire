@@ -350,6 +350,7 @@ private:
         uint64_t lat_sum = 0, local_sum = 0;
         uint32_t lat_max = 0, lat_n = 0;
         uint64_t lossless_bytes = 0, lossless_raw = 0, lossless_px = 0, pw_bytes = 0, pw_px = 0;
+        uint64_t half_px = 0;  // HALF_TILE rects (§5.10)
         uint32_t striped = 0, stripe_missed = 0;
         uint64_t slot_wait_sum = 0, data_wait_sum = 0, aux_wait_sum = 0, acquire_sum = 0, present_sum = 0;
         uint64_t gpu_sum = 0, gpu_pw_sum = 0, gpu_pw_px = 0;

@@ -1,13 +1,24 @@
 //! Frame encoder: damage → changed tiles → clusters of nearby changed tiles.
-//! Each cluster goes as lossless LZ4 rectangles, or, when the frame doesn't
-//! fit the per-frame byte budget, the biggest clusters go as one PyroWave
-//! rectangle each (whole regions, which suits the wavelet better than
-//! separate tiles). A PyroWave rectangle carries a tile mask so the device only
-//! overwrites the tiles that changed: unchanged pixels inside the rectangle
-//! stay lossless on the device. Lossy tiles are refined to lossless once they
-//! stop changing. The host's shadow copy is always lossless.
+//! Each cluster goes as lossless LZ4 rectangles if the frame fits the
+//! per-frame byte budget. If not, the costliest clusters step down a tier
+//! until it fits:
+//!
+//! 1. full-resolution LZ4 (the default);
+//! 2. half-resolution LZ4 (`HALF_TILE`, see [`crate::half`]) for clusters that
+//!    just changed (a dialog opening): sharp text after a 2x upscale, refined
+//!    to full resolution within a few frames;
+//! 3. PyroWave for clusters that keep changing across consecutive frames
+//!    (a brush stroke, video, an animation), one rectangle each (whole
+//!    regions suit the wavelet better than separate tiles). A half-res
+//!    cluster still far over budget falls to PyroWave too.
+//!
+//! A PyroWave rectangle carries a tile mask so the device only overwrites the
+//! tiles that changed: unchanged pixels inside the rectangle stay lossless on
+//! the device. Lossy tiles (PyroWave or half-res) are refined to lossless
+//! once they stop changing. The host's shadow copy is always lossless.
 
 use crate::capture::{Frame, GpuFrame, PixelFormat, Rect};
+use crate::half::{self, HalfHeader};
 use crate::proto::{ENC_LZ4, FMT_RGB888, TileHeader};
 use crate::pyrowave::{self, EncoderCache, Planes};
 use rayon::prelude::*;
@@ -30,6 +41,12 @@ pub enum Update {
         hdr: TileHeader,
         data: Vec<u8>,
     },
+    /// Half-resolution block the device upscales into `hdr.rect()` (lossy
+    /// until refined).
+    Half {
+        hdr: HalfHeader,
+        data: Vec<u8>,
+    },
     /// `mask`: one bit per stream tile the rect overlaps, row-major, LSB
     /// first; the device writes only the tiles whose bit is set.
     Pyro {
@@ -44,6 +61,7 @@ impl Update {
     pub fn wire_len(&self) -> usize {
         match self {
             Update::Tile { data, .. } => 8 + TileHeader::LEN + data.len(),
+            Update::Half { data, .. } => 8 + HalfHeader::LEN + data.len(),
             Update::Copy { .. } => 8 + 12,
             Update::Pyro { packets, mask, .. } => {
                 8 + 16 + packets.iter().map(|p| 4 + p.len()).sum::<usize>() + mask.len()
@@ -132,10 +150,98 @@ fn plan_pyro(
     jobs
 }
 
+/// A cluster, as the tier choice sees it.
+#[derive(Debug, Clone, Copy)]
+struct TierIn {
+    /// Full-res LZ4 bytes.
+    cost: usize,
+    /// Big enough to be worth a lossy tier (`PYRO_MIN_AREA_FRACTION`).
+    big: bool,
+    /// Kept changing over the frames before (`MOVING_STREAK`).
+    moving: bool,
+}
+
+/// Step 4 of [`Encoder::send_changed`]: which clusters leave full-res LZ4,
+/// costliest first and only while the frame is over `budget`:
+///
+/// 1. moving clusters go PyroWave (they would never stay sharp anyway);
+/// 2. fresh clusters (and moving ones, without PyroWave) go half-res if
+///    that's smaller (`half(k)` makes cluster k's half-res updates and
+///    returns their size, or `None` if there is no half-res tier);
+/// 3. clusters still full-res go PyroWave;
+/// 4. half-res clusters go PyroWave too while the frame is more than
+///    `HALF_SLACK` over.
+///
+/// Returns (half-res, PyroWave, bytes of everything not PyroWave).
+fn choose_tiers(
+    c: &[TierIn],
+    budget: usize,
+    has_pyro: bool,
+    mut half: impl FnMut(usize) -> Option<usize>,
+) -> (Vec<usize>, Vec<usize>, usize) {
+    let mut order: Vec<usize> = (0..c.len()).collect();
+    order.sort_by_key(|k| std::cmp::Reverse(c[*k].cost));
+    let mut cost: Vec<usize> = c.iter().map(|t| t.cost).collect();
+    let mut rest: usize = cost.iter().sum();
+    let (mut half_k, mut pyro_k): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+    // Each PyroWave rectangle gets at least 16 KiB.
+    let total = |rest: usize, pyro: &Vec<usize>| rest + pyro.len() * 16 * 1024;
+    if has_pyro {
+        for &k in &order {
+            if total(rest, &pyro_k) <= budget {
+                break;
+            }
+            if c[k].big && c[k].moving {
+                rest -= cost[k];
+                pyro_k.push(k);
+            }
+        }
+    }
+    for &k in &order {
+        if total(rest, &pyro_k) <= budget {
+            break;
+        }
+        if !c[k].big || pyro_k.contains(&k) {
+            continue;
+        }
+        if let Some(h) = half(k)
+            && h < cost[k]
+        {
+            rest = rest - cost[k] + h;
+            cost[k] = h;
+            half_k.push(k);
+        }
+    }
+    if has_pyro {
+        for &k in &order {
+            if total(rest, &pyro_k) <= budget {
+                break;
+            }
+            if c[k].big && !half_k.contains(&k) && !pyro_k.contains(&k) {
+                rest -= cost[k];
+                pyro_k.push(k);
+            }
+        }
+        for &k in &order {
+            if total(rest, &pyro_k) as f64 <= budget as f64 * HALF_SLACK {
+                break;
+            }
+            if half_k.contains(&k) {
+                rest -= cost[k];
+                pyro_k.push(k);
+                half_k.retain(|h| *h != k);
+            }
+        }
+    }
+    (half_k, pyro_k, rest)
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct EncodeStats {
     pub changed_tiles: usize,
     pub lossless_bytes: usize,
+    /// Sent as half-resolution `HALF_TILE`s.
+    pub half_bytes: usize,
     pub pyro_bytes: usize,
     pub refine_bytes: usize,
     /// Pixels moved with COPY (pan/scroll detection).
@@ -159,6 +265,12 @@ pub struct Encoder {
     lossy: Vec<bool>,
     /// Per tile: frames since it last changed.
     age: Vec<u32>,
+    /// Per tile: consecutive encoded frames it changed in (reset after a
+    /// pause). Regions that keep changing go PyroWave when they don't fit;
+    /// fresh ones go half-res.
+    streak: Vec<u8>,
+    /// The device decodes `HALF_TILE` (§5.10).
+    half: bool,
     /// Per tile: how many near-match COPYs (see `APPROX_MEAN`) its device
     /// pixels went through since they were last sent; each can be off by
     /// up to half a pixel, so this caps how far they drift.
@@ -193,6 +305,20 @@ pub struct Encoder {
 
 /// Wider than this fraction of the budget → PyroWave (if available).
 const PYRO_MIN_AREA_FRACTION: f64 = 0.02;
+/// A tile that changed in at least this many encoded frames in a row before
+/// this one is moving: if its cluster doesn't fit losslessly it goes
+/// PyroWave rather than half-res. Two, so content drawn over two frames (a
+/// dialog's frame, then its contents) still counts as fresh.
+const MOVING_STREAK: u8 = 2;
+/// A cluster is moving when at least this fraction of its tiles is.
+const MOVING_FRACTION: f64 = 0.25;
+/// A frame with half-res clusters may run this far over the budget before
+/// they fall to PyroWave: a dialog opening is a one-off, so one late frame
+/// beats a blurry dialog.
+const HALF_SLACK: f64 = 1.5;
+/// Tile rows one `HALF_TILE` spans (when the runs line up): taller blocks
+/// carry relatively less apron.
+const HALF_ROWS: u32 = 4;
 /// At most this many PyroWave rectangles per frame.
 const MAX_CLUSTERS: usize = 4;
 /// Merge two clusters when their joint bounding box wastes at most this
@@ -244,6 +370,8 @@ impl Encoder {
             shadow: vec![0; (width * height * 3) as usize],
             lossy: vec![false; n],
             age: vec![0; n],
+            streak: vec![0; n],
+            half: false,
             drift: vec![0; n],
             lost: vec![false; n],
             last_shift: None,
@@ -271,6 +399,11 @@ impl Encoder {
 
     pub fn disable_pyro(&mut self) {
         self.pyro = None;
+    }
+
+    /// Whether the device takes `HALF_TILE` (CONFIGURE codec `TILE_HALF`).
+    pub fn set_half(&mut self, on: bool) {
+        self.half = on;
     }
 
     pub fn has_pyro(&self) -> bool {
@@ -310,6 +443,8 @@ impl Encoder {
             }
         }
 
+        let prev_frame_us = self.last_frame_us;
+        self.last_frame_us = frame.time_us;
         // 1b. Large change -> look for a pan/scroll: if a big part of it is the
         // previous picture shifted, move that on the device with COPY (and in
         // the shadow), so only what's left differs below.
@@ -320,7 +455,7 @@ impl Encoder {
         if !full {
             let n = candidate.iter().filter(|c| **c).count();
             let tc = crate::proto::now_us();
-            let search = self.pan_gate(n, frame.time_us);
+            let search = self.pan_gate(n, frame.time_us, prev_frame_us);
             let hit = if search
                 && let Some(r) = self.tile_bbox(&candidate)
                 && let Some((dx, dy)) = self
@@ -431,6 +566,18 @@ impl Encoder {
         for (c, l) in changed.iter_mut().zip(self.lost.iter_mut()) {
             *c |= std::mem::take(l);
         }
+        // Which tiles keep changing: a FULL frame or a pause in changes
+        // starts afresh (consecutive frames 100 ms apart aren't motion).
+        let paused = frame.time_us > 0
+            && prev_frame_us > 0
+            && frame.time_us.saturating_sub(prev_frame_us) > 100_000;
+        if full || paused {
+            self.streak.fill(0);
+        }
+        let moving: Vec<bool> = self.streak.iter().map(|s| *s >= MOVING_STREAK).collect();
+        for (s, ch) in self.streak.iter_mut().zip(&changed) {
+            *s = if *ch { s.saturating_add(1) } else { 0 };
+        }
         for (i, ch) in changed.iter().enumerate() {
             if *ch {
                 self.age[i] = 0;
@@ -441,7 +588,7 @@ impl Encoder {
         }
         stats.changed_tiles = changed.iter().filter(|c| **c).count();
 
-        let updates = self.send_changed(&changed, frame.gpu, budget, copy, &mut stats);
+        let updates = self.send_changed(&changed, &moving, frame.gpu, budget, copy, &mut stats);
         stats.encode_us = crate::proto::now_us() - t0;
         (updates, full, stats)
     }
@@ -465,7 +612,9 @@ impl Encoder {
             }
         }
         stats.changed_tiles = changed.iter().filter(|c| **c).count();
-        let updates = self.send_changed(&changed, None, budget, None, &mut stats);
+        // Lost with a striped frame, which means motion more often than not.
+        let moving: Vec<bool> = self.streak.iter().map(|s| *s >= MOVING_STREAK).collect();
+        let updates = self.send_changed(&changed, &moving, None, budget, None, &mut stats);
         stats.encode_us = crate::proto::now_us() - t0;
         (updates, stats)
     }
@@ -473,9 +622,11 @@ impl Encoder {
     /// Steps 3-5 of [`Encoder::encode`]: updates for the `changed` tiles
     /// (whose pixels are in the shadow; `gpu` holds the same picture if
     /// given), after `copy`, plus refinement with what's left of `budget`.
+    /// `moving`: tiles that kept changing over the frames before.
     fn send_changed(
         &mut self,
         changed: &[bool],
+        moving: &[bool],
         gpu: Option<GpuFrame>,
         budget: usize,
         copy: Option<Update>,
@@ -497,26 +648,50 @@ impl Encoder {
         let mut cost: Vec<usize> = per.iter().map(|u| size(u)).collect();
         let lossless: usize = cost.iter().sum();
 
-        // 4. Over budget → the clusters that cost most go as PyroWave, one
-        // rectangle each, until the rest fits.
+        // 4. Over budget → step the costliest clusters down a tier until the
+        // rest fits: fresh ones to half-res LZ4, moving ones to PyroWave;
+        // half-res ones too if the frame is still far over (HALF_SLACK).
         let mut pyro_k: Vec<usize> = vec![];
+        let mut half_k: Vec<usize> = vec![];
         let tp = crate::proto::now_us();
-        if lossless > budget && self.pyro.is_some() {
+        let mut half_us = 0;
+        let has_pyro = self.pyro.is_some();
+        if lossless > budget && (has_pyro || self.half) {
             let n_tiles = (self.cols * self.rows) as f64;
-            let mut order: Vec<usize> = (0..boxes.len()).collect();
-            order.sort_by_key(|k| std::cmp::Reverse(cost[*k]));
-            let mut rest = lossless;
-            for k in order {
-                if rest + pyro_k.len() * 16 * 1024 <= budget {
-                    break;
+            let clusters: Vec<TierIn> = (0..boxes.len())
+                .map(|k| {
+                    let (mut n, mut m) = (0usize, 0usize);
+                    for (i, l) in label.iter().enumerate() {
+                        if *l == k as u16 {
+                            n += 1;
+                            m += moving[i] as usize;
+                        }
+                    }
+                    TierIn {
+                        cost: cost[k],
+                        big: n as f64 / n_tiles >= PYRO_MIN_AREA_FRACTION,
+                        moving: m as f64 >= MOVING_FRACTION * n as f64,
+                    }
+                })
+                .collect();
+            let th = crate::proto::now_us();
+            let mut half_up: Vec<Option<Vec<Update>>> = (0..boxes.len()).map(|_| None).collect();
+            let rest;
+            (half_k, pyro_k, rest) = choose_tiers(&clusters, budget, has_pyro, |k| {
+                if !self.half {
+                    return None;
                 }
-                let tiles = label.iter().filter(|l| **l == k as u16).count();
-                if (tiles as f64 / n_tiles) < PYRO_MIN_AREA_FRACTION {
-                    continue;
-                }
-                rest -= cost[k];
-                pyro_k.push(k);
+                let h = self.half_runs(&self.runs(|i| changed[i] && label[i] == k as u16));
+                let n = size(&h);
+                half_up[k] = Some(h);
+                Some(n)
+            });
+            for &k in &half_k {
+                per[k] = half_up[k].take().expect("half-res updates were made");
+                cost[k] = size(&per[k]);
             }
+            half_us = crate::proto::now_us() - th;
+            stats.lossless_us += half_us;
             if !pyro_k.is_empty() {
                 let rects: Vec<Rect> = pyro_k.iter().map(|k| self.snap_box(boxes[*k])).collect();
                 let area: u64 = rects.iter().map(|r| r.w as u64 * r.h as u64).sum();
@@ -572,15 +747,32 @@ impl Encoder {
                         }
                     }
                 }
+                // Clusters PyroWave never got to (it failed first) keep the
+                // tier they had: lossless or half-res.
+                for k in pyro_k
+                    .iter()
+                    .copied()
+                    .filter(|k| !done.contains(k))
+                    .collect::<Vec<_>>()
+                {
+                    if matches!(per[k].first(), Some(Update::Half { .. })) {
+                        half_k.push(k);
+                    }
+                }
+                pyro_k.retain(|k| done.contains(k));
             }
         }
-        stats.pyro_us = crate::proto::now_us() - tp;
+        stats.pyro_us = crate::proto::now_us() - tp - half_us;
         for (i, ch) in changed.iter().enumerate() {
-            if *ch && !pyro_k.contains(&(label[i] as usize)) {
+            let k = label[i] as usize;
+            if *ch && half_k.contains(&k) {
+                self.lossy[i] = true;
+            } else if *ch && !pyro_k.contains(&k) {
                 self.lossy[i] = false;
             }
         }
-        stats.lossless_bytes = cost.iter().sum();
+        stats.half_bytes = half_k.iter().map(|k| cost[*k]).sum();
+        stats.lossless_bytes = cost.iter().sum::<usize>() - stats.half_bytes;
         let mut updates: Vec<Update> = copy.into_iter().chain(per.into_iter().flatten()).collect();
 
         // 5. Refinement of settled lossy tiles with what's left of the budget.
@@ -714,11 +906,9 @@ impl Encoder {
     /// costs milliseconds of CPU: after misses, skip 1, 2, 4… up to
     /// PAN_SKIP_MAX big frames. A much bigger change than the last miss
     /// (a canvas pan after brushing) or a pause in drawing searches again.
-    fn pan_gate(&mut self, n: usize, time_us: u64) -> bool {
-        let paused = time_us > 0
-            && self.last_frame_us > 0
-            && time_us.saturating_sub(self.last_frame_us) > 100_000;
-        self.last_frame_us = time_us;
+    /// `prev_us`: `time_us` of the frame before.
+    fn pan_gate(&mut self, n: usize, time_us: u64, prev_us: u64) -> bool {
+        let paused = time_us > 0 && prev_us > 0 && time_us.saturating_sub(prev_us) > 100_000;
         if paused || n > 2 * self.pan_miss_tiles {
             self.pan_misses = 0;
             self.pan_skip = 0;
@@ -784,6 +974,64 @@ impl Encoder {
             runs.iter().map(one).collect()
         } else {
             runs.par_iter().map(one).collect()
+        }
+    }
+
+    /// `HALF_TILE`s for tile runs `(row, first col, len)`: runs with the same
+    /// columns in consecutive rows are merged into blocks of up to
+    /// `HALF_ROWS` rows (less apron per pixel), then each block is box-filtered
+    /// to half resolution, with its apron, and LZ4-compressed.
+    fn half_runs(&self, runs: &[(u32, u32, u32)]) -> Vec<Update> {
+        let (w, h, t) = (self.width, self.height, self.tile);
+        let mut blocks: Vec<(u32, u32, u32, u32)> = vec![]; // row, col, len, rows
+        for &(r, c, n) in runs {
+            match blocks
+                .iter_mut()
+                .find(|b| b.1 == c && b.2 == n && b.0 + b.3 == r && b.3 < HALF_ROWS)
+            {
+                Some(b) => b.3 += 1,
+                None => blocks.push((r, c, n, 1)),
+            }
+        }
+        let shadow = &self.shadow;
+        let one = |&(r, c, n, rows): &(u32, u32, u32, u32)| {
+            let (x, y) = (c * t, r * t);
+            let rect = Rect {
+                x,
+                y,
+                w: (n * t).min(w - x),
+                h: (rows * t).min(h - y),
+            };
+            let s = half::carried(rect, w, h);
+            let raw_len = (s.w * s.h * 3) as usize;
+            let data = LZ4_SCRATCH.with_borrow_mut(|(raw, out, table)| {
+                half::downscale(shadow, w, h, s, raw);
+                out.resize(lz4_flex::block::get_maximum_output_size(raw_len), 0);
+                let n = lz4_flex::block::compress_into_with_table(raw, out, table)
+                    .expect("output sized for the worst case");
+                out[..n].to_vec()
+            });
+            Update::Half {
+                hdr: HalfHeader {
+                    x: rect.x as u16,
+                    y: rect.y as u16,
+                    w: rect.w as u16,
+                    h: rect.h as u16,
+                    encoding: ENC_LZ4,
+                    format: FMT_RGB888,
+                    sx: s.x as u16,
+                    sy: s.y as u16,
+                    sw: s.w as u16,
+                    sh: s.h as u16,
+                    raw_len: raw_len as u32,
+                },
+                data,
+            }
+        };
+        if blocks.len() < 4 {
+            blocks.iter().map(one).collect()
+        } else {
+            blocks.par_iter().map(one).collect()
         }
     }
 
@@ -1539,9 +1787,219 @@ mod tests {
                         fb[(y + i) * stride + x * 3..][..row].copy_from_slice(r);
                     }
                 }
+                Update::Half { hdr, data } => {
+                    let half = lz4_flex::block::decompress(data, hdr.raw_len as usize).unwrap();
+                    let px = half::upscale(hdr, &half);
+                    for (i, row) in px.chunks(hdr.w as usize * 3).enumerate() {
+                        fb[(hdr.y as usize + i) * stride + hdr.x as usize * 3..][..row.len()]
+                            .copy_from_slice(row);
+                    }
+                }
                 Update::Pyro { .. } => panic!("unexpected lossy update"),
             }
         }
+    }
+
+    fn tier(cost: usize, big: bool, moving: bool) -> TierIn {
+        TierIn { cost, big, moving }
+    }
+
+    #[test]
+    fn tiers_full_then_half_then_pyrowave() {
+        // Fits: nothing steps down.
+        let c = [tier(100, true, false), tier(50, true, true)];
+        assert_eq!(
+            choose_tiers(&c, 200, true, |_| Some(10)),
+            (vec![], vec![], 150)
+        );
+        // A fresh dialog over budget goes half-res, even with PyroWave.
+        let c = [tier(300_000, true, false)];
+        assert_eq!(
+            choose_tiers(&c, 200_000, true, |_| Some(120_000)),
+            (vec![0], vec![], 120_000)
+        );
+        // Moving content goes PyroWave, and is never made half-res first.
+        let c = [tier(300_000, true, true)];
+        let (h, p, rest) = choose_tiers(&c, 200_000, true, |_| panic!("no half-res for motion"));
+        assert_eq!((h, p, rest), (vec![], vec![0], 0));
+        // Without PyroWave, moving content goes half-res too.
+        assert_eq!(
+            choose_tiers(&c, 200_000, false, |_| Some(120_000)),
+            (vec![0], vec![], 120_000)
+        );
+        // Half-res still far over budget (> HALF_SLACK) → PyroWave after all;
+        // within the slack it stays half-res.
+        let c = [tier(1_000_000, true, false)];
+        assert_eq!(
+            choose_tiers(&c, 200_000, true, |_| Some(400_000)).1,
+            vec![0]
+        );
+        assert_eq!(
+            choose_tiers(&c, 200_000, true, |_| Some(290_000)).0,
+            vec![0]
+        );
+        // Half-res that doesn't save anything isn't used; small clusters stay.
+        let c = [tier(300_000, true, false), tier(5_000, false, false)];
+        assert_eq!(
+            choose_tiers(&c, 200_000, true, |_| Some(400_000)),
+            (vec![], vec![0], 5_000)
+        );
+        // Moving content steps down first: if that's enough, the fresh
+        // clusters stay full-res; if not, the costliest fresh one goes
+        // half-res and the rest stays full-res.
+        let c = [
+            tier(150_000, true, false),
+            tier(250_000, true, true),
+            tier(40_000, true, false),
+        ];
+        let (h, p, _) = choose_tiers(&c, 220_000, true, |k| Some(c[k].cost / 3));
+        assert_eq!((h, p), (vec![], vec![1]));
+        let (h, p, _) = choose_tiers(&c, 120_000, true, |k| Some(c[k].cost / 3));
+        assert_eq!((h, p), (vec![0], vec![1]));
+    }
+
+    /// A UI-like picture: flat panels with fine high-contrast detail.
+    fn dialog_px(x: u32, y: u32) -> u8 {
+        if (x / 7 + y / 11).is_multiple_of(5) && !x.is_multiple_of(3) && y % 4 != 1 {
+            30
+        } else if y % 64 < 2 {
+            180
+        } else {
+            236
+        }
+    }
+
+    #[test]
+    fn big_fresh_change_goes_half_res_then_refines_exactly() {
+        let (w, h) = (640u32, 448u32);
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        enc.set_half(true);
+        let mut img = vec![255u8; (w * h * 4) as usize];
+        let mut fb = vec![0u8; (w * h * 3) as usize];
+        let (u, ..) = enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        apply(&mut fb, w, &u);
+        // A dialog opens in the middle.
+        let d = Rect {
+            x: 64,
+            y: 64,
+            w: 448,
+            h: 320,
+        };
+        for y in d.y..d.y + d.h {
+            for x in d.x..d.x + d.w {
+                let v = dialog_px(x, y);
+                img[((y * w + x) * 4) as usize..][..3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        let (u, _, st) = enc.encode(&frame(&img, w, h, vec![d]), 8_000);
+        assert!(st.half_bytes > 0, "{st:?}");
+        assert_eq!(st.pyro_bytes, 0);
+        let halves: Vec<&HalfHeader> = u
+            .iter()
+            .filter_map(|u| match u {
+                Update::Half { hdr, .. } => Some(hdr),
+                _ => None,
+            })
+            .collect();
+        assert!(!halves.is_empty());
+        for hdr in &halves {
+            assert!(hdr.valid(w, h), "{hdr:?}");
+        }
+        assert_eq!(enc.lossy_tiles(), 7 * 5);
+        apply(&mut fb, w, &u);
+        // Close to the picture already (it's a 2x upscale), exact once refined.
+        let shadow = enc.shadow().to_vec();
+        let err: u64 = fb
+            .iter()
+            .zip(&shadow)
+            .map(|(a, b)| a.abs_diff(*b) as u64)
+            .sum();
+        assert!(err > 0);
+        assert!((err as f64 / fb.len() as f64) < 30.0);
+        let r = enc.idle_refinement(usize::MAX);
+        assert!(r.iter().all(|u| matches!(u, Update::Tile { .. })));
+        apply(&mut fb, w, &r);
+        assert_eq!(enc.lossy_tiles(), 0);
+        assert!(fb == shadow, "refinement leaves the exact picture");
+    }
+
+    /// Striped frames (§8.3): half-res works the same with `pieces` set, and
+    /// a half-res part that missed its deadline (marked lost by the session)
+    /// is re-sent whole, at once, then refined to the exact picture.
+    #[test]
+    fn striped_half_res_part_lost_is_resent_whole() {
+        let (w, h) = (640u32, 448u32);
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        enc.set_half(true);
+        let mut img = vec![255u8; (w * h * 4) as usize];
+        let mut fb = vec![0u8; (w * h * 3) as usize];
+        let (u, ..) = enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        apply(&mut fb, w, &u);
+        for (i, p) in img.chunks_mut(4).enumerate() {
+            let v = dialog_px(i as u32 % w, i as u32 / w);
+            p[..3].copy_from_slice(&[v, v, v]);
+        }
+        enc.pieces = Some(Pieces {
+            max_bytes: 6_000,
+            split: Some(0.5),
+        });
+        let all = Rect { x: 0, y: 0, w, h };
+        let (u, _, st) = enc.encode(&frame(&img, w, h, vec![all]), 12_000);
+        assert!(st.half_bytes > 0 && st.pyro_bytes == 0, "{st:?}");
+        // Say the Wi-Fi part was the first half-res block: it never arrived,
+        // so the device keeps the old picture there.
+        let lost = match u.iter().find(|u| matches!(u, Update::Half { .. })) {
+            Some(Update::Half { hdr, .. }) => hdr.rect(),
+            _ => unreachable!(),
+        };
+        let arrived: Vec<Update> = u
+            .into_iter()
+            .filter(|u| !matches!(u, Update::Half { hdr, .. } if hdr.rect() == lost))
+            .collect();
+        apply(&mut fb, w, &arrived);
+        enc.mark_lost(&lost);
+        assert!(enc.has_lost());
+        // Not trickled out as refinement: one update set covering it all.
+        let refine = enc.idle_refinement(usize::MAX);
+        apply(&mut fb, w, &refine);
+        assert!(refine.iter().all(|u| {
+            let r = match u {
+                Update::Tile { hdr, .. } => Rect {
+                    x: hdr.x as u32,
+                    y: hdr.y as u32,
+                    w: 1,
+                    h: 1,
+                },
+                _ => unreachable!(),
+            };
+            !(r.x >= lost.x && r.x < lost.x + lost.w && r.y >= lost.y && r.y < lost.y + lost.h)
+        }));
+        let (r, st) = enc.resend_lost(12_000);
+        assert!(st.changed_tiles > 0);
+        assert!(
+            r.iter()
+                .any(|u| matches!(u, Update::Half { hdr, .. } if hdr.rect() == lost))
+        );
+        apply(&mut fb, w, &r);
+        apply(&mut fb, w, &enc.idle_refinement(usize::MAX));
+        assert_eq!(enc.lossy_tiles(), 0);
+        assert!(fb == enc.shadow(), "exact after re-send and refinement");
+    }
+
+    #[test]
+    fn half_res_needs_the_device() {
+        let (w, h) = (640u32, 448u32);
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        let mut img = vec![255u8; (w * h * 4) as usize];
+        enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        for (i, p) in img.chunks_mut(4).enumerate() {
+            let v = dialog_px(i as u32 % w, i as u32 / w);
+            p[..3].copy_from_slice(&[v, v, v]);
+        }
+        let (u, _, st) = enc.encode(&frame(&img, w, h, vec![Rect { x: 0, y: 0, w, h }]), 8_000);
+        assert!(st.changed_tiles > 0);
+        assert_eq!(st.half_bytes, 0);
+        assert!(u.iter().all(|u| matches!(u, Update::Tile { .. })));
     }
 
     fn noise(x: u32, y: u32) -> u8 {

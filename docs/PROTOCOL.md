@@ -153,6 +153,7 @@ Every message is an 8-byte header followed by `length` payload bytes.
 | 0x0014 | `FRAME_ACK` | D→H |
 | 0x0015 | `FILL` | H→D |
 | 0x0016 | `COPY` | H→D |
+| 0x0017 | `HALF_TILE` | H→D |
 | 0x0020 | `TOUCH` | D→H |
 | 0x0021 | `PEN` | D→H |
 | 0x0022 | `KEY` | D→H |
@@ -268,6 +269,7 @@ size, 2 = unsupported codec, 3 = other).
 | 2 | `TILE_ZSTD` | `TILE` with encoding 2 (zstd frame) |
 | 3 | `PYROWAVE_420` | `PYROWAVE` with 4:2:0 chroma |
 | 4 | `PYROWAVE_444` | `PYROWAVE` with 4:4:4 chroma |
+| 5 | `TILE_HALF` | `HALF_TILE` (§5.10), with any tile encoding the device supports |
 
 `TILE_RAW` and `TILE_LZ4` are mandatory for devices.
 
@@ -372,16 +374,23 @@ Each frame is a set of rectangle updates applied to it, then the whole
 framebuffer is presented. A frame is:
 
 ```
-FRAME_BEGIN, (TILE | PYROWAVE)*, FRAME_END
+FRAME_BEGIN, (TILE | PYROWAVE | HALF_TILE)*, FRAME_END
 ```
 
 Updates inside a frame never overlap, so they may be decoded in parallel and
 in any order. The device presents at `FRAME_END` (or at the next vsync after
 it). Frames are never interleaved.
 
-Pixels sent as `PYROWAVE` are **lossy**; the host later re-sends the same
-area as lossless `TILE`s once it stops changing ("refinement"). The device
-doesn't need to track this.
+Pixels sent as `PYROWAVE` or `HALF_TILE` are **lossy**; the host later
+re-sends the same area as lossless `TILE`s once it stops changing
+("refinement"). The device doesn't need to track this.
+
+When a frame's changes don't fit the link's per-frame budget as full-res
+lossless tiles, the host (non-normative) steps the costliest regions down a
+tier until it fits: regions that kept changing over the previous frames go
+`PYROWAVE`; regions that just changed (a dialog opening) go `HALF_TILE`, which
+keeps text readable until refinement lands a few frames later; a `HALF_TILE`
+region still far over budget goes `PYROWAVE` too.
 
 ### 5.2 `FRAME_BEGIN` (H→D)
 
@@ -392,7 +401,7 @@ doesn't need to track this.
 | 0 | u32 | `frame_id` — increments by 1 per frame, wraps |
 | 4 | u32 | `config_id` the frame was encoded for (drop frames for an old config) |
 | 8 | u64 | `capture_us` — host clock, when the compositor finished the frame |
-| 16 | u32 | `num_updates` — number of TILE + PYROWAVE messages that follow on this stream |
+| 16 | u32 | `num_updates` — number of TILE + PYROWAVE + HALF_TILE messages that follow on this stream |
 | 20 | u32 | `aux_updates` — number of this frame's updates sent as `STRIPE` on the aux stream (§8.3); 0 = none |
 | 24 | u32 | `aux_wait_us` — how long the device waits for them after this stream's `FRAME_END` |
 | 28 | u16×4 × `aux_updates` | `x, y, w, h` of each striped update |
@@ -528,6 +537,53 @@ one `COPY` and then only the tiles that still differ (the newly exposed strip,
 anything that changed meanwhile). This is lossless and costs 20 bytes
 instead of the area's pixels. Lossy pixels move with it and are refined
 later like any other lossy tile.
+
+### 5.10 `HALF_TILE` (H→D) — half-resolution rectangle
+
+Only if `TILE_HALF` is in `CONFIGURE.codecs`. A block of the stream's
+**half-res grid**, sent losslessly, which the device upscales 2x into a
+rectangle. Half pixel (u, v) of the grid stands for stream pixels
+2u…2u+1 × 2v…2v+1; the grid is ⌈`width`/2⌉ × ⌈`height`/2⌉.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | u16 | `x` — stream rectangle to write |
+| 2 | u16 | `y` |
+| 4 | u16 | `w` |
+| 6 | u16 | `h` |
+| 8 | u8 | `encoding` — as `TILE` (§5.3) |
+| 9 | u8 | `format` — 0 = `RGB888` |
+| 10 | u16 | reserved, 0 |
+| 12 | u16 | `sx` — carried block in the half-res grid |
+| 14 | u16 | `sy` |
+| 16 | u16 | `sw` |
+| 18 | u16 | `sh` |
+| 20 | u32 | `raw_len` — must equal `sw*sh*3` |
+| 24 | … | data: the block's `sw`×`sh` half pixels, rows top to bottom |
+
+The block lies inside the half-res grid and covers every half pixel under the
+rectangle (`sx ≤ ⌊x/2⌋`, `⌊(x+w−1)/2⌋ < sx+sw`, likewise vertically); a
+device ignores a `HALF_TILE` that doesn't. The host includes 3 half pixels of
+context around them where the grid has them, so neighbouring blocks join
+without seams.
+
+The device writes each stream pixel (X, Y) of the rectangle as follows
+(integer arithmetic, so every implementation gets the same bytes; the host's
+`host/src/half.rs` is the reference and has a test vector):
+
+- weights `Wt = [8, −34, 228, 69, −17, 2]` (Lanczos-3 at ¼-pixel offsets, sum 256);
+- column taps k = 0…5: with i = ⌊X/2⌋, u_k = i + k − 2 if X is odd, i + 2 − k
+  if X is even, clamped to `sx … sx+sw−1`; row taps v_k likewise from Y,
+  clamped to `sy … sy+sh−1`;
+- per channel, S = Σ_j Wt[j] · Σ_k Wt[k] · B(u_k, v_j) with B the block's
+  value (no rounding between the two sums), and the pixel is
+  `clamp((S + 32768) >> 16, 0, 255)` (arithmetic shift).
+
+The host makes the block with a 2×2 box filter (non-normative; it keeps flat
+UI exactly flat, so LZ4 packs it well) and marks the rectangle lossy, so
+refinement re-sends it as full-res `TILE`s. Re-sending the residual against
+the upscale instead was measured: with LZ4 (and zstd) it came out 2–3 times
+bigger than the full-res tile, since LZ4 only packs exact repeats.
 
 ## 6. Clock sync and stats
 
@@ -838,8 +894,8 @@ again on the new USB stream.
 ### 8.3 `STRIPE` (H→D, aux) — part of a frame over Wi-Fi
 
 Optional, host setting (off by default). Payload: `u32 frame_id`,
-`u32 config_id`, then one whole `TILE` or `PYROWAVE` message (8-byte header
-and payload) belonging to that frame. `COPY` is never striped.
+`u32 config_id`, then one whole `TILE`, `PYROWAVE` or `HALF_TILE` message
+(8-byte header and payload) belonging to that frame. `COPY` is never striped.
 
 The host splits a frame's updates between the primary and the aux stream so
 the frame is complete as early as possible: each update, largest first, goes
@@ -878,8 +934,8 @@ touched its cells, dropped otherwise. A device that does this sets bit 0 of
 the frame's `FRAME_ACK` flags, and reports each late `STRIPE` of that frame
 with `STRIPE_LATE` (D→H, on the primary, after that `FRAME_ACK`): `u32
 frame_id`, `u8 applied` (1 = shown, 0 = dropped), `u8[3]` reserved. A late
-`PYROWAVE` part is reported as dropped, so the host re-sends a missed
-frame's `PYROWAVE` areas at once. For its lossless areas, the host waits for
+`PYROWAVE` or `HALF_TILE` part (lossy) is reported as dropped, so the host
+re-sends a missed frame's lossy areas at once. For its lossless areas, the host waits for
 the reports before re-sending: once all `aux_missing` parts
 are reported applied, nothing is re-sent; on the first dropped one, or if
 they haven't all come within 100 ms of the `FRAME_ACK`, it re-sends the
@@ -905,7 +961,8 @@ the stall ends.
 | Galaxy Tab S11 Ultra | 2960×1848 @ 120 | 15.8 Gbit/s | USB 3.2 Gen 1, ~3 Gbit/s usable |
 
 Raw never fits, which is why the host sends damage only, lossless where it
-fits and PyroWave where it doesn't. At ~35 MB/s and 90 Hz the per-frame
+fits, half-res lossless for fresh changes that don't (§5.10) and PyroWave for
+ongoing motion. At ~35 MB/s and 90 Hz the per-frame
 budget is ~390 KB (~1 bit per pixel for a full MovinkPad frame).
 
 Keyboard and mouse cost next to nothing: a `KEY` is 21 bytes with its

@@ -45,6 +45,10 @@ public:
         struct Upload {
             VkDeviceSize offset;
             uint32_t x, y, w, h;
+            // HALF_TILE (§5.10): staging holds a half-res block (sx, sy, sw,
+            // sh in the half-res grid) that is upscaled into x, y, w, h.
+            bool half = false;
+            uint32_t sx = 0, sy = 0, sw = 0, sh = 0;
         };
         std::vector<Upload> uploads;
         // Canvas areas this frame changes; only these are copied to the screen.
@@ -63,6 +67,11 @@ public:
         // (x,y), rows w*3 bytes. The GPU expands it into the canvas at submit.
         // Returns nullptr if allocation fails.
         uint8_t *alloc_rgb(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+        // Like alloc_rgb, for a HALF_TILE: returns sw*sh*3 bytes of staging for
+        // the half-res block; the GPU upscales it 2x (§5.10) into the canvas
+        // rect x, y, w, h at submit. The caller has validated the geometry.
+        uint8_t *alloc_half(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t sx, uint32_t sy, uint32_t sw,
+                            uint32_t sh);
         // Records a canvas area written by GPU work recorded into cmd.
         void add_damage(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
             damage.push_back({{int32_t(x), int32_t(y)}, {w, h}});
@@ -146,6 +155,7 @@ private:
     VkDescriptorSetLayout unpack_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout unpack_layout_ = VK_NULL_HANDLE;
     VkPipeline unpack_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline half_pipeline_ = VK_NULL_HANDLE;  // HALF_TILE upscale, same layout
     VkDescriptorPool unpack_pool_ = VK_NULL_HANDLE;
     // Damage history for presenting only what changed since a swapchain image
     // last showed the canvas. Guarded by present_mu_ (lock order: slot_mu_,

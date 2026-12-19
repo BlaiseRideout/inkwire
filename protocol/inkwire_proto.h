@@ -42,6 +42,7 @@ enum inkw_msg_type {
     INKW_FRAME_ACK = 0x0014,
     INKW_FILL = 0x0015,
     INKW_COPY = 0x0016,
+    INKW_HALF_TILE = 0x0017,
     INKW_TOUCH = 0x0020,
     INKW_PEN = 0x0021,
     INKW_KEY = 0x0022,
@@ -61,6 +62,7 @@ enum inkw_codec_bits {
     INKW_CODEC_TILE_ZSTD = 1u << 2,
     INKW_CODEC_PYROWAVE_420 = 1u << 3,
     INKW_CODEC_PYROWAVE_444 = 1u << 4,
+    INKW_CODEC_TILE_HALF = 1u << 5, /* HALF_TILE (PROTOCOL.md 5.10) */
 };
 
 enum inkw_input_caps {
@@ -259,6 +261,22 @@ struct inkw_pyrowave {
      * one bit per CONFIGURE tile the rect overlaps, row-major, LSB first,
      * ceil(n/8) bytes. Write only tiles whose bit is set. */
 };
+
+/* HALF_TILE (PROTOCOL.md 5.10): followed by sw*sh RGB888 half-res pixels
+ * (compressed per encoding), the block (sx, sy, sw, sh) of the stream's
+ * half-res grid; the device upscales it 2x with the fixed integer Lanczos-3
+ * filter into the stream rect (x, y, w, h). Lossy until refined. */
+struct inkw_half_tile {
+    uint16_t x, y, w, h;
+    uint8_t encoding;
+    uint8_t format;
+    uint16_t reserved;
+    uint16_t sx, sy, sw, sh;
+    uint32_t raw_len; /* sw * sh * 3 */
+};
+/* Filter taps for an odd stream pixel (half-res position i + 0.25): half
+ * pixels i-2 .. i+3; even pixels mirror (i+2 .. i-3). Sum 256. */
+#define INKW_HALF_WEIGHTS {8, -34, 228, 69, -17, 2}
 
 /* COPY: move the device's own pixels (memmove semantics), applied in order
  * inside a frame. Used for lossless panning/scrolling. */

@@ -1,0 +1,83 @@
+#version 450
+// HALF_TILE (PROTOCOL.md §5.10): upscales a half-resolution RGB888 block from
+// the staging buffer 2x into the RGBA8 canvas with the protocol's integer
+// Lanczos-3 filter. Integer arithmetic only, so the result is bit-exact with
+// the host's reference (host/src/half.rs) and the C++ one in the tests.
+//
+// One invocation per half pixel: it writes the 2x2 stream pixels it covers
+// (those inside the destination rect). A workgroup covers 8x8 half pixels and
+// first loads them plus a 3-pixel apron into shared memory.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly buffer Staging { uint words[]; };
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D canvas;
+
+layout(push_constant) uniform Push {
+    uint offset;      // byte offset of the block's first pixel (multiple of 4)
+    uint x, y, w, h;  // stream rect to write
+    uint sx, sy;      // carried block origin, half-res grid
+    uint sw, sh;      // carried block size; rows are sw*3 bytes, unpadded
+} pc;
+
+const int W[6] = int[6](8, -34, 228, 69, -17, 2);
+const int APRON = 3;
+const int SPAN = 8 + 2 * APRON;  // 14
+
+shared uint tile[SPAN * SPAN];  // packed RGB
+
+uint load_half(int u, int v) {
+    u = clamp(u, int(pc.sx), int(pc.sx + pc.sw) - 1) - int(pc.sx);
+    v = clamp(v, int(pc.sy), int(pc.sy + pc.sh) - 1) - int(pc.sy);
+    uint byte_off = pc.offset + (uint(v) * pc.sw + uint(u)) * 3u;
+    uint wi = byte_off >> 2;
+    uint sh = (byte_off & 3u) * 8u;
+    uint p = words[wi] >> sh;
+    if (sh >= 16u) p |= words[wi + 1u] << (32u - sh);
+    return p & 0xffffffu;
+}
+
+ivec3 rgb(uint p) { return ivec3(int(p & 0xffu), int((p >> 8) & 0xffu), int((p >> 16) & 0xffu)); }
+
+void main() {
+    // Half pixel this invocation covers, and the workgroup's first one.
+    ivec2 base = ivec2(int(pc.x >> 1), int(pc.y >> 1)) + ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    for (int i = int(gl_LocalInvocationIndex); i < SPAN * SPAN; i += 64) {
+        int tx = i % SPAN, ty = i / SPAN;
+        tile[i] = load_half(base.x - APRON + tx, base.y - APRON + ty);
+    }
+    barrier();
+
+    ivec2 hp = base + l;  // this half pixel
+    // Horizontal pass over the 7x7 neighbourhood rows (no rounding between
+    // passes: the sum is exact, so pass order doesn't matter).
+    // Column taps: even stream x (2i) uses i+2-k, odd (2i+1) uses i-2+k.
+    ivec3 he[7], ho[7];
+    for (int r = 0; r < 7; r++) {
+        int row = (l.y + r) * SPAN;  // neighbourhood row r = half row hp.y - 3 + r
+        ivec3 e = ivec3(0), o = ivec3(0);
+        for (int k = 0; k < 6; k++) {
+            // tile column of half index hp.x + d is l.x + APRON + d
+            e += W[k] * rgb(tile[row + l.x + APRON + 2 - k]);
+            o += W[k] * rgb(tile[row + l.x + APRON - 2 + k]);
+        }
+        he[r] = e;
+        ho[r] = o;
+    }
+    for (int dy = 0; dy < 2; dy++) {
+        int py = 2 * hp.y + dy;
+        if (py < int(pc.y) || py >= int(pc.y + pc.h)) continue;
+        for (int dx = 0; dx < 2; dx++) {
+            int px = 2 * hp.x + dx;
+            if (px < int(pc.x) || px >= int(pc.x + pc.w)) continue;
+            ivec3 acc = ivec3(0);
+            for (int k = 0; k < 6; k++) {
+                // neighbourhood row of half row hp.y + d is APRON + d
+                int r = dy == 0 ? APRON + 2 - k : APRON - 2 + k;
+                acc += W[k] * (dx == 0 ? he[r] : ho[r]);
+            }
+            ivec3 c = clamp((acc + 32768) >> 16, ivec3(0), ivec3(255));
+            imageStore(canvas, ivec2(px, py), vec4(vec3(c) / 255.0, 1.0));
+        }
+    }
+}
