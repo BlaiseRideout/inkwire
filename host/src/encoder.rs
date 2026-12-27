@@ -223,6 +223,16 @@ const PAN_SKIP_MAX: u32 = 16;
 /// calling thread: waking the pool would cost more than it saves, and while
 /// painting it would put threads on every core next to the app's brush thread.
 const SERIAL_TILES: usize = 16;
+/// Clusters of at least this many tiles are sampled before they're
+/// compressed losslessly (see [`Encoder::hopeless`]). Brush strokes are smaller.
+const SAMPLE_MIN_TILES: usize = 64;
+/// One run in this many is sampled, but at least `SAMPLE_MIN_RUNS` of them.
+const SAMPLE_STRIDE: usize = 8;
+const SAMPLE_MIN_RUNS: usize = 8;
+/// A cluster estimated at more than this many times the frame budget goes
+/// straight to PyroWave. The margin covers the sample's error: below it, the
+/// cluster is compressed in full and its exact size decides.
+const SAMPLE_MARGIN: f64 = 1.5;
 
 impl Encoder {
     pub fn new(
@@ -487,14 +497,30 @@ impl Encoder {
         // One pass over all clusters' runs (one pool dispatch, not one per
         // cluster); a run never crosses from one cluster into another.
         let runs = self.runs_by(|i| changed[i].then_some(label[i]));
-        let plain: Vec<(u32, u32, u32)> = runs.iter().map(|r| (r.0, r.1, r.2)).collect();
+        // Clusters that can't fit losslessly aren't compressed at all: while
+        // the whole screen moves that was most of the encoder's CPU time,
+        // spent on data PyroWave then replaced.
+        let estimate = match self.pyro {
+            Some(_) => self.hopeless(&runs, boxes.len(), budget),
+            None => vec![None; boxes.len()],
+        };
+        let plain: Vec<(u32, u32, u32)> = runs
+            .iter()
+            .filter(|r| estimate[r.3 as usize].is_none())
+            .map(|r| (r.0, r.1, r.2))
+            .collect();
+        let kept = runs.iter().filter(|r| estimate[r.3 as usize].is_none());
         let mut per: Vec<Vec<Update>> = (0..boxes.len()).map(|_| vec![]).collect();
-        for (u, run) in self.compress_runs(&plain).into_iter().zip(&runs) {
+        for (u, run) in self.compress_runs(&plain).into_iter().zip(kept) {
             per[run.3 as usize].push(u);
         }
         stats.lossless_us = crate::proto::now_us() - tl;
         let size = |u: &[Update]| u.iter().map(|u| u.wire_len()).sum::<usize>();
-        let mut cost: Vec<usize> = per.iter().map(|u| size(u)).collect();
+        let mut cost: Vec<usize> = per
+            .iter()
+            .zip(&estimate)
+            .map(|(u, e)| e.unwrap_or_else(|| size(u)))
+            .collect();
         let lossless: usize = cost.iter().sum();
 
         // 4. Over budget → the clusters that cost most go as PyroWave, one
@@ -558,15 +584,24 @@ impl Encoder {
                         Err(e) => {
                             log::warn!("PyroWave encode failed; lossless only from now on: {e:#}");
                             self.pyro = None;
-                            pyro_k.retain(|x| *x != k);
                             if done.contains(&k) {
                                 // A band of it was already encoded: send the
                                 // whole region losslessly instead.
-                                per[k] = self.compress_runs(
-                                    &self.runs(|i| changed[i] && label[i] == k as u16),
-                                );
-                                cost[k] = size(&per[k]);
+                                done.retain(|x| *x != k);
+                                per[k].clear();
                                 stats.pyro_bytes = 0;
+                            }
+                            // Everything PyroWave didn't finish goes
+                            // losslessly; sampled clusters (and the one
+                            // above) have yet to be compressed.
+                            pyro_k.retain(|x| done.contains(x));
+                            for j in (0..per.len()).filter(|j| !done.contains(j)) {
+                                if per[j].is_empty() {
+                                    per[j] = self.compress_runs(
+                                        &self.runs(|i| changed[i] && label[i] == j as u16),
+                                    );
+                                    cost[j] = size(&per[j]);
+                                }
                             }
                             break;
                         }
@@ -741,6 +776,54 @@ impl Encoder {
             self.pan_skip = (1 << (self.pan_misses - 1).min(4)).min(PAN_SKIP_MAX);
             self.pan_miss_tiles = n;
         }
+    }
+
+    /// Per cluster: its estimated lossless size, if that is so far over
+    /// `budget` that it has to go as PyroWave whatever else is in the frame.
+    /// `None`: compress it and see. A cluster bigger than the whole budget is
+    /// always picked for PyroWave (step 4 takes the costliest first until the
+    /// rest fits), so skipping it doesn't change what is sent.
+    fn hopeless(
+        &self,
+        runs: &[(u32, u32, u32, u16)],
+        clusters: usize,
+        budget: usize,
+    ) -> Vec<Option<usize>> {
+        let mut out = vec![None; clusters];
+        let min = SAMPLE_MIN_TILES
+            .max((PYRO_MIN_AREA_FRACTION * (self.cols * self.rows) as f64).ceil() as usize);
+        for (k, est) in out.iter_mut().enumerate() {
+            let of_k: Vec<(u32, u32, u32)> = runs
+                .iter()
+                .filter(|r| r.3 as usize == k)
+                .map(|r| (r.0, r.1, r.2))
+                .collect();
+            let tiles = |rs: &[(u32, u32, u32)]| rs.iter().map(|r| r.2 as usize).sum::<usize>();
+            let n = tiles(&of_k);
+            if n < min {
+                continue;
+            }
+            let stride = (of_k.len() / SAMPLE_MIN_RUNS).clamp(1, SAMPLE_STRIDE);
+            if stride == 1 {
+                continue; // the sample would be the whole cluster
+            }
+            let sample: Vec<_> = of_k
+                .iter()
+                .skip(stride / 2)
+                .step_by(stride)
+                .copied()
+                .collect();
+            let bytes: usize = self
+                .compress_runs(&sample)
+                .iter()
+                .map(|u| u.wire_len())
+                .sum();
+            let size = (bytes as u64 * n as u64 / tiles(&sample).max(1) as u64) as usize;
+            if size as f64 > budget as f64 * SAMPLE_MARGIN {
+                *est = Some(size);
+            }
+        }
+        out
     }
 
     fn compress_runs(&self, runs: &[(u32, u32, u32)]) -> Vec<Update> {
@@ -1376,6 +1459,45 @@ fn snap(a: u32, b: u32, max: u32) -> (u32, u32) {
 
 #[inline]
 fn to_rgb(src: &[u8], dst: &mut [u8], fmt: PixelFormat) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: the CPU has SSSE3.
+        let n = unsafe { to_rgb_ssse3(src, dst, fmt) };
+        return to_rgb_scalar(&src[n * 4..], &mut dst[n * 3..], fmt);
+    }
+    to_rgb_scalar(src, dst, fmt)
+}
+
+/// Four pixels at a time; returns how many were converted (the rest, up to
+/// three, are the caller's). The compiler doesn't vectorize the scalar loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+fn to_rgb_ssse3(src: &[u8], dst: &mut [u8], fmt: PixelFormat) -> usize {
+    use std::arch::x86_64::*;
+    let order = match fmt {
+        PixelFormat::Bgrx => _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1),
+        PixelFormat::Rgbx => _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1),
+    };
+    let mut n = 0;
+    for (s, d) in src
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<12>().0)
+    {
+        // SAFETY: unaligned accesses of 16 bytes of `s`, and 8 + 4 of `d`.
+        unsafe {
+            let v = _mm_shuffle_epi8(_mm_loadu_si128(s.as_ptr().cast()), order);
+            _mm_storel_epi64(d.as_mut_ptr().cast(), v);
+            let hi = _mm_cvtsi128_si32(_mm_srli_si128::<8>(v));
+            d.as_mut_ptr().add(8).cast::<i32>().write_unaligned(hi);
+        }
+        n += 4;
+    }
+    n
+}
+
+fn to_rgb_scalar(src: &[u8], dst: &mut [u8], fmt: PixelFormat) {
     match fmt {
         PixelFormat::Bgrx => {
             for (s, d) in src
@@ -1548,6 +1670,76 @@ mod tests {
         (x.wrapping_mul(2654435761)
             .wrapping_add(y.wrapping_mul(40503))
             >> 13) as u8
+    }
+
+    #[test]
+    fn vector_conversion_matches_scalar() {
+        let src: Vec<u8> = (0..4 * 70).map(|i| noise(i, 3)).collect();
+        for fmt in [PixelFormat::Bgrx, PixelFormat::Rgbx] {
+            for n in 0..=70 {
+                let (mut a, mut b) = (vec![0; n * 3], vec![0; n * 3]);
+                to_rgb(&src[..n * 4], &mut a, fmt);
+                to_rgb_scalar(&src[..n * 4], &mut b, fmt);
+                assert_eq!(a, b, "{n} pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_only_rules_out_clusters_that_cannot_fit() {
+        let (w, h) = (2200u32, 1440u32);
+        // Noise on the left half, flat colour on the right.
+        let mut img = vec![200u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w / 2 {
+                let o = ((y * w + x) * 4) as usize;
+                img[o..o + 3].copy_from_slice(&[noise(x, y), noise(y, x), noise(x ^ y, x)]);
+            }
+        }
+        let mut enc = Encoder::new(w, h, 64, None, true);
+        enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+        let exact = |rs: &[(u32, u32, u32, u16)]| -> usize {
+            let rs: Vec<_> = rs.iter().map(|r| (r.0, r.1, r.2)).collect();
+            enc.compress_runs(&rs).iter().map(|u| u.wire_len()).sum()
+        };
+        let cols = enc.cols as usize;
+        let all = enc.runs_by(|_| Some(0));
+        let size = exact(&all);
+        // Far over budget: ruled out, and the estimate is close.
+        let est = enc.hopeless(&all, 1, size / 4)[0].expect("over budget");
+        assert!(
+            (est as f64 / size as f64 - 1.0).abs() < 0.25,
+            "{est} vs {size}"
+        );
+        // Fits, or nearly: compressed in full, so the exact size decides.
+        assert_eq!(enc.hopeless(&all, 1, size), vec![None]);
+        assert_eq!(enc.hopeless(&all, 1, size * 9 / 10), vec![None]);
+        // Per cluster: only the noise is ruled out.
+        let two = enc.runs_by(|i| Some((i % cols >= 18) as u16));
+        let out = enc.hopeless(&two, 2, 400_000);
+        assert!(out[0].is_some() && out[1].is_none(), "{out:?}");
+        // A brush-sized change is never sampled.
+        let small = enc.runs_by(|i| (i % cols < 7 && i / cols < 7).then_some(0));
+        assert_eq!(enc.hopeless(&small, 1, 1000), vec![None]);
+    }
+
+    /// PyroWave failing on a sampled (uncompressed) cluster must still send it.
+    /// `INKWIRE_PYROWAVE_TEST_LIB=... cargo test --release -- --ignored pyrowave_failure`
+    #[test]
+    #[ignore = "needs a Vulkan GPU and PyroWave"]
+    fn pyrowave_failure_after_sampling_falls_back_to_lossless() {
+        let lib = std::env::var("INKWIRE_PYROWAVE_TEST_LIB").ok();
+        let cache = EncoderCache::new(pyrowave::Device::open(lib.as_deref()).unwrap());
+        let (w, h) = (2200u32, 1440u32);
+        let img: Vec<u8> = (0..w * h * 4).map(|i| noise(i, i / 7)).collect();
+        let mut enc = Encoder::new(w, h, 64, Some(cache), true);
+        enc.set_pyro_chroma(99); // no such chroma: creating the encoder fails
+        let (u, _, st) = enc.encode(&frame(&img, w, h, vec![]), 400_000);
+        assert!(!enc.has_pyro() && st.pyro_bytes == 0);
+        assert!(st.lossless_bytes > 400_000);
+        let mut fb = vec![0u8; (w * h * 3) as usize];
+        apply(&mut fb, w, &u);
+        assert!(enc.shadow() == &fb[..] && enc.lossy_tiles() == 0);
     }
 
     #[test]
