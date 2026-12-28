@@ -1685,20 +1685,28 @@ mod tests {
                 img[o..o + 3].copy_from_slice(&[noise(x, y), noise(y, x), noise(x ^ y, x)]);
             }
         }
-        let mut enc = Encoder::new(w, h, 64, None, true);
-        enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
-        let runs = enc.runs_by(|_| Some(0));
-        let go = |budget: usize, can_stop: bool| {
-            let spent = [AtomicUsize::new(0)];
-            let u = enc.compress_until(&runs, &spent, &[can_stop], budget);
-            (u.iter().all(|u| u.is_some()), spent[0].load(Relaxed))
+        let check = |threads: usize| {
+            let mut enc = Encoder::new(w, h, 64, None, true);
+            enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+            let runs = enc.runs_by(|_| Some(0));
+            let go = |budget: usize, can_stop: bool| {
+                let spent = [AtomicUsize::new(0)];
+                let u = enc.compress_until(&runs, &spent, &[can_stop], budget);
+                (u.iter().all(|u| u.is_some()), spent[0].load(Relaxed))
+            };
+            let (_, size) = go(0, false);
+            assert_eq!(go(size, true), (true, size)); // just fits: complete
+            assert!(go(size - 1, true).1 > size - 1);
+            let (complete, spent) = go(size / 100, true);
+            assert!(spent > size / 100);
+            // With more threads every run may have started before the first
+            // adds its bytes: no time saved, but still over budget.
+            assert!(threads > 1 || !complete);
         };
-        let (_, size) = go(0, false);
-        assert_eq!(go(size, true), (true, size)); // just fits: complete
-        assert!(go(size - 1, true).1 > size - 1);
-        let (complete, spent) = go(size / 100, true);
-        assert!(!complete || rayon::current_num_threads() >= runs.len());
-        assert!(spent > size / 100);
+        for threads in [1, 2, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| check(threads));
+        }
     }
 
     /// PyroWave failing on a cluster that wasn't fully compressed must still send it.
