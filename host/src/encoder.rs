@@ -12,6 +12,7 @@ use crate::proto::{ENC_LZ4, FMT_RGB888, TileHeader};
 use crate::pyrowave::{self, EncoderCache, Planes};
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 thread_local! {
     /// Gathered tile rows, compressor output and LZ4 hash table.
@@ -223,16 +224,6 @@ const PAN_SKIP_MAX: u32 = 16;
 /// calling thread: waking the pool would cost more than it saves, and while
 /// painting it would put threads on every core next to the app's brush thread.
 const SERIAL_TILES: usize = 16;
-/// Clusters of at least this many tiles are sampled before they're
-/// compressed losslessly (see [`Encoder::hopeless`]). Brush strokes are smaller.
-const SAMPLE_MIN_TILES: usize = 64;
-/// One run in this many is sampled, but at least `SAMPLE_MIN_RUNS` of them.
-const SAMPLE_STRIDE: usize = 8;
-const SAMPLE_MIN_RUNS: usize = 8;
-/// A cluster estimated at more than this many times the frame budget goes
-/// straight to PyroWave. The margin covers the sample's error: below it, the
-/// cluster is compressed in full and its exact size decides.
-const SAMPLE_MARGIN: f64 = 1.5;
 
 impl Encoder {
     pub fn new(
@@ -497,28 +488,39 @@ impl Encoder {
         // One pass over all clusters' runs (one pool dispatch, not one per
         // cluster); a run never crosses from one cluster into another.
         let runs = self.runs_by(|i| changed[i].then_some(label[i]));
-        // Clusters that can't fit losslessly aren't compressed at all: while
-        // the whole screen moves that was most of the encoder's CPU time,
-        // spent on data PyroWave then replaced.
-        let estimate = match self.pyro {
-            Some(_) => self.hopeless(&runs, boxes.len(), budget),
-            None => vec![None; boxes.len()],
-        };
-        let plain: Vec<(u32, u32, u32)> = runs
+        // Stop compressing a cluster as soon as its exact bytes pass the
+        // budget: step 4 always picks it for PyroWave (costliest first until
+        // the rest fits), so finishing it would be wasted.
+        let min = (PYRO_MIN_AREA_FRACTION * (self.cols * self.rows) as f64).ceil() as usize;
+        let mut tiles = vec![0usize; boxes.len()];
+        for r in &runs {
+            tiles[r.3 as usize] += r.2 as usize;
+        }
+        let spent: Vec<AtomicUsize> = (0..boxes.len()).map(|_| Default::default()).collect();
+        let can_stop: Vec<bool> = tiles
             .iter()
-            .filter(|r| estimate[r.3 as usize].is_none())
-            .map(|r| (r.0, r.1, r.2))
+            .map(|n| self.pyro.is_some() && *n >= min)
             .collect();
-        let kept = runs.iter().filter(|r| estimate[r.3 as usize].is_none());
+        let made = self.compress_until(&runs, &spent, &can_stop, budget);
+        let stopped: Vec<Option<usize>> = spent
+            .iter()
+            .zip(&can_stop)
+            .map(|(s, c)| {
+                let s = s.load(Relaxed);
+                (*c && s > budget).then_some(s)
+            })
+            .collect();
         let mut per: Vec<Vec<Update>> = (0..boxes.len()).map(|_| vec![]).collect();
-        for (u, run) in self.compress_runs(&plain).into_iter().zip(kept) {
-            per[run.3 as usize].push(u);
+        for (u, run) in made.into_iter().zip(&runs) {
+            if stopped[run.3 as usize].is_none() {
+                per[run.3 as usize].push(u.expect("not stopped"));
+            }
         }
         stats.lossless_us = crate::proto::now_us() - tl;
         let size = |u: &[Update]| u.iter().map(|u| u.wire_len()).sum::<usize>();
         let mut cost: Vec<usize> = per
             .iter()
-            .zip(&estimate)
+            .zip(&stopped)
             .map(|(u, e)| e.unwrap_or_else(|| size(u)))
             .collect();
         let lossless: usize = cost.iter().sum();
@@ -592,8 +594,8 @@ impl Encoder {
                                 stats.pyro_bytes = 0;
                             }
                             // Everything PyroWave didn't finish goes
-                            // losslessly; sampled clusters (and the one
-                            // above) have yet to be compressed.
+                            // losslessly; clusters given up on (and the
+                            // one above) have yet to be compressed.
                             pyro_k.retain(|x| done.contains(x));
                             for j in (0..per.len()).filter(|j| !done.contains(j)) {
                                 if per[j].is_empty() {
@@ -778,90 +780,76 @@ impl Encoder {
         }
     }
 
-    /// Per cluster: its estimated lossless size, if that is so far over
-    /// `budget` that it has to go as PyroWave whatever else is in the frame.
-    /// `None`: compress it and see. A cluster bigger than the whole budget is
-    /// always picked for PyroWave (step 4 takes the costliest first until the
-    /// rest fits), so skipping it doesn't change what is sent.
-    fn hopeless(
+    /// One tile run (row, first col, len) as a lossless TILE.
+    fn compress_run(
+        shadow: &[u8],
+        (w, h, t): (u32, u32, u32),
+        (r, c, n): (u32, u32, u32),
+    ) -> Update {
+        let x = c * t;
+        let y = r * t;
+        let rw = (n * t).min(w - x);
+        let rh = t.min(h - y);
+        let raw_len = (rw * rh * 3) as usize;
+        // Per-thread scratch: the gathered rows, the compressor's
+        // output and its hash table are reused rather than allocated
+        // (and zeroed) for every run.
+        let data = LZ4_SCRATCH.with_borrow_mut(|(raw, out, table)| {
+            raw.clear();
+            for yy in y..y + rh {
+                let o = ((yy * w + x) * 3) as usize;
+                raw.extend_from_slice(&shadow[o..o + (rw * 3) as usize]);
+            }
+            out.resize(lz4_flex::block::get_maximum_output_size(raw_len), 0);
+            let n = lz4_flex::block::compress_into_with_table(raw, out, table)
+                .expect("output sized for the worst case");
+            out[..n].to_vec()
+        });
+        Update::Tile {
+            hdr: TileHeader {
+                x: x as u16,
+                y: y as u16,
+                w: rw as u16,
+                h: rh as u16,
+                encoding: ENC_LZ4,
+                format: FMT_RGB888,
+                raw_len: raw_len as u32,
+            },
+            data,
+        }
+    }
+
+    /// [`Self::compress_runs`] for runs with a cluster each, adding each
+    /// cluster's bytes to `spent`. A cluster with `can_stop` is given up
+    /// (its remaining runs are `None`) once it has spent more than `budget`.
+    /// One that fits is always complete, whatever order the runs finish in.
+    fn compress_until(
         &self,
         runs: &[(u32, u32, u32, u16)],
-        clusters: usize,
+        spent: &[AtomicUsize],
+        can_stop: &[bool],
         budget: usize,
-    ) -> Vec<Option<usize>> {
-        let mut out = vec![None; clusters];
-        let min = SAMPLE_MIN_TILES
-            .max((PYRO_MIN_AREA_FRACTION * (self.cols * self.rows) as f64).ceil() as usize);
-        for (k, est) in out.iter_mut().enumerate() {
-            let of_k: Vec<(u32, u32, u32)> = runs
-                .iter()
-                .filter(|r| r.3 as usize == k)
-                .map(|r| (r.0, r.1, r.2))
-                .collect();
-            let tiles = |rs: &[(u32, u32, u32)]| rs.iter().map(|r| r.2 as usize).sum::<usize>();
-            let n = tiles(&of_k);
-            if n < min {
-                continue;
+    ) -> Vec<Option<Update>> {
+        let (shadow, dims) = (&self.shadow, (self.width, self.height, self.tile));
+        let one = |r: &(u32, u32, u32, u16)| {
+            let k = r.3 as usize;
+            if can_stop[k] && spent[k].load(Relaxed) > budget {
+                return None;
             }
-            let stride = (of_k.len() / SAMPLE_MIN_RUNS).clamp(1, SAMPLE_STRIDE);
-            if stride == 1 {
-                continue; // the sample would be the whole cluster
-            }
-            let sample: Vec<_> = of_k
-                .iter()
-                .skip(stride / 2)
-                .step_by(stride)
-                .copied()
-                .collect();
-            let bytes: usize = self
-                .compress_runs(&sample)
-                .iter()
-                .map(|u| u.wire_len())
-                .sum();
-            let size = (bytes as u64 * n as u64 / tiles(&sample).max(1) as u64) as usize;
-            if size as f64 > budget as f64 * SAMPLE_MARGIN {
-                *est = Some(size);
-            }
+            let u = Self::compress_run(shadow, dims, (r.0, r.1, r.2));
+            spent[k].fetch_add(u.wire_len(), Relaxed);
+            Some(u)
+        };
+        if runs.iter().map(|r| r.2 as usize).sum::<usize>() < SERIAL_TILES {
+            runs.iter().map(one).collect()
+        } else {
+            runs.par_iter().with_max_len(1).map(one).collect()
         }
-        out
     }
 
     fn compress_runs(&self, runs: &[(u32, u32, u32)]) -> Vec<Update> {
-        let (w, h, t) = (self.width, self.height, self.tile);
-        let shadow = &self.shadow;
-        let one = |&(r, c, n): &(u32, u32, u32)| {
-            let x = c * t;
-            let y = r * t;
-            let rw = (n * t).min(w - x);
-            let rh = t.min(h - y);
-            let raw_len = (rw * rh * 3) as usize;
-            // Per-thread scratch: the gathered rows, the compressor's
-            // output and its hash table are reused rather than allocated
-            // (and zeroed) for every run.
-            let data = LZ4_SCRATCH.with_borrow_mut(|(raw, out, table)| {
-                raw.clear();
-                for yy in y..y + rh {
-                    let o = ((yy * w + x) * 3) as usize;
-                    raw.extend_from_slice(&shadow[o..o + (rw * 3) as usize]);
-                }
-                out.resize(lz4_flex::block::get_maximum_output_size(raw_len), 0);
-                let n = lz4_flex::block::compress_into_with_table(raw, out, table)
-                    .expect("output sized for the worst case");
-                out[..n].to_vec()
-            });
-            Update::Tile {
-                hdr: TileHeader {
-                    x: x as u16,
-                    y: y as u16,
-                    w: rw as u16,
-                    h: rh as u16,
-                    encoding: ENC_LZ4,
-                    format: FMT_RGB888,
-                    raw_len: raw_len as u32,
-                },
-                data,
-            }
-        };
+        let (shadow, dims) = (&self.shadow, (self.width, self.height, self.tile));
+        let one = |r: &(u32, u32, u32)| Self::compress_run(shadow, dims, *r);
         let tiles: usize = runs.iter().map(|r| r.2 as usize).sum();
         if tiles < SERIAL_TILES {
             runs.iter().map(one).collect()
@@ -1686,9 +1674,10 @@ mod tests {
     }
 
     #[test]
-    fn sampling_only_rules_out_clusters_that_cannot_fit() {
-        let (w, h) = (2200u32, 1440u32);
-        // Noise on the left half, flat colour on the right.
+    fn only_clusters_over_budget_are_given_up() {
+        // Noise in the left half, flat colour in the right: sampling every
+        // Nth run could see only one of them and misjudge the whole.
+        let (w, h) = (1024u32, 640u32);
         let mut img = vec![200u8; (w * h * 4) as usize];
         for y in 0..h {
             for x in 0..w / 2 {
@@ -1696,38 +1685,35 @@ mod tests {
                 img[o..o + 3].copy_from_slice(&[noise(x, y), noise(y, x), noise(x ^ y, x)]);
             }
         }
-        let mut enc = Encoder::new(w, h, 64, None, true);
-        enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
-        let exact = |rs: &[(u32, u32, u32, u16)]| -> usize {
-            let rs: Vec<_> = rs.iter().map(|r| (r.0, r.1, r.2)).collect();
-            enc.compress_runs(&rs).iter().map(|u| u.wire_len()).sum()
+        let check = |threads: usize| {
+            let mut enc = Encoder::new(w, h, 64, None, true);
+            enc.encode(&frame(&img, w, h, vec![]), usize::MAX);
+            let runs = enc.runs_by(|_| Some(0));
+            let go = |budget: usize, can_stop: bool| {
+                let spent = [AtomicUsize::new(0)];
+                let u = enc.compress_until(&runs, &spent, &[can_stop], budget);
+                (u.iter().all(|u| u.is_some()), spent[0].load(Relaxed))
+            };
+            let (_, size) = go(0, false);
+            assert_eq!(go(size, true), (true, size)); // just fits: complete
+            assert!(go(size - 1, true).1 > size - 1);
+            let (complete, spent) = go(size / 100, true);
+            assert!(spent > size / 100);
+            // With more threads every run may have started before the first
+            // adds its bytes: no time saved, but still over budget.
+            assert!(threads > 1 || !complete);
         };
-        let cols = enc.cols as usize;
-        let all = enc.runs_by(|_| Some(0));
-        let size = exact(&all);
-        // Far over budget: ruled out, and the estimate is close.
-        let est = enc.hopeless(&all, 1, size / 4)[0].expect("over budget");
-        assert!(
-            (est as f64 / size as f64 - 1.0).abs() < 0.25,
-            "{est} vs {size}"
-        );
-        // Fits, or nearly: compressed in full, so the exact size decides.
-        assert_eq!(enc.hopeless(&all, 1, size), vec![None]);
-        assert_eq!(enc.hopeless(&all, 1, size * 9 / 10), vec![None]);
-        // Per cluster: only the noise is ruled out.
-        let two = enc.runs_by(|i| Some((i % cols >= 18) as u16));
-        let out = enc.hopeless(&two, 2, 400_000);
-        assert!(out[0].is_some() && out[1].is_none(), "{out:?}");
-        // A brush-sized change is never sampled.
-        let small = enc.runs_by(|i| (i % cols < 7 && i / cols < 7).then_some(0));
-        assert_eq!(enc.hopeless(&small, 1, 1000), vec![None]);
+        for threads in [1, 2, 16] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| check(threads));
+        }
     }
 
-    /// PyroWave failing on a sampled (uncompressed) cluster must still send it.
+    /// PyroWave failing on a cluster that wasn't fully compressed must still send it.
     /// `INKWIRE_PYROWAVE_TEST_LIB=... cargo test --release -- --ignored pyrowave_failure`
     #[test]
     #[ignore = "needs a Vulkan GPU and PyroWave"]
-    fn pyrowave_failure_after_sampling_falls_back_to_lossless() {
+    fn pyrowave_failure_after_stopping_falls_back_to_lossless() {
         let lib = std::env::var("INKWIRE_PYROWAVE_TEST_LIB").ok();
         let cache = EncoderCache::new(pyrowave::Device::open(lib.as_deref()).unwrap());
         let (w, h) = (2200u32, 1440u32);
